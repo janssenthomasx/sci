@@ -140,6 +140,23 @@ fn zigChildEnvMap(allocator: std.mem.Allocator) !?sio.EnvMap {
     return env;
 }
 
+
+/// True when any input artifact references sa_unicode_normalize, so
+/// the link must pull the ICU chain. The runtime's ICU externs are
+/// weak, so omitting -licuuc/-licudata for other programs drops the
+/// whole libicuuc/libicudata/libstdc++ DT_NEEDED chain (startup).
+/// Symbol names sit plain in ELF/COFF string tables; a substring
+/// scan is enough, and any unreadable input falls back to linking
+/// ICU (old behavior) rather than risking a null weak call.
+fn inputsUseUnicodeNormalize(allocator: std.mem.Allocator, paths: []const []const u8) bool {
+    for (paths) |path| {
+        const bytes = sio.cwd().readFileAlloc(allocator, path, 512 * 1024 * 1024) catch return true;
+        defer allocator.free(bytes);
+        if (std.mem.indexOf(u8, bytes, "sa_unicode_normalize") != null) return true;
+    }
+    return false;
+}
+
 pub fn argvForExe(
     allocator: std.mem.Allocator,
     artifact_path: []const u8,
@@ -169,12 +186,16 @@ pub fn argvForExe(
                 try argv.items.append(lib);
             }
         }
-        if (std.mem.indexOf(u8, triple, "linux") != null) {
+        if (std.mem.indexOf(u8, triple, "linux") != null and
+            inputsUseUnicodeNormalize(allocator, &.{artifact_path}))
+        {
             // sa_unicode_normalize (ICU) needs icuuc + icudata on Linux.
+            try argv.items.append("-Wl,--no-as-needed");
             for ([_][]const u8{ "icuuc", "icudata" }) |lib| {
                 try argv.items.append("-l");
                 try argv.items.append(lib);
             }
+            try argv.items.append("-Wl,--as-needed");
         }
     }
     try appendCpuCap(&argv, target_triple);
@@ -210,10 +231,17 @@ pub fn argvForExe(
         try argv.items.append("-lws2_32");
         try argv.items.append("-liphlpapi");
     }
-    if (builtin.os.tag == .linux) {
+    if (builtin.os.tag == .linux and
+        (inputsUseUnicodeNormalize(allocator, &.{artifact_path}) or
+            inputsUseUnicodeNormalize(allocator, extra_inputs)))
+    {
         // sa_unicode_normalize (ICU) needs icuuc + icudata on Linux.
+        // --no-as-needed: runtime ICU refs are weak, so the linker
+        // would otherwise drop DT_NEEDED even when normalize is used.
+        try argv.items.append("-Wl,--no-as-needed");
         try argv.items.append("-licuuc");
         try argv.items.append("-licudata");
+        try argv.items.append("-Wl,--as-needed");
     }
     for (extra_inputs) |input| {
         try argv.items.append(input);
@@ -557,12 +585,16 @@ pub fn argvForShared(
                 try argv.items.append(lib);
             }
         }
-        if (std.mem.indexOf(u8, triple, "linux") != null) {
+        if (std.mem.indexOf(u8, triple, "linux") != null and
+            inputsUseUnicodeNormalize(allocator, &.{ object_path, api_source_path }))
+        {
             // sa_unicode_normalize (ICU) needs icuuc + icudata on Linux.
+            try argv.items.append("-Wl,--no-as-needed");
             for ([_][]const u8{ "icuuc", "icudata" }) |lib| {
                 try argv.items.append("-l");
                 try argv.items.append(lib);
             }
+            try argv.items.append("-Wl,--as-needed");
         }
     }
     try appendCpuCap(&argv, target_triple);
@@ -586,10 +618,14 @@ pub fn argvForShared(
         try argv.items.append("-lws2_32");
         try argv.items.append("-liphlpapi");
     }
-    if (builtin.os.tag == .linux) {
+    if (builtin.os.tag == .linux and
+        inputsUseUnicodeNormalize(allocator, &.{ object_path, api_source_path }))
+    {
         // sa_unicode_normalize (ICU) needs icuuc + icudata on Linux.
+        try argv.items.append("-Wl,--no-as-needed");
         try argv.items.append("-licuuc");
         try argv.items.append("-licudata");
+        try argv.items.append("-Wl,--as-needed");
     }
     if (export_control.soname_arg) |arg| {
         try argv.items.append(arg);

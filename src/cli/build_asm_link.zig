@@ -871,12 +871,21 @@ fn linkHosted(allocator: std.mem.Allocator, asm_path: []const u8, out_path: []co
             return false;
         };
     }
-    const argv = [_][]const u8{ envOr(allocator, "CC", "cc"), "-no-pie", "-Wl,--gc-sections,-z,noexecstack", asm_path, "-Wl,--start-group", host, modules, "-Wl,--end-group", "-lpthread", "-lm", "-ldl", "-licuuc", "-licudata", "-o", out_path };
-    const result = driver.runProcess(allocator, &argv) catch |err| {
+    // ICU chain only when the asm references sa_unicode_normalize
+    // (runtime ICU externs are weak; see zigcc.zig startup note).
+    const asm_bytes = sio.cwd().readFileAlloc(allocator, asm_path, 512 * 1024 * 1024) catch null;
+    const need_icu = if (asm_bytes) |b| std.mem.indexOf(u8, b, "sa_unicode_normalize") != null else true;
+    var argv_list = std.array_list.Managed([]const u8).init(allocator);
+    defer argv_list.deinit();
+    try argv_list.appendSlice(&.{ envOr(allocator, "CC", "cc"), "-no-pie", "-Wl,--gc-sections,-z,noexecstack", asm_path, "-Wl,--start-group", host, modules, "-Wl,--end-group", "-lpthread", "-lm", "-ldl" });
+    if (need_icu) try argv_list.appendSlice(&.{ "-Wl,--no-as-needed", "-licuuc", "-licudata", "-Wl,--as-needed" });
+    try argv_list.appendSlice(&.{ "-o", out_path });
+    const argv: []const []const u8 = argv_list.items;
+    const result = driver.runProcess(allocator, argv) catch |err| {
         try stderr.print("error[asm-link]: cannot launch {s}: {s}\n", .{ argv[0], @errorName(err) });
         return false;
     };
-    if (!childOk(result)) try reportChildFailure(stderr, "hosted cc", &argv, result);
+    if (!childOk(result)) try reportChildFailure(stderr, "hosted cc", argv, result);
     return childOk(result);
 }
 

@@ -30,10 +30,12 @@ const sa_time_unix_ns = @import("time.zig").sa_time_unix_ns;
 pub const sa_unicode_normalize = @import("../sa_std.zig").sa_unicode_normalize;
 const sio = @import("../sa_std.zig").sio;
 const writeHexLower = @import("../sa_std.zig").writeHexLower;
-extern fn unorm2_getNFCInstance_74(err: *c_int) ?*anyopaque;
-extern fn unorm2_getNFDInstance_74(err: *c_int) ?*anyopaque;
-extern fn unorm2_getNFKCInstance_74(err: *c_int) ?*anyopaque;
-extern fn unorm2_getNFKDInstance_74(err: *c_int) ?*anyopaque;
+// Weak ICU externs: see core_export.zig (no DT_NEEDED chain for
+// programs that never reference sa_unicode_normalize).
+const unorm2_getNFCInstance_74 = @extern(?*const fn (err: *c_int) callconv(.c) ?*anyopaque, .{ .name = "unorm2_getNFCInstance_74", .linkage = .weak });
+const unorm2_getNFDInstance_74 = @extern(?*const fn (err: *c_int) callconv(.c) ?*anyopaque, .{ .name = "unorm2_getNFDInstance_74", .linkage = .weak });
+const unorm2_getNFKCInstance_74 = @extern(?*const fn (err: *c_int) callconv(.c) ?*anyopaque, .{ .name = "unorm2_getNFKCInstance_74", .linkage = .weak });
+const unorm2_getNFKDInstance_74 = @extern(?*const fn (err: *c_int) callconv(.c) ?*anyopaque, .{ .name = "unorm2_getNFKDInstance_74", .linkage = .weak });
 
 const Ipv6MreqC = extern struct {
     ipv6mr_multiaddr: [16]u8,
@@ -436,13 +438,15 @@ pub fn processArgsCount(allocator: std.mem.Allocator) !u64 {
 
 pub fn unicodeNormalizerForForm(form: i32) ?*anyopaque {
     var err: c_int = 0;
-    const inst = switch (form) {
-        0 => unorm2_getNFCInstance_74(&err),
-        1 => unorm2_getNFDInstance_74(&err),
-        2 => unorm2_getNFKCInstance_74(&err),
-        3 => unorm2_getNFKDInstance_74(&err),
+    const get_inst = switch (form) {
+        0 => unorm2_getNFCInstance_74,
+        1 => unorm2_getNFDInstance_74,
+        2 => unorm2_getNFKCInstance_74,
+        3 => unorm2_getNFKDInstance_74,
         else => @panic("sa_unicode_normalize: invalid form code"),
     };
+    const inst = (get_inst orelse
+        @panic("sa_unicode_normalize: ICU not linked (program artifact did not reference sa_unicode_normalize)"))(&err);
     if (err > 0 or inst == null) @panic("sa_unicode_normalize: ICU instance failed");
     return inst;
 }

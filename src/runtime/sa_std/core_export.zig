@@ -6,9 +6,15 @@ pub const SA_STD_OK = @import("consts.zig").SA_STD_OK;
 const SA_STD_STDERR = @import("consts.zig").SA_STD_STDERR;
 const SA_STD_STDIN = @import("consts.zig").SA_STD_STDIN;
 const SA_STD_STDOUT = @import("../sa_std.zig").SA_STD_STDOUT;
-extern fn u_strFromUTF8_74(dest: [*]u16, dest_cap: c_int, dest_len: ?*c_int, src: [*]const u8, src_len: c_int, err: *c_int) ?[*]u16;
-extern fn u_strToUTF8_74(dest: ?[*]u8, dest_cap: c_int, dest_len: ?*c_int, src: [*]const u16, src_len: c_int, err: *c_int) ?[*]u8;
-extern fn unorm2_normalize_74(norm2: ?*anyopaque, src: [*]const u16, src_len: c_int, dest: [*]u16, dest_cap: c_int, err: *c_int) c_int;
+// ICU entry points are weak: programs that never reference
+// sa_unicode_normalize must not pull the libicuuc/libicudata/
+// libstdc++ chain into DT_NEEDED (startup cost). The driver
+// (zigcc.zig) links ICU only when the program artifact references
+// sa_unicode_normalize; otherwise these resolve to null and the
+// entry check below panics loud instead of crashing.
+const u_strFromUTF8_74 = @extern(?*const fn (dest: [*]u16, dest_cap: c_int, dest_len: ?*c_int, src: [*]const u8, src_len: c_int, err: *c_int) callconv(.c) ?[*]u16, .{ .name = "u_strFromUTF8_74", .linkage = .weak });
+const u_strToUTF8_74 = @extern(?*const fn (dest: ?[*]u8, dest_cap: c_int, dest_len: ?*c_int, src: [*]const u16, src_len: c_int, err: *c_int) callconv(.c) ?[*]u8, .{ .name = "u_strToUTF8_74", .linkage = .weak });
+const unorm2_normalize_74 = @extern(?*const fn (norm2: ?*anyopaque, src: [*]const u16, src_len: c_int, dest: [*]u16, dest_cap: c_int, err: *c_int) callconv(.c) c_int, .{ .name = "unorm2_normalize_74", .linkage = .weak });
 pub const constBytes = @import("../sa_std.zig").constBytes;
 pub const finish = @import("../sa_std.zig").finish;
 pub const finishErr = @import("../sa_std.zig").finishErr;
@@ -75,6 +81,8 @@ pub export fn sa_unicode_normalize(text: ?[*]const u8, text_len: u64, form: i32,
     if (text_len == 0) return 0;
     if (text_len > 0x7fffffff) @panic("sa_unicode_normalize: input too long");
     const input = constBytes(text, text_len) catch @panic("sa_unicode_normalize: null input");
+    if (u_strFromUTF8_74 == null or u_strToUTF8_74 == null or unorm2_normalize_74 == null)
+        @panic("sa_unicode_normalize: ICU not linked (program artifact did not reference sa_unicode_normalize)");
     const norm = unicodeNormalizerForForm(form);
 
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -87,7 +95,7 @@ pub export fn sa_unicode_normalize(text: ?[*]const u8, text_len: u64, form: i32,
     const utf16 = alloc.alloc(u16, @as(usize, @intCast(text_len))) catch @panic("sa_unicode_normalize: alloc failed");
     var utf16_len: c_int = 0;
     var err: c_int = 0;
-    _ = u_strFromUTF8_74(utf16.ptr, utf16_cap, &utf16_len, input.ptr, utf16_cap, &err);
+    _ = u_strFromUTF8_74.?(utf16.ptr, utf16_cap, &utf16_len, input.ptr, utf16_cap, &err);
     if (err > 0) @panic("sa_unicode_normalize: invalid UTF-8 input");
 
     // Normalize in UTF-16. Decomposition can expand, so grow on overflow
@@ -96,13 +104,13 @@ pub export fn sa_unicode_normalize(text: ?[*]const u8, text_len: u64, form: i32,
     if (norm_cap < 16) norm_cap = 16;
     var norm_buf = alloc.alloc(u16, norm_cap) catch @panic("sa_unicode_normalize: alloc failed");
     err = 0;
-    var norm_len = unorm2_normalize_74(norm, utf16.ptr, utf16_len, norm_buf.ptr, @intCast(norm_cap), &err);
+    var norm_len = unorm2_normalize_74.?(norm, utf16.ptr, utf16_len, norm_buf.ptr, @intCast(norm_cap), &err);
     if (err == icu_err_overflow) {
         if (norm_len <= 0) @panic("sa_unicode_normalize: ICU normalize failed");
         norm_cap = @intCast(norm_len);
         norm_buf = alloc.alloc(u16, norm_cap) catch @panic("sa_unicode_normalize: alloc failed");
         err = 0;
-        norm_len = unorm2_normalize_74(norm, utf16.ptr, utf16_len, norm_buf.ptr, @intCast(norm_cap), &err);
+        norm_len = unorm2_normalize_74.?(norm, utf16.ptr, utf16_len, norm_buf.ptr, @intCast(norm_cap), &err);
         if (err != 0) @panic("sa_unicode_normalize: ICU normalize failed");
     } else if (err > 0) {
         @panic("sa_unicode_normalize: ICU normalize failed");
@@ -111,13 +119,13 @@ pub export fn sa_unicode_normalize(text: ?[*]const u8, text_len: u64, form: i32,
     // Measure the UTF-8 length (destCapacity 0 query), then fill or report.
     var utf8_len: c_int = 0;
     err = 0;
-    _ = u_strToUTF8_74(null, 0, &utf8_len, norm_buf.ptr, norm_len, &err);
+    _ = u_strToUTF8_74.?(null, 0, &utf8_len, norm_buf.ptr, norm_len, &err);
     if (err > 0 and err != icu_err_overflow) @panic("sa_unicode_normalize: ICU UTF-8 measure failed");
     if (out_cap == 0 or out == null) return utf8_len;
     if (@as(u64, @intCast(utf8_len)) > out_cap) return utf8_len;
     var written: c_int = 0;
     err = 0;
-    _ = u_strToUTF8_74(out.?, @intCast(out_cap), &written, norm_buf.ptr, norm_len, &err);
+    _ = u_strToUTF8_74.?(out.?, @intCast(out_cap), &written, norm_buf.ptr, norm_len, &err);
     if (err > 0) @panic("sa_unicode_normalize: ICU UTF-8 convert failed");
     return written;
 }

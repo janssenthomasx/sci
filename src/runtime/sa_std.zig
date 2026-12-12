@@ -736,13 +736,8 @@ extern fn getpagesize() c_int;
 // NOTE: the SA interpreter cannot run externs (UnsupportedExtern); this
 // function executes under build-exe (LLVM) and is unit-tested directly.
 // The JS target gets a shim in emit_js.zig (JEV js_shim).
-extern fn unorm2_getNFCInstance_74(err: *c_int) ?*anyopaque;
-extern fn unorm2_getNFDInstance_74(err: *c_int) ?*anyopaque;
-extern fn unorm2_getNFKCInstance_74(err: *c_int) ?*anyopaque;
-extern fn unorm2_getNFKDInstance_74(err: *c_int) ?*anyopaque;
-extern fn unorm2_normalize_74(norm2: ?*anyopaque, src: [*]const u16, src_len: c_int, dest: [*]u16, dest_cap: c_int, err: *c_int) c_int;
-extern fn u_strFromUTF8_74(dest: [*]u16, dest_cap: c_int, dest_len: ?*c_int, src: [*]const u8, src_len: c_int, err: *c_int) ?[*]u16;
-extern fn u_strToUTF8_74(dest: ?[*]u8, dest_cap: c_int, dest_len: ?*c_int, src: [*]const u16, src_len: c_int, err: *c_int) ?[*]u8;
+// The seven ICU declarations live (weak) in sa_std/core_export.zig
+// and sa_std/core_misc.zig; see the startup note there.
 
 comptime {
     if (!builtin.is_test) {
