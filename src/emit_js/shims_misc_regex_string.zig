@@ -394,8 +394,11 @@ pub fn emitShim(writer: anytype, name: []const u8) !bool {
             \\  const hay = __sa_mem_bytes(hay_ptr, hay_len), ndl = __sa_mem_bytes(ndl_ptr, ndl_len);
             \\  const start = Math.min(__sa_tou(from), hay.length);
             \\  if (ndl.length === 0) return Math.min(start, hay.length);
-            \\  if (ndl.length > hay.length) return -1;
-            \\  outer: for (let i = start; i + ndl.length <= hay.length; i++) {
+            \\  if (ndl.length > hay.length || start > hay.length - ndl.length) return -1;
+            \\  if (ndl.length === 1) { for (let i = start; i < hay.length; i++) if (hay[i] === ndl[0]) return i; return -1; }
+            \\  const skip = new Array(256).fill(ndl.length);
+            \\  for (let j = 0; j < ndl.length - 1; j++) skip[ndl[j]] = ndl.length - 1 - j;
+            \\  outer: for (let i = start; i + ndl.length <= hay.length; i += skip[hay[i + ndl.length - 1]]) {
             \\    for (let j = 0; j < ndl.length; j++) if (hay[i + j] !== ndl[j]) continue outer;
             \\    return i;
             \\  }
@@ -412,13 +415,13 @@ pub fn emitShim(writer: anytype, name: []const u8) !bool {
             \\  const start = Math.min(__sa_tou(from), hay.length);
             \\  if (ndl.length === 0) return Math.min(start, hay.length);
             \\  if (ndl.length > hay.length) return -1;
-            \\  outer: for (let i = Math.min(start, hay.length - ndl.length); ; i--) {
-            \\    let ok = true;
-            \\    for (let j = 0; j < ndl.length; j++) if (hay[i + j] !== ndl[j]) { ok = false; break; }
-            \\    if (ok) return i;
-            \\    if (i === 0) break;
+            \\  if (ndl.length === 1) { for (let i = Math.min(start, hay.length - 1); ; i--) { if (hay[i] === ndl[0]) return i; if (i === 0) return -1; } }
+            \\  const skip = new Array(256).fill(ndl.length);
+            \\  for (let j = ndl.length - 1; j > 0; j--) skip[ndl[j]] = j;
+            \\  outer: for (let i = Math.min(start, hay.length - ndl.length); ; i -= skip[hay[i]]) {
+            \\    for (let j = 0; j < ndl.length; j++) if (hay[i + j] !== ndl[j]) { if (skip[hay[i]] > i) return -1; continue outer; }
+            \\    return i;
             \\  }
-            \\  return -1;
             \\}
             \\
         );

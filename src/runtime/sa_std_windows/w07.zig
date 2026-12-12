@@ -22,10 +22,23 @@ pub export fn sa_string_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?
     const ndl = constBytes(ndl_ptr, ndl_len) catch return -1;
     const start: usize = @as(usize, @intCast(@min(from, hay_len)));
     if (ndl.len == 0) return @as(i32, @intCast(@min(start, hay.len)));
-    if (ndl.len > hay.len) return -1;
+    if (ndl.len > hay.len or start > hay.len - ndl.len) return -1;
+    if (ndl.len == 1) {
+        const hit = std.mem.indexOfScalarPos(u8, hay, start, ndl[0]) orelse return -1;
+        return @as(i32, @intCast(hit));
+    }
+    // Boyer-Moore-Horspool: skip table keyed on the hay byte aligned
+    // with the needle's last byte. Unlike std.mem.findPos this runs
+    // for short needles too (sagrep needles are often <= 4 bytes).
+    var skip: [256]usize = @splat(ndl.len);
+    for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
+        skip[byte] = ndl.len - 1 - j;
+    }
     var i: usize = start;
-    while (i + ndl.len <= hay.len) : (i += 1) {
+    const last = hay.len - ndl.len;
+    while (i <= last) {
         if (std.mem.eql(u8, hay[i..][0..ndl.len], ndl)) return @as(i32, @intCast(i));
+        i += skip[hay[i + ndl.len - 1]];
     }
     return -1;
 }
@@ -37,13 +50,28 @@ pub export fn sa_string_last_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_p
     const start: usize = @as(usize, @intCast(@min(from, hay_len)));
     if (ndl.len == 0) return @as(i32, @intCast(@min(start, hay.len)));
     if (ndl.len > hay.len) return -1;
+    if (ndl.len == 1) {
+        var i: usize = @min(start, hay.len - 1);
+        while (true) {
+            if (hay[i] == ndl[0]) return @as(i32, @intCast(i));
+            if (i == 0) return -1;
+            i -= 1;
+        }
+    }
+    // Reverse Boyer-Moore-Horspool: skip table keyed on the hay byte
+    // aligned with the needle's first byte.
+    var skip: [256]usize = @splat(ndl.len);
+    var j: usize = ndl.len - 1;
+    while (j > 0) : (j -= 1) {
+        skip[ndl[j]] = j;
+    }
     var i: usize = @min(start, hay.len - ndl.len);
     while (true) {
         if (std.mem.eql(u8, hay[i..][0..ndl.len], ndl)) return @as(i32, @intCast(i));
-        if (i == 0) break;
-        i -= 1;
+        const step = skip[hay[i]];
+        if (step > i) return -1;
+        i -= step;
     }
-    return -1;
 }
 
 /// JS `String.prototype.startsWith` (mirrors the non-Windows variant): 1/0.
