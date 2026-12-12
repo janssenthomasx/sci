@@ -358,14 +358,20 @@ pub export fn sa_std_fs_dir_entries_get(handle: u64, index: u64, out_entry_handl
             const idx = std.math.cast(usize, index) orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
             if (idx >= entries.entries.len) return finish(SA_STD_ERR_INVALID_ARGUMENT);
             const snapshot = entries.entries[idx];
-            const owned_name = std.heap.page_allocator.dupe(u8, snapshot.name) catch |err| return finishErr(err);
+            // smp_allocator, not page_allocator: this runs once per
+            // directory entry, and page_allocator mmaps a fresh page
+            // per name (5000 entries = 5000 mmaps in sagrep --files).
+            // Same migration as the snapshot names in dir_stat.zig
+            // (muse 50036); DirEntryHandle.deinit frees through the
+            // allocator recorded here.
+            const owned_name = std.heap.smp_allocator.dupe(u8, snapshot.name) catch |err| return finishErr(err);
             const entry_handle = registerResourceLocked(.{ .dir_entry = .{
-                .allocator = std.heap.page_allocator,
+                .allocator = std.heap.smp_allocator,
                 .name = owned_name,
                 .kind = snapshot.kind,
                 .ino = snapshot.ino,
             } }) catch |err| {
-                std.heap.page_allocator.free(owned_name);
+                std.heap.smp_allocator.free(owned_name);
                 return finishErr(err);
             };
             out_handle_ptr.* = entry_handle;
