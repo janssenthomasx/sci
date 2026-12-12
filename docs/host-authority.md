@@ -213,19 +213,43 @@ Bootstrap privately duplicates each readable descriptor close-on-exec, compares
 device, mount ID and inode to the *live* O_PATH-pinned grant, and marks the
 launcher's original descriptor close-on-exec too. Only regular files with an
 explicitly readable descriptor qualify. Wrong objects or incompatible trusted/
-unconfigured modes fail startup. A missing reader for a scoped request denies;
-a directory grant alone is not a whole-file content broker. Pass the broker
-setting only to the intended process, not to its descendants. The bytes come
-from positional reads on the pinned object, never through the caller's pathname
-or a procfs reopen. Repeated reads begin at zero without moving the launcher's
-offset; later content changes to that same filesystem object remain visible.
-Eventual enforcement for other pathname/stream APIs, general descendants,
-FFI/cache and other operating systems is separate work.
+unconfigured modes fail startup. A missing reader for an **exact-file** scoped
+request still denies; the 32-descriptor broker setting remains specific to that
+exact-file path. Pass the broker setting only to the intended process, not to
+its descendants. Exact-file bytes come from positional reads on the pinned
+object, never through the caller's pathname or a procfs reopen. Repeated reads
+begin at zero without moving the launcher's offset; later content changes to
+that same filesystem object remain visible.
+
+A scoped **directory** grant is additionally a path capability for its
+descendants. The nearest granted directory root is selected and its suffix is
+resolved with `openat2` from the pinned directory descriptor using
+`RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`;
+the returned read-only descriptor is read positionally. No launcher broker
+descriptor is involved, so the 32-fd limit does not apply to descendants.
+Parent (`..`) traversal, symbolic links, cross-mount targets and ungranted
+paths deny; the granted directory object itself is not a regular file and
+denies. A later host rename of the root does not retarget the capability.
+This does not use `fs.allow` or `SA_POLICY_ALLOW_ALL`, whose unrestricted
+behavior is unchanged and never widens a scoped grant.
 
 `python3 tools/policy/content-scope.py ARCHIVE ICU_LIBDIR WORKDIR` checks actual
 payloads across all six APIs, repeated reads from the same renamed file, byte
 limits, missing/denied/unbound scopes, explicitly authorized and managed-all/
-trusted paths. Only tiny, self-created regular files are used.
+trusted paths. Only tiny, self-created regular files are used. Its scoped case
+now reads a granted directory's child file (previously an expected denial).
+
+`python3 tools/policy/dir-read-scope.py ARCHIVE ICU_LIBDIR WORKDIR` is the
+directory-read acceptance probe. It covers 40 child files past the broker
+limit, nested directories, a renamed granted root, a binary payload, the
+Base64 API, byte caps and independent cursors, refusal of relative/absolute
+symlink escape, `..`, ungranted and non-file targets, missing/denied policies,
+and the original exact-file broker path.
+
+Directory enumeration through `sa_fs_read_dir_entries`/`sa_fs_read_dir_json`,
+other pathname/stream APIs, FFI/cache paths, managed native children and other
+operating systems remain outside this stage: the new reader covers whole-file
+content APIs only.
 
 ### Stage evidence (source, build and behavior are independent)
 

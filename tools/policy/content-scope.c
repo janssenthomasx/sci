@@ -62,8 +62,9 @@ int main(int argc, char **argv) {
     }
     if (scoped) {
         if (!call(apis[0],"another.txt",32,SA_STD_ERR_PERMISSION_DENIED,NULL)) return 7;
-        if (!call(apis[0],"directory/note",32,SA_STD_ERR_PERMISSION_DENIED,NULL)) return 8;
-        puts("PASS content scoped unbound-resources-preserved");
+        /* A granted directory root now brokers descendants via openat2. */
+        if (!call(apis[0],"directory/note",32,SA_STD_OK,"child\n")) return 8;
+        puts("PASS content scoped directory-child-read-and-unbound-resource");
         uint64_t chunked=0;
         const uint8_t chapter[]="chapter.txt";
         if (sa_std_fs_read_file(chapter,sizeof chapter-1,11001,&chunked)!=SA_STD_OK ||

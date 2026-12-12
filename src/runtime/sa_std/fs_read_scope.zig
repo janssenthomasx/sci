@@ -35,12 +35,21 @@ fn callsafe(rc: usize) !usize {
     };
 }
 
-fn metaFd(dir: i32, name: []const u8, resolve: u64, a: std.mem.Allocator) !i32 {
+fn openatFd(dir: i32, name: []const u8, flags: linux.O, resolve: u64, a: std.mem.Allocator) !i32 {
     const z = try a.dupeSentinel(u8, name, 0);
     defer a.free(z);
-    const flags = linux.O{ .PATH = true, .CLOEXEC = true };
     const how = How{ .flags = @as(u32, @bitCast(flags)), .resolve = resolve };
     return @intCast(try callsafe(linux.syscall4(.openat2, @bitCast(@as(isize, dir)), @intFromPtr(z.ptr), @intFromPtr(&how), @sizeOf(How))));
+}
+
+fn metaFd(dir: i32, name: []const u8, resolve: u64, a: std.mem.Allocator) !i32 {
+    return openatFd(dir, name, .{ .PATH = true, .CLOEXEC = true }, resolve, a);
+}
+
+/// A real readable description for positional reads. Never O_PATH, and never
+/// named from the ambient cwd: the parent is always a pinned grant fd.
+fn readFd(dir: i32, name: []const u8, resolve: u64, a: std.mem.Allocator) !i32 {
+    return openatFd(dir, name, .{ .CLOEXEC = true }, resolve, a);
 }
 
 fn fileInfo(fd: i32) !linux.Statx {
@@ -252,22 +261,10 @@ fn bindHostReaders(scope: *Scope, raw: []const u8) !void {
     }
 }
 
-pub fn readBoundBytes(a: std.mem.Allocator, ctx: *sa_policy.PolicyContext, path: []const u8, cap: usize) ![]u8 {
-    if (comptime builtin.os.tag != .linux) return error.PolicyDenied;
-    const installed = ctx.native_metadata_scope orelse return error.PolicyDenied;
-    const scope: *const Scope = @ptrCast(@alignCast(installed.object));
-    const fd = found: {
-        for (scope.grants.items) |g| {
-            if (g.directory or !std.mem.eql(u8, g.label, path)) continue;
-            const id = try regularIdentity(g.fd);
-            for (scope.readers.items) |reader| {
-                if (std.meta.eql(id, reader.identity)) break :found reader.fd;
-            }
-        }
-        return error.PolicyDenied;
-    };
-    // Use explicit offsets: reading does not mutate the broker's open-file
-    // description or cause two independent whole-file requests to share a cursor.
+/// Positional whole-file read over an already checked descriptor. Explicit
+/// offsets mean a read never moves the launcher's description or shares a
+/// cursor between two independent requests.
+fn readFdBytes(a: std.mem.Allocator, fd: i32, cap: usize) ![]u8 {
     var result = std.array_list.Managed(u8).init(a);
     errdefer result.deinit();
     var buf: [8192]u8 = undefined;
@@ -283,4 +280,48 @@ pub fn readBoundBytes(a: std.mem.Allocator, ctx: *sa_policy.PolicyContext, path:
         try result.appendSlice(buf[0..n]);
     }
     return result.toOwnedSlice();
+}
+
+pub fn readBoundBytes(a: std.mem.Allocator, ctx: *sa_policy.PolicyContext, path: []const u8, cap: usize) ![]u8 {
+    if (comptime builtin.os.tag != .linux) return error.PolicyDenied;
+    if (!saneLabel(path)) return error.PolicyDenied;
+    const installed = ctx.native_metadata_scope orelse return error.PolicyDenied;
+    const scope: *const Scope = @ptrCast(@alignCast(installed.object));
+
+    // An exact-file grant keeps its original contract: a label alone never
+    // authorizes reading, a broker fd must identify that live object, and a
+    // missing broker still denies. An exact match wins over any directory
+    // grant so the pre-existing behavior and error semantics stay intact.
+    for (scope.grants.items) |g| {
+        if (g.directory or !std.mem.eql(u8, g.label, path)) continue;
+        const id = try regularIdentity(g.fd);
+        for (scope.readers.items) |reader| {
+            if (std.meta.eql(id, reader.identity)) return readFdBytes(a, reader.fd, cap);
+        }
+        return error.PolicyDenied;
+    }
+
+    // A granted directory root is a path capability for its descendants.
+    // Resolve the suffix with the same openat2 constraints metadata uses:
+    // beneath the pinned fd, no links, no mounts, no parent escape. The
+    // nearest granted root wins. A fresh read-only description is opened on
+    // the resolved object, so no per-file launcher handle is needed and a
+    // later host rename of the root cannot retarget the capability.
+    var best: ?Grant = null;
+    var tail: []const u8 = "";
+    for (scope.grants.items) |g| {
+        if (!g.directory) continue;
+        const rest = suffix(g.label, path) orelse continue;
+        if (best != null and best.?.label.len >= g.label.len) continue;
+        best = g;
+        tail = rest;
+    }
+    const anchor = best orelse return error.PolicyDenied;
+    // The grant itself is a directory, not a readable regular file; an
+    // empty or absolute suffix is never an authorized descendant.
+    if (tail.len == 0 or tail[0] == '/') return error.PolicyDenied;
+    const fd = try readFd(anchor.fd, tail, beneath | no_magic | no_symlinks | no_xdev, a);
+    defer _ = linux.close(fd);
+    _ = try regularIdentity(fd);
+    return readFdBytes(a, fd, cap);
 }

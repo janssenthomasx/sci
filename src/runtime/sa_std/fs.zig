@@ -214,8 +214,10 @@ pub export fn sa_fs_read_file(path_ptr: ?[*]const u8, path_len: u64, max_bytes: 
     const path = pathBytes(path_ptr, path_len) catch |err| return fail(u64, mapError(err));
     const cap = lenAsUsize(max_bytes) catch |err| return fail(u64, mapError(err));
     const bytes = @import("std_fs.zig").readWholeFile(path, cap) catch |err| return fail(u64, mapError(err));
-    const handle = registerResource(.{ .buffer = .{ .allocator = std.heap.page_allocator, .bytes = bytes } }) catch |err| {
-        std.heap.page_allocator.free(bytes);
+    // readWholeFile allocates from smp_allocator; the resource must free
+    // with the same allocator or repeated reads corrupt its slab.
+    const handle = registerResource(.{ .buffer = .{ .allocator = std.heap.smp_allocator, .bytes = bytes } }) catch |err| {
+        std.heap.smp_allocator.free(bytes);
         return fail(u64, mapError(err));
     };
     return ok(u64, handle);
@@ -275,7 +277,7 @@ pub export fn sa_fs_read_file_base64(path_ptr: ?[*]const u8, path_len: u64, max_
     const path = pathBytes(path_ptr, path_len) catch |err| return fail(u64, mapError(err));
     const cap = lenAsUsize(max_bytes) catch |err| return fail(u64, mapError(err));
     const bytes = @import("std_fs.zig").readWholeFile(path, cap) catch |err| return fail(u64, mapError(err));
-    defer std.heap.page_allocator.free(bytes);
+    defer std.heap.smp_allocator.free(bytes);
     const encoded_len = std.base64.standard.Encoder.calcSize(bytes.len);
     const encoded = std.heap.page_allocator.alloc(u8, encoded_len) catch |err| return fail(u64, mapError(err));
     _ = std.base64.standard.Encoder.encode(encoded, bytes);
