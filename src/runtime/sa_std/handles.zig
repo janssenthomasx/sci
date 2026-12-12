@@ -35,10 +35,18 @@ const DirEntryHandle = struct {
     name: []u8,
     kind: u32,
     ino: u64,
+    // Lazy ino (muse 51008): while ino_resolved is false, `ino`
+    // holds the getdents d_ino fallback and `path` the owned full
+    // path to statx on first FS_DIR_ENTRY_INO query. Resolution
+    // caches the canonical inode here and frees `path`.
+    path: ?[]u8 = null,
+    ino_resolved: bool = true,
 
     pub fn deinit(self: *DirEntryHandle) void {
         if (self.name.len != 0) self.allocator.free(self.name);
         self.name = &.{};
+        if (self.path) |p| self.allocator.free(p);
+        self.path = null;
     }
 };
 

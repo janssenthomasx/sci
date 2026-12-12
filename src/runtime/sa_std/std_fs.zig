@@ -365,13 +365,32 @@ pub export fn sa_std_fs_dir_entries_get(handle: u64, index: u64, out_entry_handl
             // (muse 50036); DirEntryHandle.deinit frees through the
             // allocator recorded here.
             const owned_name = std.heap.smp_allocator.dupe(u8, snapshot.name) catch |err| return finishErr(err);
+            // Lazy ino (muse 51008): carry the full path so the
+            // first FS_DIR_ENTRY_INO query can statx it; entries
+            // nobody queries never pay the statx. If the path
+            // cannot be built, degrade to the d_ino fallback,
+            // mirroring the old statx-failure fallback.
+            var lazy_path: ?[]u8 = null;
+            var ino_resolved = snapshot.ino_resolved;
+            if (!ino_resolved) {
+                const dir = std.mem.trimEnd(u8, entries.dir_path, "/");
+                lazy_path = std.fmt.allocPrint(
+                    std.heap.smp_allocator,
+                    "{s}/{s}",
+                    .{ dir, snapshot.name },
+                ) catch null;
+                if (lazy_path == null) ino_resolved = true;
+            }
             const entry_handle = registerResourceLocked(.{ .dir_entry = .{
                 .allocator = std.heap.smp_allocator,
                 .name = owned_name,
                 .kind = snapshot.kind,
                 .ino = snapshot.ino,
+                .path = lazy_path,
+                .ino_resolved = ino_resolved,
             } }) catch |err| {
                 std.heap.smp_allocator.free(owned_name);
+                if (lazy_path) |p| std.heap.smp_allocator.free(p);
                 return finishErr(err);
             };
             out_handle_ptr.* = entry_handle;

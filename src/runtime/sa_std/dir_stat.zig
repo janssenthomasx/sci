@@ -25,18 +25,28 @@ pub const DirEntrySnapshot = struct {
     name: []u8,
     kind: u32,
     ino: u64,
+    // False while `ino` is still the raw getdents d_ino and the
+    // canonical (statx) inode has not been resolved yet; resolution
+    // is lazy, on first FS_DIR_ENTRY_INO query (muse 51008).
+    ino_resolved: bool,
 };
 
 pub const DirEntriesHandle = struct {
     allocator: std.mem.Allocator,
     entries: []DirEntrySnapshot,
+    // Owned copy of the enumerated directory path, kept so a lazy
+    // ino query can statx dir_path + "/" + name. Empty when the
+    // platform branch resolved inos eagerly.
+    dir_path: []u8,
 
     pub fn deinit(self: *DirEntriesHandle) void {
         for (self.entries) |entry| {
             if (entry.name.len != 0) self.allocator.free(entry.name);
         }
         if (self.entries.len != 0) self.allocator.free(self.entries);
+        if (self.dir_path.len != 0) self.allocator.free(self.dir_path);
         self.entries = &.{};
+        self.dir_path = &.{};
     }
 };
 
@@ -370,32 +380,25 @@ pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHand
 
                 const owned_name = try std.heap.smp_allocator.dupe(u8, name);
                 errdefer std.heap.smp_allocator.free(owned_name);
-                // getdents d_ino is not canonical on all filesystems:
-                // on overlayfs a directory entry's d_ino differs from
-                // the inode statx reports for the same path, while
-                // FS_METADATA_INO reports the statx inode. Resolve
-                // through statx so FS_DIR_ENTRY_INO agrees with
-                // FS_METADATA_INO; fall back to d_ino when the entry
-                // cannot be statted (it vanished mid-read, or the
-                // joined path is too long).
-                var entry_ino: u64 = linux_entry.ino;
-                {
-                    var full_buf: [std.posix.PATH_MAX]u8 = undefined;
-                    const full_path = std.fmt.bufPrint(
-                        &full_buf,
-                        "{s}/{s}",
-                        .{ std.mem.trimEnd(u8, path, "/"), name },
-                    ) catch null;
-                    if (full_path) |fp| {
-                        if (lxStatxNoFollow(fp)) |stx| {
-                            entry_ino = stx.ino;
-                        } else |_| {}
-                    }
-                }
+                // Lazy ino (muse 51008): enumeration no longer statx-es
+                // every entry just to canonicalize the inode. getdents
+                // d_ino is not canonical on all filesystems (on
+                // overlayfs it differs from the inode statx reports
+                // for the same path, while FS_METADATA_INO reports
+                // the statx inode), so the snapshot keeps d_ino as
+                // the fallback and marks it unresolved; the first
+                // FS_DIR_ENTRY_INO query statx-es dir_path/name,
+                // caches the canonical inode, and falls back to
+                // d_ino when the entry cannot be statted then.
+                // Capture point therefore moves from enumeration
+                // time to first-query time: an entry replaced or
+                // removed in between resolves to the replacement's
+                // inode, or to d_ino when it is gone.
                 try out.append(.{
                     .name = owned_name,
                     .kind = dirEntryKindFromLinuxType(linux_entry.type),
-                    .ino = entry_ino,
+                    .ino = linux_entry.ino,
+                    .ino_resolved = false,
                 });
             }
         }
@@ -413,9 +416,19 @@ pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHand
                 .name = owned_name,
                 .kind = dirEntryKindFromIo(entry.kind),
                 .ino = @intCast(entry.inode),
+                .ino_resolved = true,
             });
         }
     }
 
-    return .{ .allocator = std.heap.smp_allocator, .entries = try out.toOwnedSlice() };
+    const dir_path: []u8 = if (comptime is_linux)
+        try std.heap.smp_allocator.dupe(u8, path)
+    else
+        &.{};
+    errdefer if (dir_path.len != 0) std.heap.smp_allocator.free(dir_path);
+    return .{
+        .allocator = std.heap.smp_allocator,
+        .entries = try out.toOwnedSlice(),
+        .dir_path = dir_path,
+    };
 }

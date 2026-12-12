@@ -427,7 +427,26 @@ pub export fn sa_fs_dir_entry_ino(handle: u64) u64 {
     defer sa_std.registry_mutex.unlock();
     const resource = getResourceLocked(handle) orelse return 0;
     return switch (resource.*) {
-        .dir_entry => |*entry| entry.ino,
+        .dir_entry => |*entry| blk: {
+            // Lazy ino (muse 51008): first query statx-es the entry
+            // path (NOFOLLOW, same as enumeration did before) so
+            // the result agrees with FS_METADATA_INO even where
+            // d_ino is not canonical (overlayfs); failure keeps
+            // the d_ino fallback. Either way the outcome is cached
+            // and the path released: at most one statx per entry,
+            // and only for entries actually queried.
+            if (!entry.ino_resolved) {
+                if (entry.path) |p| {
+                    if (lxStatxNoFollow(p)) |stx| {
+                        entry.ino = stx.ino;
+                    } else |_| {}
+                    entry.allocator.free(p);
+                    entry.path = null;
+                }
+                entry.ino_resolved = true;
+            }
+            break :blk entry.ino;
+        },
         else => 0,
     };
 }
