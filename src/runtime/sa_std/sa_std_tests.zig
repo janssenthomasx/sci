@@ -434,3 +434,42 @@ test "utf8ValidateFast matches std.unicode.utf8ValidateSlice (muse 50192)" {
     dense[300] = 0xff;
     try std.testing.expect(!utf8ValidateFast(dense[0..301]));
 }
+
+test "utf8ValidateFast dense delegation boundaries (muse 50373)" {
+    const alloc = std.testing.allocator;
+    // Sustained dense text past the 256 KiB delegation chunk, valid
+    // and with invalid bytes at and around chunk boundaries.
+    const dense_len = 300_000;
+    const dense = try alloc.alloc(u8, dense_len);
+    defer alloc.free(dense);
+    for (0..dense_len / 3) |k| @memcpy(dense[3 * k ..][0..3], "\xe4\xb8\xad");
+    try std.testing.expectEqual(std.unicode.utf8ValidateSlice(dense), utf8ValidateFast(dense));
+    for ([_]usize{ 0, 1, 191, 192, 193, 262_143, 262_144, 262_145, 262_336, dense_len - 1 }) |off| {
+        const saved = dense[off];
+        dense[off] = 0xff;
+        try std.testing.expectEqual(std.unicode.utf8ValidateSlice(dense), utf8ValidateFast(dense));
+        dense[off] = saved;
+    }
+    // Alternating single-char clusters (density sampling path),
+    // valid and invalid.
+    const alt_len = 400_000;
+    const alt = try alloc.alloc(u8, alt_len);
+    defer alloc.free(alt);
+    for (0..alt_len / 4) |k| @memcpy(alt[4 * k ..][0..4], "\xe4\xb8\xada");
+    try std.testing.expectEqual(std.unicode.utf8ValidateSlice(alt), utf8ValidateFast(alt));
+    alt[262_144] = 0x80;
+    try std.testing.expectEqual(std.unicode.utf8ValidateSlice(alt), utf8ValidateFast(alt));
+    // Dense head, ASCII tail, invalid tail byte.
+    const mix = try alloc.alloc(u8, 600_000);
+    defer alloc.free(mix);
+    for (0..100_000) |k| @memcpy(mix[3 * k ..][0..3], "\xe4\xb8\xad");
+    @memset(mix[300_000..], 'a');
+    try std.testing.expectEqual(std.unicode.utf8ValidateSlice(mix), utf8ValidateFast(mix));
+    mix[599_999] = 0xff;
+    try std.testing.expectEqual(std.unicode.utf8ValidateSlice(mix), utf8ValidateFast(mix));
+    // Truncated sequence at end of dense text.
+    try std.testing.expectEqual(
+        std.unicode.utf8ValidateSlice(dense[0 .. dense_len - 1]),
+        utf8ValidateFast(dense[0 .. dense_len - 1]),
+    );
+}
