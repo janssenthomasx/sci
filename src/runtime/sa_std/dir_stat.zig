@@ -334,9 +334,9 @@ pub fn dirEntryKindFromIo(kind: std.Io.File.Kind) u32 {
 pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHandle {
     if (comptime is_wasm) return error.Unsupported;
 
-    var out = std.array_list.Managed(DirEntrySnapshot).init(std.heap.page_allocator);
+    var out = std.array_list.Managed(DirEntrySnapshot).init(std.heap.smp_allocator);
     errdefer {
-        for (out.items) |entry| if (entry.name.len != 0) std.heap.page_allocator.free(entry.name);
+        for (out.items) |entry| if (entry.name.len != 0) std.heap.smp_allocator.free(entry.name);
         out.deinit();
     }
 
@@ -368,8 +368,8 @@ pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHand
                 const name = std.mem.sliceTo(@as([*:0]u8, @ptrCast(&linux_entry.name)), 0);
                 if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
 
-                const owned_name = try std.heap.page_allocator.dupe(u8, name);
-                errdefer std.heap.page_allocator.free(owned_name);
+                const owned_name = try std.heap.smp_allocator.dupe(u8, name);
+                errdefer std.heap.smp_allocator.free(owned_name);
                 // getdents d_ino is not canonical on all filesystems:
                 // on overlayfs a directory entry's d_ino differs from
                 // the inode statx reports for the same path, while
@@ -407,8 +407,8 @@ pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHand
             const next = try it.next();
             const entry = next orelse break;
             if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-            const owned_name = try std.heap.page_allocator.dupe(u8, entry.name);
-            errdefer std.heap.page_allocator.free(owned_name);
+            const owned_name = try std.heap.smp_allocator.dupe(u8, entry.name);
+            errdefer std.heap.smp_allocator.free(owned_name);
             try out.append(.{
                 .name = owned_name,
                 .kind = dirEntryKindFromIo(entry.kind),
@@ -417,5 +417,5 @@ pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHand
         }
     }
 
-    return .{ .allocator = std.heap.page_allocator, .entries = try out.toOwnedSlice() };
+    return .{ .allocator = std.heap.smp_allocator, .entries = try out.toOwnedSlice() };
 }

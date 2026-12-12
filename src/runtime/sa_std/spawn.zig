@@ -34,7 +34,14 @@ pub const SIGT = if (is_wasm) WasiSIG else std.posix.SIG;
 
 pub const FIRST_DYNAMIC_HANDLE: u64 = 4;
 
-pub var registry_slots = std.array_list.Managed(?Resource).init(std.heap.page_allocator);
+pub var registry_slots = std.array_list.Managed(?Resource).init(std.heap.smp_allocator);
+
+// Next-free hint for registerResourceLocked: scanning from slot 0
+// on every register is O(n) per string when handles accumulate
+// (owned strings are rarely closed), which made concat cost grow
+// linearly with the number of live strings. The cursor only moves
+// forward on register and is pulled back by takeResourceLocked.
+pub var registry_next_free: usize = 0;
 
 fn constU32s(ptr: ?[*]const u32, len: u64) ![]const u32 {
     const n = try lenAsUsize(len);
@@ -55,6 +62,7 @@ pub fn takeResourceLocked(handle: u64) ?Resource {
     if (idx >= registry_slots.items.len) return null;
     const resource = registry_slots.items[idx] orelse return null;
     registry_slots.items[idx] = null;
+    if (idx < registry_next_free) registry_next_free = idx;
     return resource;
 }
 

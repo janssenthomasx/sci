@@ -187,8 +187,16 @@ pub const NetAddressList = struct {
     }
 };
 
+// Owned-string buffers (concat / case / repeat / from_bytes / ...)
+// go through a general-purpose allocator, not page_allocator:
+// page_allocator mmaps a fresh page per string (~200us/op measured
+// at 20k concats, 4KiB RSS per small string). Producers must
+// register the buffer with this same allocator recorded
+// (openOwnedBufferAlloc) so the free path matches.
+pub const string_allocator = std.heap.smp_allocator;
+
 pub fn stringConcat(left: []const u8, right: []const u8) ![]u8 {
-    var bytes = try std.heap.page_allocator.alloc(u8, left.len + right.len);
+    var bytes = try string_allocator.alloc(u8, left.len + right.len);
     if (left.len != 0) std.mem.copyForwards(u8, bytes[0..left.len], left);
     if (right.len != 0) std.mem.copyForwards(u8, bytes[left.len .. left.len + right.len], right);
     return bytes;

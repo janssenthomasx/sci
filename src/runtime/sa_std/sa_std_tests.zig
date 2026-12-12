@@ -30,6 +30,7 @@ const allocPthreadHandle = @import("../sa_std.zig").allocPthreadHandle;
 const applySigpipeIgnore = @import("../sa_std.zig").applySigpipeIgnore;
 const buildInterfaceAddressesJson = @import("../sa_std.zig").buildInterfaceAddressesJson;
 const builtin = @import("../sa_std.zig").builtin;
+const utf8ValidateFast = @import("../sa_std.zig").utf8ValidateFast;
 const ensureSocketHandle = @import("../sa_std.zig").ensureSocketHandle;
 const expectTimeoutRoundedUpWithin = @import("../sa_std.zig").expectTimeoutRoundedUpWithin;
 const fail = @import("../sa_std.zig").fail;
@@ -370,4 +371,105 @@ test "raw socket creation validates shape and registers a datagram handle" {
     } else {
         try std.testing.expectEqual(@as(u64, 0), ping_handle);
     }
+}
+
+test "utf8ValidateFast matches std.unicode.utf8ValidateSlice (muse 50192)" {
+    const cases = [_][]const u8{
+        "",
+        "hello world\n",
+        "a\x00b\x00",
+        "caf\xc3\xa9",
+        "\xc2\x80",
+        "\xdf\xbf",
+        "\xe4\xb8\xad\xe6\x96\x87",
+        "\xe0\xa0\x80",
+        "\xed\x9f\xbf",
+        "\xee\x80\x80",
+        "\xf0\x9f\x98\x80",
+        "\xf0\x90\x80\x80",
+        "\xf4\x8f\xbf\xbf",
+        "\xff",
+        "\xfe",
+        "\xc0\x80",
+        "\xc1\xbf",
+        "\xe0\x80\x80",
+        "\xe0\x9f\xbf",
+        "\xf0\x80\x80\x80",
+        "\xf0\x8f\xbf\xbf",
+        "\xed\xa0\x80",
+        "\xed\xbf\xbf",
+        "\xf4\x90\x80\x80",
+        "\xf5\x80\x80\x80",
+        "\xc3",
+        "\xe4\xb8",
+        "\xf0\x9f\x98",
+        "abc\xe4\xb8",
+        "\x80",
+        "a\xbfb",
+        "\xc2\x41",
+        "\xe4\xb8\x41",
+        "\xf0\x9f\x98\x41",
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(std.unicode.utf8ValidateSlice(c), utf8ValidateFast(c));
+    }
+    // ASCII runs and sequences straddling the 8/16/32-byte scan
+    // boundaries, valid and invalid.
+    var buf: [128]u8 = undefined;
+    const tails = [_][]const u8{ "\xff", "\xed\xa0\x80", "\xe4\xb8\xad", "\xf0\x9f\x98\x80", "\xe4\xb8", "\xc3\xa9" };
+    for ([_]usize{ 0, 1, 6, 7, 8, 9, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64 }) |pad| {
+        @memset(buf[0..pad], 'a');
+        for (tails) |tail| {
+            @memcpy(buf[pad..][0..tail.len], tail);
+            const slice = buf[0 .. pad + tail.len];
+            try std.testing.expectEqual(std.unicode.utf8ValidateSlice(slice), utf8ValidateFast(slice));
+        }
+        const ascii = buf[0..pad];
+        try std.testing.expectEqual(std.unicode.utf8ValidateSlice(ascii), utf8ValidateFast(ascii));
+    }
+    // Dense multibyte, with and without an invalid tail.
+    var dense: [301]u8 = undefined;
+    for (0..100) |k| @memcpy(dense[3 * k ..][0..3], "\xe4\xb8\xad");
+    try std.testing.expect(utf8ValidateFast(dense[0..300]));
+    dense[300] = 0xff;
+    try std.testing.expect(!utf8ValidateFast(dense[0..301]));
+}
+
+test "utf8ValidateFast dense delegation boundaries (muse 50373)" {
+    const alloc = std.testing.allocator;
+    // Sustained dense text past the 256 KiB delegation chunk, valid
+    // and with invalid bytes at and around chunk boundaries.
+    const dense_len = 300_000;
+    const dense = try alloc.alloc(u8, dense_len);
+    defer alloc.free(dense);
+    for (0..dense_len / 3) |k| @memcpy(dense[3 * k ..][0..3], "\xe4\xb8\xad");
+    try std.testing.expectEqual(std.unicode.utf8ValidateSlice(dense), utf8ValidateFast(dense));
+    for ([_]usize{ 0, 1, 191, 192, 193, 262_143, 262_144, 262_145, 262_336, dense_len - 1 }) |off| {
+        const saved = dense[off];
+        dense[off] = 0xff;
+        try std.testing.expectEqual(std.unicode.utf8ValidateSlice(dense), utf8ValidateFast(dense));
+        dense[off] = saved;
+    }
+    // Alternating single-char clusters (density sampling path),
+    // valid and invalid.
+    const alt_len = 400_000;
+    const alt = try alloc.alloc(u8, alt_len);
+    defer alloc.free(alt);
+    for (0..alt_len / 4) |k| @memcpy(alt[4 * k ..][0..4], "\xe4\xb8\xada");
+    try std.testing.expectEqual(std.unicode.utf8ValidateSlice(alt), utf8ValidateFast(alt));
+    alt[262_144] = 0x80;
+    try std.testing.expectEqual(std.unicode.utf8ValidateSlice(alt), utf8ValidateFast(alt));
+    // Dense head, ASCII tail, invalid tail byte.
+    const mix = try alloc.alloc(u8, 600_000);
+    defer alloc.free(mix);
+    for (0..100_000) |k| @memcpy(mix[3 * k ..][0..3], "\xe4\xb8\xad");
+    @memset(mix[300_000..], 'a');
+    try std.testing.expectEqual(std.unicode.utf8ValidateSlice(mix), utf8ValidateFast(mix));
+    mix[599_999] = 0xff;
+    try std.testing.expectEqual(std.unicode.utf8ValidateSlice(mix), utf8ValidateFast(mix));
+    // Truncated sequence at end of dense text.
+    try std.testing.expectEqual(
+        std.unicode.utf8ValidateSlice(dense[0 .. dense_len - 1]),
+        utf8ValidateFast(dense[0 .. dense_len - 1]),
+    );
 }

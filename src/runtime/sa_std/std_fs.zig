@@ -95,7 +95,9 @@ fn fsPathContext(path: []const u8, write: bool) !*@import("../sa_policy.zig").Po
 
 pub fn readWholeFile(path: []const u8, cap: usize) ![]u8 {
     const ctx = try fsPathContext(path, false);
-    const a = std.heap.page_allocator;
+    // smp, not page: per-file buffers must not mmap a page each;
+    // callers record this allocator in the buffer resource.
+    const a = std.heap.smp_allocator;
     switch (ctx.policy.fs.mode) {
         .allow, .audit => {
             const file = try sio.cwd().openFile(path, .{ .mode = .read_only });

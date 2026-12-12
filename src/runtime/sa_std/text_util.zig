@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 pub const EnvVarJson = @import("../sa_std.zig").EnvVarJson;
 pub const JsonWriterHandle = @import("../sa_std.zig").JsonWriterHandle;
 const SA_JSON_KIND_ARRAY = @import("consts.zig").SA_JSON_KIND_ARRAY;
@@ -435,6 +436,154 @@ pub fn formatIpv6Segments(buffer: []u8, segments: *const [8]u16) ![]u8 {
 /// Out-of-range codes (negative, > 0x10FFFF, surrogate halves) yield the
 /// U+FFFD replacement bytes: the subset has no exceptions, and a specified
 /// replacement beats a silent wrong encoding. Fresh buffer handle.
+
+/// Whole-slice UTF-8 validation with an ASCII fast path (muse 50192,
+/// dense-multibyte fix muse 50373).
+///
+/// `std.unicode.utf8ValidateSlice` is SIMD-fast in optimized builds
+/// but a scalar byte loop in Debug, and the shipped sa_std archive
+/// is built Debug by default: validating a 100 MB ASCII file cost
+/// ~0.36-0.43 s there, over half of `sa_fs_read_to_string`. The
+/// Debug path below scans 32 bytes per iteration as four u64 words
+/// (SWAR high-bit test); a word containing a non-ASCII byte jumps
+/// straight to that byte (little-endian ctz) and decodes the whole
+/// adjacent multibyte cluster with the same strict rules as
+/// `utf8ScalarAt` (overlong forms, surrogates, and values above
+/// U+10FFFF rejected), then resumes the wide scan.
+///
+/// Restarting the wide scan after every single sequence (the first
+/// 50192 form) regressed dense multibyte text against the std
+/// validator (+11% read_to_string at 62% multibyte bytes, far more
+/// at higher density), and the bare decode loop is itself slower
+/// than std's Debug decode ring, so sustained dense stretches are
+/// delegated to `std.unicode.utf8ValidateSlice` in bounded 256 KiB
+/// chunks: a cluster longer than 192 bytes, or a sampled density
+/// above 70% multibyte bytes over 128 clusters. Chunk delegation
+/// is bounded so an ASCII tail after a dense head keeps the wide
+/// scan. Optimized builds keep the std validator throughout.
+/// Semantics are identical either way: true iff the slice is
+/// well-formed UTF-8.
+pub fn utf8ValidateFast(bytes: []const u8) bool {
+    if (comptime builtin.mode != .debug) return std.unicode.utf8ValidateSlice(bytes);
+    if (comptime builtin.target.cpu.arch.endian() != .little) return std.unicode.utf8ValidateSlice(bytes);
+    const p = bytes.ptr;
+    const n = bytes.len;
+    var i: usize = 0;
+    var clusters: usize = 0;
+    var cluster_bytes_sum: usize = 0;
+    var sample_start: usize = 0;
+    outer: while (i + 32 <= n) {
+        inline for (0..4) |k| {
+            const word: u64 = @as(*align(1) const u64, @ptrCast(p + i + 8 * k)).*;
+            const mask = word & 0x8080_8080_8080_8080;
+            if (mask != 0) {
+                const hit_off = 8 * k + (@ctz(mask) >> 3);
+                i += hit_off;
+                const cluster_start = i;
+                const w0 = utf8DecodeWidthAt(p, n, i);
+                if (w0 == 0) return false;
+                i += w0;
+                if (i < n and p[i] >= 0x80) {
+                    const limit = @min(n, cluster_start + 192);
+                    while (i < limit and p[i] >= 0x80) {
+                        const width = utf8DecodeWidthAt(p, n, i);
+                        if (width == 0) return false;
+                        i += width;
+                    }
+                    if (i >= limit and i < n and p[i] >= 0x80) {
+                        i = utf8DelegateChunk(bytes, i) orelse return false;
+                        clusters = 0;
+                        cluster_bytes_sum = 0;
+                        continue :outer;
+                    }
+                }
+                const cluster_bytes = i - cluster_start;
+                // A short cluster after a long ASCII gap cannot be
+                // part of a dense stretch; skip the sampling
+                // bookkeeping so sparse text keeps the old cost.
+                if (hit_off >= 16 and cluster_bytes <= 24) {
+                    clusters = 0;
+                    cluster_bytes_sum = 0;
+                    continue :outer;
+                }
+                if (clusters == 0) sample_start = cluster_start;
+                clusters += 1;
+                cluster_bytes_sum += cluster_bytes;
+                if (clusters == 128) {
+                    const cycle = i - sample_start;
+                    const dense = cluster_bytes_sum * 10 > cycle * 7;
+                    clusters = 0;
+                    cluster_bytes_sum = 0;
+                    if (dense) {
+                        i = utf8DelegateChunk(bytes, i) orelse return false;
+                    }
+                }
+                continue :outer;
+            }
+        }
+        i += 32;
+    }
+    while (i < n) {
+        if (p[i] < 0x80) {
+            i += 1;
+            continue;
+        }
+        const width = utf8DecodeWidthAt(p, n, i);
+        if (width == 0) return false;
+        i += width;
+    }
+    return true;
+}
+
+/// Validates a bounded chunk starting at sequence boundary `i` with
+/// the std validator and returns the offset just past it, or null
+/// when the chunk is not well-formed. The chunk end is trimmed back
+/// to a sequence boundary so a sequence straddling the end is left
+/// for the caller; an invalid sequence at the trim point is also
+/// left for the caller, which rejects it on the next decode.
+fn utf8DelegateChunk(bytes: []const u8, i: usize) ?usize {
+    const p = bytes.ptr;
+    const n = bytes.len;
+    var end = @min(n, i + 262144);
+    if (end < n and (p[end] & 0xc0) == 0x80) {
+        var j = end;
+        var back: usize = 0;
+        while (back < 4 and j > i and (p[j] & 0xc0) == 0x80) {
+            j -= 1;
+            back += 1;
+        }
+        if (j > i and p[j] >= 0xc2) {
+            const w = utf8DecodeWidthAt(p, n, j);
+            if (w == 0 or j + w > end) end = j;
+        }
+    }
+    if (!std.unicode.utf8ValidateSlice(bytes[i..end])) return null;
+    return end;
+}
+
+/// Width of the multibyte sequence starting at `i` (caller ensures
+/// `p[i] >= 0x80` and `i < n`), or 0 when it is not well-formed.
+/// Mirrors the rejection rules of `utf8ScalarAt` exactly.
+inline fn utf8DecodeWidthAt(p: [*]const u8, n: usize, i: usize) usize {
+    const b0 = p[i];
+    const width: usize = if (b0 >= 0xc2 and b0 <= 0xdf) 2 else if (b0 >= 0xe0 and b0 <= 0xef) 3 else if (b0 >= 0xf0 and b0 <= 0xf4) 4 else return 0;
+    if (i + width > n) return 0;
+    const b1 = p[i + 1];
+    if (b1 < 0x80 or b1 > 0xbf) return 0;
+    if (width == 2) return 2;
+    const b2 = p[i + 2];
+    if (b2 < 0x80 or b2 > 0xbf) return 0;
+    if (width == 3) {
+        if (b0 == 0xe0 and b1 < 0xa0) return 0;
+        if (b0 == 0xed and b1 >= 0xa0) return 0;
+        return 3;
+    }
+    const b3 = p[i + 3];
+    if (b3 < 0x80 or b3 > 0xbf) return 0;
+    if (b0 == 0xf0 and b1 < 0x90) return 0;
+    if (b0 == 0xf4 and b1 >= 0x90) return 0;
+    return 4;
+}
 
 pub fn utf8ScalarAt(bytes: []const u8, index: usize) !struct { scalar: u32, width: usize } {
     if (index >= bytes.len) return error.FileNotFound;

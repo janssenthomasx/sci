@@ -89,15 +89,25 @@ pub fn writeFormattedInto(out: ?[*]u8, out_cap: u64, out_len: ?*u64, text: []con
 }
 
 pub fn openOwnedBuffer(bytes: []u8) !u64 {
-    return registerResource(.{ .fmt = .{ .allocator = std.heap.page_allocator, .bytes = bytes } }) catch |err| {
-        std.heap.page_allocator.free(bytes);
+    return openOwnedBufferAlloc(std.heap.page_allocator, bytes);
+}
+
+// Allocator-explicit form: the recorded allocator must be the one
+// that allocated `bytes`, since resource deinit frees through it.
+pub fn openOwnedBufferAlloc(allocator: std.mem.Allocator, bytes: []u8) !u64 {
+    return registerResource(.{ .fmt = .{ .allocator = allocator, .bytes = bytes } }) catch |err| {
+        allocator.free(bytes);
         return err;
     };
 }
 
 pub fn openOwnedByteBuffer(bytes: []u8) !u64 {
-    return registerResource(.{ .buffer = .{ .allocator = std.heap.page_allocator, .bytes = bytes } }) catch |err| {
-        std.heap.page_allocator.free(bytes);
+    return openOwnedByteBufferAlloc(std.heap.page_allocator, bytes);
+}
+
+pub fn openOwnedByteBufferAlloc(allocator: std.mem.Allocator, bytes: []u8) !u64 {
+    return registerResource(.{ .buffer = .{ .allocator = allocator, .bytes = bytes } }) catch |err| {
+        allocator.free(bytes);
         return err;
     };
 }

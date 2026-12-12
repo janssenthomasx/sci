@@ -8,6 +8,7 @@ const isAsciiWhitespace = @import("../sa_std.zig").isAsciiWhitespace;
 const utf8CharRangeAt = @import("../sa_std.zig").utf8CharRangeAt;
 const utf8LossyInvalidWidth = @import("../sa_std.zig").utf8LossyInvalidWidth;
 const utf8ScalarAt = @import("../sa_std.zig").utf8ScalarAt;
+const utf8ValidateFast = @import("../sa_std.zig").utf8ValidateFast;
 
 pub export fn sa_str_is_ascii(ptr: ?[*]const u8, len: u64) i32 {
     const bytes = constBytes(ptr, len) catch return 0;
@@ -38,11 +39,7 @@ pub export fn sa_str_utf8_char_count(ptr: ?[*]const u8, len: u64) u64 {
 
 pub export fn sa_str_utf8_validate(ptr: ?[*]const u8, len: u64) i32 {
     const bytes = constBytes(ptr, len) catch |err| return finishErr(err);
-    var byte_index: usize = 0;
-    while (byte_index < bytes.len) {
-        const decoded = utf8ScalarAt(bytes, byte_index) catch |err| return finishErr(err);
-        byte_index += decoded.width;
-    }
+    if (!utf8ValidateFast(bytes)) return finish(SA_STD_ERR_INVALID_ARGUMENT);
     return finish(SA_STD_OK);
 }
 
