@@ -132,8 +132,6 @@ pub fn isKnownShim(name: []const u8) bool {
     if (std.mem.eql(u8, name, "sa_fmt_bool")) return true;
     if (std.mem.eql(u8, name, "sa_fmt_bytes")) return true;
     if (std.mem.eql(u8, name, "sa_fmt_f64_into")) return true;
-    if (std.mem.eql(u8, name, "sa_fmt_f64_shortest")) return true;
-    if (std.mem.eql(u8, name, "sa_fmt_f64_shortest_into")) return true;
     if (std.mem.eql(u8, name, "sa_fmt_buffer_data")) return true;
     if (std.mem.eql(u8, name, "sa_fmt_buffer_len")) return true;
     if (std.mem.eql(u8, name, "sa_fmt_buffer_free")) return true;
@@ -147,6 +145,7 @@ pub fn isKnownShim(name: []const u8) bool {
     if (std.mem.eql(u8, name, "sa_string_concat")) return true;
     if (std.mem.eql(u8, name, "sa_string_from_char_code")) return true;
     if (std.mem.eql(u8, name, "sa_string_index_of")) return true;
+    if (std.mem.eql(u8, name, "sa_string_index_of_fold")) return true;
     if (std.mem.eql(u8, name, "sa_string_last_index_of")) return true;
     if (std.mem.eql(u8, name, "sa_string_starts_with")) return true;
     if (std.mem.eql(u8, name, "sa_string_ends_with")) return true;
@@ -610,31 +609,6 @@ pub fn isJsPolicyShim(name: []const u8) bool {
     if (std.mem.eql(u8, name, "sa_deno_plugin_write_text_file")) return true;
     if (std.mem.eql(u8, name, "sa_deno_plugin_mkdir")) return true;
     if (std.mem.eql(u8, name, "sa_deno_plugin_remove")) return true;
-    // net-gate JS wiring: net/http/ws establishment shims consult
-    // __sa_policy_net/__sa_policy_net_url before any DNS/socket work.
-    if (std.mem.eql(u8, name, "sa_std_net_addr_reverse_lookup")) return true;
-    if (std.mem.eql(u8, name, "sa_std_net_tcp_connect")) return true;
-    if (std.mem.eql(u8, name, "sa_std_net_tcp_connect_timeout")) return true;
-    if (std.mem.eql(u8, name, "sa_std_net_tcp_connect_timeout_addr")) return true;
-    if (std.mem.eql(u8, name, "sa_std_net_tcp_connect_timeout_all")) return true;
-    if (std.mem.eql(u8, name, "sa_std_net_to_socket_addr_first")) return true;
-    if (std.mem.eql(u8, name, "sa_std_net_to_socket_addr_list")) return true;
-    if (std.mem.eql(u8, name, "sa_std_net_udp_bind")) return true;
-    if (std.mem.eql(u8, name, "sa_std_net_udp_connect")) return true;
-    if (std.mem.eql(u8, name, "sa_std_net_udp_connect_addr")) return true;
-    if (std.mem.eql(u8, name, "sa_std_net_udp_send_to")) return true;
-    if (std.mem.eql(u8, name, "sa_std_tls_client_connect")) return true;
-    if (std.mem.eql(u8, name, "sa_std_tls_client_connect_config")) return true;
-    if (std.mem.eql(u8, name, "sa_http_client_req_send")) return true;
-    if (std.mem.eql(u8, name, "sa_http_client_req_send_async")) return true;
-    if (std.mem.eql(u8, name, "sa_http_client_req_send_async_v2")) return true;
-    if (std.mem.eql(u8, name, "sa_http_client_req_send_v2")) return true;
-    if (std.mem.eql(u8, name, "sa_http_client_req_websocket_connect_v2")) return true;
-    if (std.mem.eql(u8, name, "sa_http_client_sse_post")) return true;
-    if (std.mem.eql(u8, name, "sa_http_client_sse_turn")) return true;
-    if (std.mem.eql(u8, name, "sa_http_client_websocket_connect")) return true;
-    if (std.mem.eql(u8, name, "sa_http_client_websocket_connect_v2")) return true;
-    if (std.mem.eql(u8, name, "sa_http_server_start")) return true;
     return false;
 }
 

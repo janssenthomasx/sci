@@ -46,6 +46,49 @@ pub export fn sa_string_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?
     return -1;
 }
 
+
+fn foldAscii(byte: u8) u8 {
+    return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
+}
+
+/// ASCII case-insensitive index_of (sagrep -i de-copy, 52059): like
+/// sa_string_index_of but Horspool skip table and compare fold ASCII
+/// case on both sides, so no lowered haystack copy is materialised.
+/// Non-ASCII bytes compare exactly.
+pub export fn sa_string_index_of_fold(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?[*]const u8, ndl_len: u64, from: u64) i32 {
+    const hay = constBytes(hay_ptr, hay_len) catch return -1;
+    const ndl = constBytes(ndl_ptr, ndl_len) catch return -1;
+    const start: usize = @as(usize, @intCast(@min(from, hay_len)));
+    if (ndl.len == 0) return @as(i32, @intCast(@min(start, hay.len)));
+    if (ndl.len > hay.len or start > hay.len - ndl.len) return -1;
+    if (ndl.len == 1) {
+        const want = foldAscii(ndl[0]);
+        var i: usize = start;
+        while (i < hay.len) : (i += 1) {
+            if (foldAscii(hay[i]) == want) return @as(i32, @intCast(i));
+        }
+        return -1;
+    }
+    var skip: [256]usize = @splat(ndl.len);
+    for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
+        skip[foldAscii(byte)] = ndl.len - 1 - j;
+    }
+    var i: usize = start;
+    const last = hay.len - ndl.len;
+    while (i <= last) {
+        var ok = true;
+        for (ndl, 0..) |byte, j| {
+            if (foldAscii(hay[i + j]) != foldAscii(byte)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return @as(i32, @intCast(i));
+        i += skip[foldAscii(hay[i + ndl.len - 1])];
+    }
+    return -1;
+}
+
 pub export fn sa_string_last_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?[*]const u8, ndl_len: u64, from: u64) i32 {
     const hay = constBytes(hay_ptr, hay_len) catch return -1;
     const ndl = constBytes(ndl_ptr, ndl_len) catch return -1;

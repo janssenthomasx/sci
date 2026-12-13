@@ -20,7 +20,7 @@ extern "C" {
 #define SA_STD_ERR_NET 7
 #define SA_STD_ERR_UNSUPPORTED 8
 #define SA_STD_ERR_TRUNCATED 9
-#define SA_STD_ERR_PERMISSION_DENIED 10 /* runtime authorization denied */
+/* 10 is SA_STD_ERR_PERMISSION_DENIED (runtime policy; Zig-side define). */
 #define SA_STD_ERR_ALREADY_EXISTS 11
 /* 12 is the PostgreSQL server-error status: the server answered an
  * ErrorResponse; see sa_pg_last_sqlstate / sa_pg_last_error. */
@@ -173,9 +173,6 @@ uint64_t sa_io_stdin(void);
 uint64_t sa_io_stdout(void);
 uint64_t sa_io_stderr(void);
 
-/* On Linux, public raw-fd transfer, borrow, duplication and close are trusted
-   host interop. The handle-to-handle sa_std_fd_dup and ordinary sa_std_close
-   keep their managed semantics; policy denial never transfers ownership. */
 int32_t sa_std_fd_as_raw(uint64_t handle, int32_t *out_fd);
 int32_t sa_std_fd_dup(uint64_t handle, uint64_t *out_handle);
 int32_t sa_std_fd_dup_raw(int32_t fd, uint64_t *out_handle);
@@ -196,9 +193,7 @@ int32_t sa_hmac_sha256_hex(const uint8_t *key, uint64_t key_len, const uint8_t *
 int32_t sa_hmac_sha1_hex(const uint8_t *key, uint64_t key_len, const uint8_t *msg, uint64_t msg_len, uint8_t *out, uint64_t out_cap, uint64_t *out_len);
 /* MySQL/MariaDB client (src/runtime/sa_mysql_client.zig). Handles are
  * opaque u64 (0 = invalid). Statuses: 0 ok; -1 unsupported, -5 I/O,
- * -12 out of memory, -13 permission denied (host-authority net
- * gate, connect direction, checked before DNS/dial; no handle
- * handed back), -22 invalid argument; -101 server ERR packet
+ * -12 out of memory, -22 invalid argument; -101 server ERR packet
  * (see sa_mysql_errno/sqlstate/error_message), -102 protocol error,
  * -103 caching_sha2 full auth requires TLS or RSA, -104 unknown
  * auth plugin. */
@@ -766,7 +761,6 @@ uint32_t sa_std_process_parent_id(void);
 uint32_t sa_std_process_user_id(void);
 uint32_t sa_std_process_group_id(void);
 void sa_std_process_abort(void);
-void sa_sys_exit(int32_t code);
 int32_t sa_std_process_child_id(uint64_t handle, uint32_t *out_pid);
 int32_t sa_std_process_pidfd(uint64_t handle, uint64_t *out_pidfd);
 int32_t sa_std_process_into_pidfd(uint64_t handle, uint64_t *out_pidfd);
@@ -842,6 +836,7 @@ void sa_mem_free(void *ptr);
 uint64_t sa_string_concat(const uint8_t *left, uint64_t left_len, const uint8_t *right, uint64_t right_len);
 uint64_t sa_string_from_char_code(int32_t code);
 int32_t sa_string_index_of(const uint8_t *hay_ptr, uint64_t hay_len, const uint8_t *ndl_ptr, uint64_t ndl_len, uint64_t from);
+int32_t sa_string_index_of_fold(const uint8_t *hay_ptr, uint64_t hay_len, const uint8_t *ndl_ptr, uint64_t ndl_len, uint64_t from);
 int32_t sa_string_last_index_of(const uint8_t *hay_ptr, uint64_t hay_len, const uint8_t *ndl_ptr, uint64_t ndl_len, uint64_t from);
 int32_t sa_string_starts_with(const uint8_t *hay_ptr, uint64_t hay_len, const uint8_t *ndl_ptr, uint64_t ndl_len);
 int32_t sa_string_ends_with(const uint8_t *hay_ptr, uint64_t hay_len, const uint8_t *ndl_ptr, uint64_t ndl_len);
@@ -913,7 +908,6 @@ double sa_math_log1p(double x);
 double sa_math_frexp(double x, int *exp_out);
 uint64_t sa_fmt_u64(uint64_t value, uint32_t base);
 uint64_t sa_fmt_f64(double value, uint32_t precision);
-uint64_t sa_fmt_f64_shortest(double value);
 uint64_t sa_fmt_bool(uint8_t value);
 uint64_t sa_fmt_bytes(const uint8_t *buf, uint64_t len);
 int32_t sa_fmt_i64_into(int64_t value, uint32_t base, uint8_t *out, uint64_t out_cap, uint64_t *out_len);
@@ -922,7 +916,6 @@ void sa_assert_eq_i64(int64_t actual, int64_t expected, int32_t code);
 void sa_assert_eq_i64_at(int64_t actual, int64_t expected, int32_t code, const uint8_t *file, uint64_t file_len, uint32_t line, uint32_t col);
 int32_t sa_fmt_u64_into(uint64_t value, uint32_t base, uint8_t *out, uint64_t out_cap, uint64_t *out_len);
 int32_t sa_fmt_f64_into(double value, uint32_t precision, uint8_t *out, uint64_t out_cap, uint64_t *out_len);
-int32_t sa_fmt_f64_shortest_into(double value, uint8_t *out, uint64_t out_cap, uint64_t *out_len);
 int32_t sa_fmt_bool_into(uint8_t value, uint8_t *out, uint64_t out_cap, uint64_t *out_len);
 int32_t sa_fmt_bytes_into(const uint8_t *buf, uint64_t len, uint8_t *out, uint64_t out_cap, uint64_t *out_len);
 
@@ -1220,9 +1213,6 @@ int32_t sa_cookie_value(uint64_t handle, const uint8_t **out_ptr, uint64_t *out_
 /* HTTP server. Handles are opaque pointers; integer returns are status codes. */
 uint32_t sa_http_server_accept(void *server, void **out_req);
 uint32_t sa_http_server_accept_v2(void *server, uint32_t timeout_ms, void **out_req);
-/* Empty queue: would_block (1) without parking. Nonzero parse_ms governs
- * fresh heads and post-parse reads; recycled heads keep their usual probe. */
-uint32_t sa_http_server_try_ready_v2(void *server, uint32_t parse_ms, void **out_req);
 uint32_t sa_http_server_free(void *server);
 uint32_t sa_http_server_free_v2(void *server);
 uint32_t sa_http_server_new(void **out_server);
@@ -1542,10 +1532,7 @@ int32_t sa_std_ws_client_supported(uint32_t *out_supported);
 
 /* PostgreSQL wire-protocol v3 client (src/runtime/sa_pg.zig).
  * Synchronous, caller-serialized per connection; see sa_std/postgres.sai
- * for the status model (12 = SA_STD_ERR_PG_SERVER) and semantics.
- * sa_pg_connect passes the host-authority net gate (connect
- * direction, port 0 = 5432) before DNS/dial; denied = 10
- * (SA_STD_ERR_PERMISSION_DENIED), no handle handed back. */
+ * for the status model (12 = SA_STD_ERR_PG_SERVER) and semantics. */
 int32_t sa_pg_connect(const uint8_t *host, uint64_t host_len, uint32_t port, const uint8_t *user, uint64_t user_len, const uint8_t *password, uint64_t password_len, const uint8_t *database, uint64_t database_len, uint32_t timeout_ms, uint32_t ssl_mode, uint64_t *out_handle);
 int32_t sa_pg_close(uint64_t handle);
 int32_t sa_pg_server_version(uint64_t handle, uint8_t *out, uint64_t cap, uint64_t *out_len);

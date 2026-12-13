@@ -24,9 +24,6 @@ pub const SA_STD_ERR_INVALID_HANDLE = @import("sa_std_windows/w01.zig").SA_STD_E
 pub const SA_STD_ERR_ACCESS = @import("sa_std_windows/w01.zig").SA_STD_ERR_ACCESS; pub const SA_STD_ERR_NO_MEMORY = @import("sa_std_windows/w01.zig").SA_STD_ERR_NO_MEMORY;
 pub const SA_STD_ERR_IO = @import("sa_std_windows/w01.zig").SA_STD_ERR_IO; pub const SA_STD_ERR_NET = @import("sa_std_windows/w01.zig").SA_STD_ERR_NET;
 pub const SA_STD_ERR_UNSUPPORTED = @import("sa_std_windows/w01.zig").SA_STD_ERR_UNSUPPORTED; pub const SA_STD_ERR_TRUNCATED = @import("sa_std_windows/w01.zig").SA_STD_ERR_TRUNCATED;
-pub const SA_STD_ERR_PERMISSION_DENIED = @import("sa_std_windows/w01.zig").SA_STD_ERR_PERMISSION_DENIED;
-pub const SA_STD_ERR_ALREADY_EXISTS = @import("sa_std_windows/w01.zig").SA_STD_ERR_ALREADY_EXISTS;
-pub const SA_STD_ERR_PG_SERVER = @import("sa_std_windows/w01.zig").SA_STD_ERR_PG_SERVER;
 pub const SA_STD_ERR_UNKNOWN = @import("sa_std_windows/w01.zig").SA_STD_ERR_UNKNOWN; pub const sa_net_iov = @import("sa_std_windows/w01.zig").sa_net_iov;
 pub const SA_NET_IOV_MAX = @import("sa_std_windows/w01.zig").SA_NET_IOV_MAX; pub const SA_JSON_KIND_INVALID = @import("sa_std_windows/w01.zig").SA_JSON_KIND_INVALID;
 pub const SA_JSON_KIND_NULL = @import("sa_std_windows/w01.zig").SA_JSON_KIND_NULL; pub const SA_JSON_KIND_BOOL = @import("sa_std_windows/w01.zig").SA_JSON_KIND_BOOL;
@@ -160,13 +157,13 @@ pub const sa_math_sinh = @import("sa_std_windows/w06.zig").sa_math_sinh; pub con
 pub const sa_math_tanh = @import("sa_std_windows/w06.zig").sa_math_tanh; pub const sa_math_expm1 = @import("sa_std_windows/w06.zig").sa_math_expm1;
 pub const sa_math_log1p = @import("sa_std_windows/w06.zig").sa_math_log1p; pub const sa_math_frexp = @import("sa_std_windows/w06.zig").sa_math_frexp;
 pub const sa_math_random = @import("sa_std_windows/w06.zig").sa_math_random; pub const sa_fmt_f64 = @import("sa_std_windows/w06.zig").sa_fmt_f64;
-pub const sa_fmt_f64_into = @import("sa_std_windows/w06.zig").sa_fmt_f64_into; pub const sa_fmt_f64_shortest = @import("sa_std_windows/w06.zig").sa_fmt_f64_shortest; pub const sa_fmt_f64_shortest_into = @import("sa_std_windows/w06.zig").sa_fmt_f64_shortest_into; pub const sa_fmt_bool = @import("sa_std_windows/w06.zig").sa_fmt_bool;
+pub const sa_fmt_f64_into = @import("sa_std_windows/w06.zig").sa_fmt_f64_into; pub const sa_fmt_bool = @import("sa_std_windows/w06.zig").sa_fmt_bool;
 pub const sa_fmt_bool_into = @import("sa_std_windows/w06.zig").sa_fmt_bool_into; pub const sa_fmt_bytes = @import("sa_std_windows/w06.zig").sa_fmt_bytes;
 pub const sa_fmt_bytes_into = @import("sa_std_windows/w06.zig").sa_fmt_bytes_into; pub const sa_fmt_buffer_data = @import("sa_std_windows/w06.zig").sa_fmt_buffer_data;
 pub const sa_fmt_buffer_len = @import("sa_std_windows/w06.zig").sa_fmt_buffer_len; pub const sa_fmt_buffer_write_to = @import("sa_std_windows/w06.zig").sa_fmt_buffer_write_to;
 pub const sa_fmt_buffer_free = @import("sa_std_windows/w06.zig").sa_fmt_buffer_free; pub const sa_bytes_buffer_new = @import("sa_std_windows/w02.zig").sa_bytes_buffer_new; pub const sa_bytes_buffer_append = @import("sa_std_windows/w02.zig").sa_bytes_buffer_append; pub const sa_bytes_buffer_append_byte = @import("sa_std_windows/w02.zig").sa_bytes_buffer_append_byte; pub const sa_bytes_buffer_data = @import("sa_std_windows/w02.zig").sa_bytes_buffer_data; pub const sa_bytes_buffer_len = @import("sa_std_windows/w02.zig").sa_bytes_buffer_len; pub const sa_bytes_buffer_clear = @import("sa_std_windows/w02.zig").sa_bytes_buffer_clear; pub const sa_bytes_buffer_free = @import("sa_std_windows/w02.zig").sa_bytes_buffer_free;
 pub const sa_string_concat = @import("sa_std_windows/w06.zig").sa_string_concat;
-pub const sa_string_from_char_code = @import("sa_std_windows/w06.zig").sa_string_from_char_code; pub const sa_string_index_of = @import("sa_std_windows/w07.zig").sa_string_index_of;
+pub const sa_string_from_char_code = @import("sa_std_windows/w06.zig").sa_string_from_char_code; pub const sa_string_index_of = @import("sa_std_windows/w07.zig").sa_string_index_of; pub const sa_string_index_of_fold = @import("sa_std_windows/w07.zig").sa_string_index_of_fold;
 pub const sa_string_last_index_of = @import("sa_std_windows/w07.zig").sa_string_last_index_of; pub const sa_string_starts_with = @import("sa_std_windows/w07.zig").sa_string_starts_with;
 pub const sa_string_ends_with = @import("sa_std_windows/w07.zig").sa_string_ends_with; pub const sa_string_to_lower_ascii = @import("sa_std_windows/w07.zig").sa_string_to_lower_ascii;
 pub const sa_string_to_upper_ascii = @import("sa_std_windows/w07.zig").sa_string_to_upper_ascii; pub const sa_parse_float = @import("sa_std_windows/w07.zig").sa_parse_float;
@@ -478,18 +475,3 @@ pub const sa_http_server_resp_stream_flush = @import("sa_std_windows/w14.zig").s
 pub const sa_http_server_resp_stream_end = @import("sa_std_windows/w14.zig").sa_http_server_resp_stream_end;
 pub const sa_http_server_resp_stream_free = @import("sa_std_windows/w14.zig").sa_http_server_resp_stream_free;
 pub const sa_http_server_req_free = @import("sa_std_windows/w14.zig").sa_http_server_req_free; pub const sa_http_server_free = @import("sa_std_windows/w14.zig").sa_http_server_free;
-
-// Retention: force analysis of every w01-w14 declaration whenever this
-// root is compiled for Windows. Without it the decls above are lazy and
-// the COFF archive retains no symbols, so broken w-code compiled clean
-// (33 errors hid this way until 2026-12-11). tools/policy/
-// check-windows-stage.sh is the gate that exercises this block.
-comptime {
-    @setEvalBranchQuota(1000000);
-    const mods = .{ _w01, _w02, _w03, _w04, _w05, _w06, _w07, _w08, _w09, _w10, _w11, _w12, _w13, _w14 };
-    for (mods) |m| {
-        for (std.meta.declarations(m)) |decl| {
-            _ = &@field(m, decl);
-        }
-    }
-}

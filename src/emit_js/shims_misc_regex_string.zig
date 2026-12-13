@@ -408,6 +408,28 @@ pub fn emitShim(writer: anytype, name: []const u8) !bool {
         );
         return true;
     }
+    if (std.mem.eql(u8, name, "sa_string_index_of_fold")) {
+        try writer.writeAll(
+            \\function sa_string_index_of_fold(hay_ptr, hay_len, ndl_ptr, ndl_len, from) {
+            \\  const hay = __sa_mem_bytes(hay_ptr, hay_len), ndl = __sa_mem_bytes(ndl_ptr, ndl_len);
+            \\  const fold = (b) => (b >= 65 && b <= 90) ? b + 32 : b;
+            \\  const start = Math.min(__sa_tou(from), hay.length);
+            \\  if (ndl.length === 0) return Math.min(start, hay.length);
+            \\  if (ndl.length > hay.length || start > hay.length - ndl.length) return -1;
+            \\  if (ndl.length === 1) { for (let i = start; i < hay.length; i++) if (fold(hay[i]) === fold(ndl[0])) return i; return -1; }
+            \\  const skip = new Array(256).fill(ndl.length);
+            \\  for (let j = 0; j < ndl.length - 1; j++) skip[fold(ndl[j])] = ndl.length - 1 - j;
+            \\  outer: for (let i = start; i + ndl.length <= hay.length; i += skip[fold(hay[i + ndl.length - 1])]) {
+            \\    for (let j = 0; j < ndl.length; j++) if (fold(hay[i + j]) !== fold(ndl[j])) continue outer;
+            \\    return i;
+            \\  }
+            \\  return -1;
+            \\}
+            \\
+
+        );
+        return true;
+    }
     if (std.mem.eql(u8, name, "sa_string_last_index_of")) {
         try writer.writeAll(
             \\function sa_string_last_index_of(hay_ptr, hay_len, ndl_ptr, ndl_len, from) {
