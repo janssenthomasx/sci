@@ -173,7 +173,7 @@ pub const Blocks = struct {
     /// Run the selected schedule only after the typed and local commits.
     /// Keep the ordinary fallback projection conservative when a rule is
     /// pending; never turn that compatibility decision into a receipt.
-    pub fn step(self: *Blocks, vb: *Context, raw: *const isa.Instruction, item: *const isa.Instruction, plan: effects.LocalPlan) !schedule.Event {
+    pub fn step(self: *Blocks, vb: *Context, raw: *const isa.Instruction, item: *const isa.Instruction, plan: effects.LocalPlan, previous_field: ?effects.IntegerField) !schedule.Event {
         self.ready = false;
         const route = schedule.route(item.kind, plan);
         if (route == .boundary) {
@@ -207,9 +207,10 @@ pub const Blocks = struct {
                         }
                         self.next_number = receipt;
                     },
-                    .write => |field| self.next_field = field,
+                    .write => {},
                     .read, .copy => try self.integers.remember(vb.allocator, access.scalar),
                 }
+                self.next_field = access.nextField(item, &vb.local_owners, previous_field);
                 return .step;
             },
             .forget_integers => {

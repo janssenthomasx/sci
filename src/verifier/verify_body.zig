@@ -477,8 +477,8 @@ test "text try: collect ordinary return state before a new block, not twice at t
 
 fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Instruction, inst_idx: usize, event: *schedule.Event) !?VerifyBodyResult {
     var item = raw_item;
-    // Single-use adjacency evidence, even across skipped or non-body
-    // instructions. No stale store can follow a label or declaration.
+    // Consume all adjacent evidence even on skipped or non-body steps.
+    // A typed fresh integer copy alone may forward an initialized field.
     const question = joins.next_question;
     joins.next_question = null;
     const previous_number = joins.next_number;
@@ -935,7 +935,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
                 else => trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "local ownership transition lacks matching evidence", null),
             };
         };
-        event.* = try joins.step(vb, &vb.instructions[inst_idx], &item, step);
+        event.* = try joins.step(vb, &vb.instructions[inst_idx], &item, step, previous_field);
     }
     try vb.annotated.append(.{
         .base = item,

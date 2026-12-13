@@ -539,9 +539,18 @@ const FieldShape = struct {
     }
 };
 
+/// A store and a load can be separated only by ordinary register copies.
+/// This is a shape filter shared by preselection and the typed walk, not
+/// a proof of copying: only a committed fresh integer copy can carry it.
+fn fieldTransparent(item: *const isa.Instruction) bool {
+    const ops = item.operands;
+    return item.kind == .assign and ops[0] == .reg and ops[1] == .reg and
+        ops[0].reg != ops[1].reg and ops[2] == .none and ops[3] == .none;
+}
+
 /// An initialized integer field is a property of this binding generation,
-/// not of its address, byte count or register. Only the next instruction
-/// can consume it; it is never stored in the CFG or the emitted program.
+/// not of its address, byte count or register. It has one consumer in the
+/// same straight-line block and is never stored in the CFG or emitted.
 pub const IntegerField = struct {
     scope: u32,
     owner: ledger.Ref,
@@ -2028,9 +2037,11 @@ fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSi
         },
         else => return false,
     }
+    var pending: ?FieldShape = null;
     for (body[0 .. body.len - 1], 0..) |*item, i| {
         const ops = item.operands;
         if (ops[0] != .reg) return false;
+        if (pending != null and item.kind != .load and !fieldTransparent(item)) return false;
         const producer: Producer = switch (rule(item.kind)) {
             .operation => if (calculated and i + 2 == body.len) .integer else return false,
             .acquire => if (ops[1] == .imm_u64 and ops[1].imm_u64 > 0 and ops[2] == .none and ops[3] == .none)
@@ -2042,7 +2053,7 @@ fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSi
             else
                 return false,
             .copy_or_move => blk: {
-                if (item.kind != .assign or ops[1] != .reg or ops[2] != .none or ops[3] != .none) return false;
+                if (!fieldTransparent(item)) return false;
                 if ((defs.get(ops[1].reg) orelse return false) != .integer) return false;
                 break :blk .integer;
             },
@@ -2050,17 +2061,17 @@ fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSi
                 const field = FieldShape.decode(item) orelse return false;
                 const base = defs.get(field.root) orelse return false;
                 if (base != .heap or field.ty != decl.return_ty or !field.fits(base.heap)) return false;
-                // Only adjacent, explicitly typed stores and loads of the
-                // same field. The live action compares the generation too.
+                // Pair the same explicit field through any intervening
+                // fresh numeric definitions. The live plan checks identity.
                 if (item.kind == .store) {
-                    if (body[i + 1].kind != .load or ops[2] != .text or !regs.isIdentLike(ops[2].text)) return false;
+                    if (ops[2] != .text or !regs.isIdentLike(ops[2].text)) return false;
                     const value = metadata.symbols.findId(ops[2].text) orelse return false;
                     if ((defs.get(value) orelse return false) != .integer) return false;
+                    pending = field;
                     continue;
                 }
-                if (i == 0 or body[i - 1].kind != .store) return false;
-                const prior = FieldShape.decode(&body[i - 1]) orelse return false;
-                if (!std.meta.eql(prior, field)) return false;
+                if (!std.meta.eql(pending orelse return false, field)) return false;
+                pending = null;
                 break :blk .integer;
             },
             .end_or_release => {
@@ -2074,6 +2085,7 @@ fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSi
         if (def.found_existing) return false;
         def.value_ptr.* = producer;
     }
+    if (pending != null) return false;
     if (decl.params.len != 0 or calculated) {
         const result = switch (last.operands[0]) {
             .reg => |id| id,
@@ -2202,6 +2214,22 @@ pub const ScalarAccess = struct {
 
     fn initialized(self: ScalarAccess, previous: ?IntegerField) bool {
         return self.op != .read or (previous != null and self.op.read.same(previous.?));
+    }
+
+    /// Only called after both typed captures, the exact delta check and
+    /// registration of any fresh destination. Everything except this
+    /// copy consumes the prior field, including another store.
+    pub fn nextField(self: ScalarAccess, item: *const isa.Instruction, state: *const ledger.Ledger, previous: ?IntegerField) ?IntegerField {
+        switch (self.op) {
+            .write => |field| return field,
+            .read, .calculation => return null,
+            .copy => |source| {
+                const field = previous orelse return null;
+                if (!fieldTransparent(item) or item.operands[0].reg != self.scalar.at or item.operands[1].reg != source.at or
+                    field.scope != self.scalar.scope or !field.current(state)) return null;
+                return field;
+            },
+        }
     }
 
     pub fn capture(
@@ -2810,6 +2838,45 @@ test "text dispatch: the local exit partition covers exact slots rather than mat
     try expect(!IntegerFacts.accepts(scalar, .returned));
 }
 
+test "text dispatch: confirmed copies carry one matching field and no new duty" {
+    const a = testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const postage =
+        \\@export postage(weight: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    store parcel+0, weight as u64
+        \\    recorded = weight
+        \\    quote = load parcel+0 as u64
+        \\    !parcel
+        \\    return quote
+        \\
+    ;
+    const cost =
+        \\@export cost(amount: i32) -> i32:
+        \\    receipt = alloc 8
+        \\    store receipt+4, amount as i32
+        \\    copy = amount
+        \\    saved = copy
+        \\    total = load receipt+4 as i32
+        \\    !receipt
+        \\    return total
+        \\
+    ;
+    for ([_][]const u8{ postage ++ cost, cost ++ postage }) |source| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try testing.expect(out.admission == .strict);
+            try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
+}
+
 test "text dispatch: integer fields retain the actual owner only with matching typed evidence" {
     var session: ledger.Session = .{};
     var state = session.start(testing.allocator);
@@ -2832,6 +2899,19 @@ test "text dispatch: integer fields retain the actual owner only with matching t
     };
     try writer.commit(proof, &state, &.{ active, active, 0 }, &.{});
     try testing.expectError(error.UnexpectedChange, writer.commit(proof, &state, &loaded, &delta));
+    var item = isa.makeInstruction(.assign, 1, 1, null, "recorded = amount");
+    item.operands[0] = .{ .reg = 2 };
+    item.operands[1] = .{ .reg = 0 };
+    const copy = ScalarAccess{ .op = .{ .copy = input }, .scalar = output };
+    const projected = LocalPlan{ .scalar_access = copy };
+    proof.scalar_access = copy;
+    try projected.commit(proof, &state, &loaded, &delta);
+    try testing.expect(copy.nextField(&item, &state, null) == null);
+    try testing.expect(copy.nextField(&item, &state, field).?.same(field));
+    var other = field;
+    other.scope += 1;
+    try testing.expect(copy.nextField(&item, &state, other) == null);
+    try testing.expect(reader.scalar_access.nextField(&item, &state, field) == null);
     proof.scalar_access = reader.scalar_access;
     try testing.expectError(error.MissingProof, reader.commit(proof, &state, &loaded, &delta));
     proof.previous_field = field;
@@ -2847,9 +2927,11 @@ test "text dispatch: integer fields retain the actual owner only with matching t
     try testing.expectEqual(1, state.outstanding());
     const loan = (try state.apply(.{ .lend = .{ .from = root, .to = 3, .scope = 11, .access = .shared } })).?;
     try testing.expect(!field.current(&state));
+    try testing.expect(copy.nextField(&item, &state, field) == null);
     _ = try state.apply(.{ .end = loan });
     _ = try state.apply(.{ .release = root });
     const next = (try state.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
+    try testing.expect(copy.nextField(&item, &state, field) == null);
     try testing.expectError(error.StaleBinding, reader.commit(proof, &state, &loaded, &delta));
     try testing.expectEqual(1, state.outstanding());
     _ = try state.apply(.{ .release = next });
