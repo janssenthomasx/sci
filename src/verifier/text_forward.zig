@@ -91,7 +91,7 @@ pub const Blocks = struct {
         if (decl.return_fallible and ((decl.return_cap orelse .by_value) != .by_value or decl.return_nominal != null or
             !@import("../common/signature.zig").isScalarPrimType(decl.return_ty))) return;
         const plans = vb.metadata.exit_plans;
-        const receiving = decl.id < plans.len and plans[decl.id].receive != null;
+        const receiving = decl.id < plans.len and plans[decl.id].receivesParameter();
         if (!receiving) {
             for (decl.params) |p| if (effects.parameter(p) != .scalar) return;
         }
@@ -139,7 +139,7 @@ pub const Blocks = struct {
                 if (pair.common_release) self.release_join = pair.join;
             }
         }
-        // Only a linked private sink may import one owner. Other
+        // Only a linked private sink or forwarder imports one owner. Other
         // admitted bodies still begin with no incoming duties.
         vb.local_owners.incomplete = false;
         if (receiving and !self.exits.?.plan.readOnly()) try self.exits.?.openOwner(vb, &vb.instructions[vb.current_function_start]);

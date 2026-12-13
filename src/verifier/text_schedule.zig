@@ -238,7 +238,8 @@ pub const Selection = union(enum) {
                     }
                 }
                 // Only after the complete source and all typed bodies
-                // match. Discharge each dependency leaf first, regardless
+                // match. Discharge each dependency leaf, then any direct
+                // forwarder, before the corresponding caller, regardless
                 // of declaration order or worker completion order.
                 if (!effects.ExitPlan.CallProof.resolve(plan.calls, plan.issuer, plan.input, result)) return error.MissingTextReceiver;
                 return .{ .strict = .{
@@ -901,6 +902,43 @@ const DirectExamples = struct {
         \\    return quoted
     ;
 };
+
+test "text dispatch: forwarding a single owned parameter depends on both actual calls and the releasing leaf" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const leaf = DirectExamples.receive ++ "\n\n";
+    const relay =
+        \\@book(^invoice: ptr) -> u32:
+        \\    amount = call @credit(^invoice)
+        \\    return amount
+        \\
+        \\
+    ;
+    const entry =
+        \\@export post() -> u32:
+        \\    receipt = alloc 8
+        \\    balance = call @book(^receipt)
+        \\    return balance
+        \\
+        \\
+    ;
+    for ([_][]const u8{
+        leaf ++ relay ++ entry, relay ++ leaf ++ entry, entry ++ relay ++ leaf,
+        entry ++ leaf ++ relay, leaf ++ entry ++ relay, relay ++ entry ++ leaf,
+    }) |source| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try std.testing.expect(out.admission == .strict);
+            try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
+}
 
 test "text dispatch: successive calls claim separate receipts against one checked leaf" {
     const a = std.testing.allocator;

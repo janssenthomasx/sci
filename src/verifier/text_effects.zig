@@ -412,6 +412,40 @@ pub const ArgumentSite = struct {
             !std.mem.startsWith(u8, parsed.callee, "sys_") and @import("sax_trap_report.zig").builtinArgSpec(parsed.callee) == null;
     }
 
+    // The actual argument arm must transfer to its *immediate* formal.
+    // A linked relay has no proof in the verified leaf table. A pending
+    // edge is usable only inside this batch, and cannot grant admission
+    // until the worker join validates the actual relay and sink receipts.
+    pub fn resolved(vb: *const @import("verify_body_ctx.zig").VerifyBodyCtx, owner: regs.LabelStateChange, callee: *const sig.FunctionSig, dest: ?u32) ?ArgumentSite {
+        const table = vb.metadata.checked_receivers orelse return null;
+        const caller = &vb.current_sig.?;
+        const state = &vb.local_owners;
+        const plans = vb.metadata.exit_plans;
+        if (plans.len == 0) return capture(state, caller, owner, table, callee, dest);
+        if (caller.id >= plans.len) return null;
+        const plan = &plans[caller.id];
+        const edge = plan.endpoint(plans, caller.id) orelse return null;
+        const next = edge.leaf orelse return null;
+        if (edge.relay == null and next.relay == null) return capture(state, caller, owner, table, callee, dest);
+        const point = edge.point orelse return null;
+        const sink = if (next.relay != null) next.leaf orelse return null else next;
+        if (sink.caller != null or sink.read_offset != null or plan.scope.issuer != @as(*const anyopaque, vb.metadata) or
+            !std.meta.eql(plan.scope.decl.*, caller.*) or !std.meta.eql(edge.target, Receivers.formal(callee) orelse return null) or
+            callee.id >= plans.len or callee != plans[callee.id].scope.decl or
+            sink.target.declaration >= plans.len or sink.prechecked(table, plans[sink.target.declaration].scope.decl) == null or
+            point.root != owner.reg or dest != point.result or point.root == point.result) return null;
+        const token = ledger.Ledger.Single.capture(state, edge.sourceOrigin()) orelse return null;
+        if (edge.relay) |via| {
+            if (!plainFormal(owner) or !std.meta.eql(Receivers.formal(caller) orelse return null, via.formal)) return null;
+        } else if (!token.ref.same(localOwner(state, caller, owner) orelse return null)) return null;
+        return .{ .scope = caller.id, .from = token.ref, .target = edge.target };
+    }
+
+    fn plainFormal(owner: regs.LabelStateChange) bool {
+        return owner.reg == 0 and owner.state == maskOf(.active) and owner.flags == 0 and owner.origins == null and
+            owner.locks == 0 and owner.interior_parent == null and owner.interior_first_child == null and owner.interior_root == null;
+    }
+
     pub fn capture(state: *const ledger.Ledger, caller: *const sig.FunctionSig, owner: regs.LabelStateChange, receivers: *const Receivers, callee: *const sig.FunctionSig, dest: ?u32) ?ArgumentSite {
         if (caller.id == callee.id or dest == owner.reg) return null;
         const checked = (receivers.entries.get(callee.name) orelse return null) orelse return null;
@@ -967,10 +1001,13 @@ pub const ExitPlan = struct {
         caller: ?u32 = null,
         ordinal: u1 = 0,
         point: ?Point = null, // Only an actual caller has a local site.
+        // Exactly one incoming edge for a transparent sender. Its
+        // outgoing edge still targets a real, separately verified leaf.
+        relay: ?struct { formal: ledger.Formal, upstream: ?*const Link = null } = null,
         target: ledger.Formal,
         ty: sig.PrimType,
         read_offset: ?u64 = null,
-        leaf: ?*const Link = null,
+        leaf: ?*const Link = null, // immediate dependency, possibly the unique relay
         proof: ?*CallProof = null,
 
         // An occurrence in one caller, not an index in the callee's
@@ -990,8 +1027,14 @@ pub const ExitPlan = struct {
         };
 
         fn agrees(self: *const Link, leaf: *const Link) bool {
+            if (leaf.relay) |via| return self.relay == null and self.read_offset == null and leaf.read_offset == null and
+                self.ty == leaf.ty and leaf.caller == via.formal.declaration and std.meta.eql(self.target, via.formal);
             return leaf.caller == null and self.ty == leaf.ty and self.read_offset == leaf.read_offset and
                 std.meta.eql(self.target, leaf.target);
+        }
+
+        fn sourceOrigin(self: *const Link) ledger.Origin {
+            return if (self.caller == null or self.relay != null) .owned_parameter else .heap;
         }
 
         fn reader(self: *const Link) ?Receivers.Read {
@@ -1014,6 +1057,9 @@ pub const ExitPlan = struct {
     pub fn readOnly(self: *const ExitPlan) bool {
         const edge = self.link() orelse return false;
         return edge.read_offset != null;
+    }
+    pub fn receivesParameter(self: *const ExitPlan) bool {
+        return self.receive != null or (self.send != null and self.send.?.relay != null);
     }
     fn link(self: *const ExitPlan) ?*const Link {
         if (self.send) |*edge| return edge;
@@ -1040,8 +1086,15 @@ pub const ExitPlan = struct {
         const other = edge.target.declaration;
         if (id >= plans.len or other >= plans.len or &plans[id] != self or
             self.scope.issuer != plans[other].scope.issuer) return null;
-        const leaf = if (plans[other].receive) |*r| r else return null;
-        if (!edge.agrees(leaf) or edge.leaf != leaf or leaf.leaf != leaf) return null;
+        const leaf = plans[other].link() orelse return null;
+        if (!edge.agrees(leaf) or edge.leaf != leaf) return null;
+        if (leaf.relay) |via| {
+            if (via.upstream != edge or self.following != null or plans[other].following != null) return null;
+            const end = leaf.target.declaration;
+            if (end >= plans.len or end == other or end == id or plans[end].scope.issuer != self.scope.issuer) return null;
+            const last = if (plans[end].receive) |*sink| sink else return null;
+            if (!leaf.agrees(last) or leaf.leaf != last or last.leaf != last) return null;
+        } else if (leaf.leaf != leaf) return null;
         if (edge.caller) |caller| {
             if (id != caller or id == other or self.receive != null) return null;
             if (ordinal != 0 and (self.send orelse return null).leaf != leaf) return null;
@@ -1072,9 +1125,16 @@ pub const ExitPlan = struct {
         if (decl.params.len > 1) return null;
         var cursor = CallerCursor{ .scope = scope, .local = decl.params.len };
         var plan = ExitPlan{ .scope = scope };
+        const inbound = Receivers.formal(decl);
         while (cursor.next < scope.input.len - 1) {
-            if (plan.following != null) return null;
-            const edge = try directSite(metadata, &cursor, @intFromBool(plan.send != null)) orelse return null;
+            if (plan.following != null or (inbound != null and plan.send != null)) return null;
+            const edge = (if (inbound) |formal| blk: {
+                // The only local producer is the scalar call destination.
+                // Its argument is the unchanged declared input, never a new allocation.
+                var outgoing = try takeCall(metadata, &cursor, 0, cursor.next, 0, null) orelse return null;
+                outgoing.relay = .{ .formal = formal };
+                break :blk outgoing;
+            } else try directSite(metadata, &cursor, @intFromBool(plan.send != null)) orelse return null);
             if (plan.send == null) {
                 plan.send = edge;
             } else {
@@ -1129,6 +1189,13 @@ pub const ExitPlan = struct {
                 !regs.isIdentLike(value.text) or metadata.symbols.findId(value.text) != decl.param_ids[0]) return null;
             read_offset = field.offset;
         }
+        return takeCall(metadata, cursor, ordinal, begin, root, read_offset);
+    }
+
+    fn takeCall(metadata: *const regs.CollectResult, cursor: *CallerCursor, ordinal: u1, begin: usize, root: u32, read_offset: ?u64) !?Link {
+        const decl = cursor.scope.decl;
+        const owner = decl.reg_ids[root];
+        const view = read_offset != null;
         const call_index = cursor.next;
         const call = (cursor.take() orelse return null).*;
         if (call.kind != .call or (view and !drops(cursor.take() orelse return null, owner))) return null;
@@ -1164,11 +1231,17 @@ pub const ExitPlan = struct {
         };
     }
 
-    // These are depth-one edges, never chains or recursive calls. Sharing
+    // One optional linear hop to a concrete sink. No relay-to-relay
+    // dependency, recursive calls, or general call-graph assumption. Sharing
     // a callee does not share a resource or a receipt slot.
     pub fn linkOwners(plans: []ExitPlan) bool {
         for (plans, 0..) |*plan, i| {
             if (plan.following != null and plan.send == null) return false;
+            if (plan.send) |*sender| if (sender.relay) |*forward| {
+                if (plan.following != null or sender.read_offset != null or
+                    !std.meta.eql(forward.formal, Receivers.formal(plan.scope.decl) orelse return false)) return false;
+                forward.upstream = null;
+            };
             const leaf = if (plan.receive) |*r| r else continue;
             if (plan.send != null or plan.following != null or leaf.caller != null or leaf.point != null or leaf.target.declaration != i) return false;
             leaf.leaf = null;
@@ -1180,6 +1253,14 @@ pub const ExitPlan = struct {
             const final = if (plan.following) |second| second.point orelse return false else first;
             if (plan.scope.input.len == 0 or final.end != plan.scope.input.len - 1) return false;
             if ((edge.caller orelse return false) != i or target >= plans.len or target == i) return false;
+            if (plans[target].send) |*middle| {
+                const via = if (middle.relay) |*v| v else return false;
+                if (plan.following != null or via.upstream != null or !edge.agrees(middle) or
+                    plan.scope.issuer != plans[target].scope.issuer) return false;
+                via.upstream = edge;
+                edge.leaf = middle;
+                continue;
+            }
             const receiver = if (plans[target].receive) |*v| v else return false;
             if (!edge.agrees(receiver) or plan.scope.issuer != plans[target].scope.issuer) return false;
             edge.leaf = receiver;
@@ -1192,6 +1273,8 @@ pub const ExitPlan = struct {
         };
         for (plans) |*plan| if (plan.receive) |*r| {
             if (r.leaf != r) return false;
+        } else if (plan.send) |sender| {
+            if (sender.relay) |via| if (via.upstream == null) return false;
         };
         return true;
     }
@@ -1264,11 +1347,14 @@ pub const ExitPlan = struct {
         const Claim = struct {
             source: *const Authority,
             actual: Actual,
+            // Only an outer claim can refer to a directly settled inner
+            // claim. The sole authority is still the disposing leaf.
+            via: ?*const Claim = null,
 
             // Check only consecutive claims of the SAME caller. Other
             // worker ledgers may legitimately have equal local serials.
             fn follows(self: Claim, previous: Claim) bool {
-                return self.source == previous.source and self.actual.edge.ordinal == 1 and
+                return self.via == null and previous.via == null and self.source == previous.source and self.actual.edge.ordinal == 1 and
                     previous.actual.edge.ordinal == 0 and self.actual.edge.caller == previous.actual.edge.caller and
                     self.actual.root != previous.actual.root and self.actual.generation != previous.actual.generation;
             }
@@ -1367,6 +1453,26 @@ pub const ExitPlan = struct {
             }
         }
 
+        fn accept(self: *const CallProof, sender: *const End) ?Claim {
+            const next = sender.edge.leaf orelse return null;
+            if (next.proof != self) return null;
+            if (self.final == .signed) return self.final.signed.claim(sender);
+            if (self.final != .claimed) return null;
+            const prior = &self.final.claimed;
+            const middle = if (self.finished) |*end| end else return null;
+            const relay = next.relay orelse return null;
+            const actual = sender.actual orelse return null;
+            const leaf = (next.leaf orelse return null).proof orelse return null;
+            if (leaf.final != .signed or prior.source != &leaf.final.signed or
+                middle.edge != next or middle.issuer != sender.issuer or relay.upstream != sender.edge or
+                !sender.edge.agrees(next) or !std.meta.eql(relay.formal, Receivers.formal(&middle.signature) orelse return null) or
+                sender.role != .delivered or actual.edge != sender.edge or sender.signature.id != sender.edge.caller or
+                sender.signature.id == middle.signature.id or sender.signature.id == prior.source.verified.signature.id or
+                prior.via != null or prior.source.effect != .consumes or
+                !std.meta.eql(prior.*, prior.source.claim(middle) orelse return null)) return null;
+            return .{ .source = prior.source, .actual = actual, .via = prior };
+        }
+
         pub fn resolve(slots: []CallProof, issuer: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) bool {
             var next: usize = 0;
             for (issuer.exit_plans) |*plan| for (0..plan.endpointCount()) |i| {
@@ -1378,22 +1484,25 @@ pub const ExitPlan = struct {
                 if (edge.caller == null) slot.final = .{ .signed = slot.certify(issuer, input, result) orelse return false };
             };
             if (next != slots.len) return false;
-            for (slots) |*slot| {
+            // Acyclic by construction. Sign actual leaves first, then
+            // claim each relay's single transfer before any outer
+            // sender may depend on it, regardless of declaration order.
+            for ([_]bool{ true, false }) |forwarding| for (slots) |*slot| {
                 if (slot.final == .signed) continue;
                 const sender = &slot.finished.?;
+                if ((sender.edge.relay != null) != forwarding) continue;
+                if (slot.final != .pending) return false;
                 const body = sender.bind(slot, issuer, input, result) orelse return false;
                 const leaf = (sender.edge.leaf orelse return false).proof orelse return false;
-                if (leaf.final != .signed) return false;
-                const authority = &leaf.final.signed;
                 const plan = &issuer.exit_plans[sender.signature.id];
-                const claim = authority.claim(sender) orelse return false;
+                const claim = leaf.accept(sender) orelse return false;
                 if (!slot.trace.matches(sender.edge, body)) return false;
                 if (sender.edge.ordinal != 0) {
                     const prior = (plan.link() orelse return false).proof orelse return false;
                     if (prior.final != .claimed or !claim.follows(prior.final.claimed)) return false;
                 }
                 slot.final = .{ .claimed = claim };
-            }
+            };
             return true;
         }
     };
@@ -1680,8 +1789,8 @@ pub const ExitPlan = struct {
                     .source = &body[if (cursor % 2 == 0) point.call else point.end - 1],
                 } };
                 return .{ .owner = .{
-                    .phase = if (cursor % 2 == 0) .local else .delivered,
-                    .source = &body[if (cursor % 2 == 0) point.begin else point.call],
+                    .phase = if (cursor % 2 != 0) .delivered else if (edge.relay != null) .formal else .local,
+                    .source = &body[if (cursor % 2 != 0) point.call else if (edge.relay != null) 0 else point.begin],
                 } };
             }
             if (self.readOnly()) {
@@ -1764,9 +1873,9 @@ const Handoff = struct {
     }
 
     fn confirm(self: Handoff, evidence: LocalEvidence, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
-        if (self.token.origin != .heap or self.edge.caller != evidence.scope or
+        if (self.token.origin != self.edge.sourceOrigin() or self.edge.caller != evidence.scope or
             !std.meta.eql(self, evidence.one_way orelse return error.MissingProof) or
-            !self.token.endedAt(state, self.edge.target)) return error.MissingProof;
+            !self.token.handedTo(state, self.edge.target)) return error.MissingProof;
         const point = self.edge.point orelse return error.MissingProof;
         if (self.token.ref.place != point.root or point.result >= after.len or after[point.root] != maskOf(.consumed) or
             after[point.result] != maskOf(.active) or !changed(point, self.before, changes)) return error.UnexpectedChange;
@@ -1922,7 +2031,7 @@ pub const ExitCoverage = struct {
             const index = self.cursor / 2;
             if (self.plan.linkAt(index) != delivery.edge or delivery.edge.ty != scope.decl.return_ty) return false;
             const inbound = self.plan.receive != null;
-            if (delivery.token.origin != (if (inbound) ledger.Origin.owned_parameter else ledger.Origin.heap) or
+            if (delivery.token.origin != delivery.edge.sourceOrigin() or
                 scope.decl.id != (if (inbound) delivery.edge.target.declaration else delivery.edge.caller)) return false;
             switch (actual.owner.phase) {
                 .local, .formal => self.one_way = delivery,
@@ -2110,19 +2219,24 @@ pub const ExitCoverage = struct {
 
     /// Both workers use the same sealed-in-advance edge. The sender
     /// captures the actual fresh heap token AFTER allocation. The leaf
-    /// projects one owned parameter, never a second heap allocation.
+    /// and relay each project an owned input, never a new heap allocation.
     pub fn openOwner(self: *ExitCoverage, vb: *Context, raw: *const isa.Instruction) !void {
         const scope = self.current(vb) orelse return error.WrongTextDeclaration;
         const connection = self.plan.endpointAt(vb.metadata.exit_plans, scope.decl.id, self.cursor / 2) orelse return error.WrongTextReceiver;
-        const receiver = self.plan.receive != null;
+        const receiver = self.plan.receivesParameter();
         const state = &vb.local_owners;
         const at: u32 = if (receiver) 0 else (connection.point orelse return error.WrongTextSender).root;
         if (vb.state.len != scope.decl.reg_ids.len or at >= vb.state.len) return error.WrongTextReceiver;
         const binding = @import("clear_borrow_ctx.zig").liveBinding(vb, at);
         if (receiver) {
-            if (connection.prechecked(vb.metadata.checked_receivers, scope.decl) == null) return error.MissingTextReceiver;
-            if (binding.state != maskOf(.active) or binding.flags != 0 or binding.origins != null or binding.locks != 0 or
-                binding.interior_parent != null or binding.interior_first_child != null or binding.interior_root != null or
+            const sink = connection.target.declaration;
+            if (sink >= vb.metadata.sigs.items.len or
+                connection.prechecked(vb.metadata.checked_receivers, &vb.metadata.sigs.items[sink]) == null) return error.MissingTextReceiver;
+            if (connection.relay) |via| {
+                if (via.upstream == null or !std.meta.eql(via.formal, Receivers.formal(scope.decl) orelse return error.MissingTextReceiver) or
+                    !IntegerFacts.typed(vb, (connection.point orelse return error.MissingTextSender).result, .fresh)) return error.MissingTextSender;
+            }
+            if (!ArgumentSite.plainFormal(binding) or
                 state.bindings.count() != 0 or state.resources.count() != 0) return error.WrongTextReceiver;
             _ = try state.apply(.{ .acquire = .{ .at = 0, .origin = .owned_parameter } });
         } else if (localOwner(state, scope.decl, binding) == null or !IntegerFacts.typed(vb, connection.point.?.result, .fresh))
@@ -2376,7 +2490,8 @@ pub const ExitCoverage = struct {
                 break :blk .{ .ref = field.owner, .root = field.token };
             } else blk: {
                 const proof = self.completed[index] orelse return error.MissingTextSender;
-                if (proof.edge != connection or !proof.token.endedAt(state, connection.target)) return error.MissingLocalDischarge;
+                if (proof.edge != connection or proof.token.origin != connection.sourceOrigin() or
+                    !proof.token.handedTo(state, connection.target)) return error.MissingLocalDischarge;
                 break :blk .{ .ref = proof.token.ref, .root = proof.token.root };
             };
             if (held.ref.place != point.root or held.ref.domain != state.session) return error.WrongTextSender;
@@ -2409,7 +2524,7 @@ pub const ExitCoverage = struct {
                 (if (read.field == null) .read else .lent)
             else if (self.completed[i]) |handoff|
                 switch (handoff.token.origin) {
-                    .owned_parameter => .disposed,
+                    .owned_parameter => if (connection.relay != null) .delivered else .disposed,
                     .heap => .delivered,
                 }
             else
@@ -3107,7 +3222,7 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
         .call => if (evidence.argument == null) {
             const sender = evidence.one_way orelse return .{ .boundary = why };
             if (sender.edge.caller != evidence.scope or
-                !std.meta.eql(sender.token, ledger.Ledger.Single.captureAt(state, .heap, (sender.edge.point orelse return error.MissingProof).root) orelse return error.MissingProof))
+                !std.meta.eql(sender.token, ledger.Ledger.Single.captureAt(state, sender.edge.sourceOrigin(), (sender.edge.point orelse return error.MissingProof).root) orelse return error.MissingProof))
                 return error.MissingProof;
             return .{ .delivered = sender };
         },
@@ -4562,6 +4677,54 @@ test "text dispatch: leaf authority issues independent claims even for equal loc
     other = receiver;
     other.decl = &next;
     try expect(!receipt.matches(other, &formal));
+
+    // Pure receipt state: both worker-local serials may coincide. The
+    // upper call cannot invent the intermediate handoff or the release.
+    var relay = leaf;
+    relay.id = 1;
+    relay.name = "book";
+    relay.param_ids = &.{41};
+    relay.reg_ids = &.{ 41, 42 };
+    var inner_slot: Pair = .{};
+    var inner = ExitPlan.Link{
+        .caller = relay.id,
+        .relay = .{ .formal = Receivers.formal(&relay).? },
+        .point = .{ .root = 0, .result = 1, .begin = 1, .call = 1, .end = 2 },
+        .target = formal.target,
+        .ty = .u32,
+        .proof = &inner_slot,
+        .leaf = &formal,
+    };
+    var outer = sibling;
+    outer.target = inner.relay.?.formal;
+    outer.leaf = &inner;
+    inner.relay.?.upstream = &outer;
+    var upper = second.finished.?;
+    upper.edge = &outer;
+    upper.actual.?.edge = &outer;
+    var lower = first.finished.?;
+    lower.signature = relay;
+    lower.edge = &inner;
+    lower.actual.?.edge = &inner;
+    inner_slot.finished = lower;
+    try expect(inner_slot.accept(&upper) == null and authority.claim(&upper) == null);
+    callee.final = .{ .signed = authority };
+    inner_slot.final = .{ .claimed = callee.accept(&inner_slot.finished.?).? };
+    const composed = inner_slot.accept(&upper).?;
+    try expect(composed.source == &callee.final.signed and composed.via == &inner_slot.final.claimed);
+    try expect(composed.actual.edge == &outer and composed.via.?.actual.edge == &inner);
+    try expect(!composed.follows(a));
+    upper.issuer = &issuers[1];
+    try expect(inner_slot.accept(&upper) == null);
+    upper.issuer = &issuers[0];
+    inner.relay.?.upstream = &sibling;
+    try expect(inner_slot.accept(&upper) == null);
+    inner.relay.?.upstream = &outer;
+    inner_slot.final.claimed.actual = tokens[0];
+    try expect(inner_slot.accept(&upper) == null);
+    inner_slot.final.claimed.actual = lower.actual.?;
+    callee.final = .pending;
+    try expect(inner_slot.accept(&upper) == null);
 }
 
 test "text dispatch: a one-way handoff and a formal release need distinct bound receipts" {

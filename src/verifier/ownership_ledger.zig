@@ -181,14 +181,25 @@ pub const Ledger = struct {
             return state.resources.count() == 1 and state.bindings.count() == 1 and self.endedAt(state, formal);
         }
 
-        pub fn endedAt(self: Single, state: *const Ledger, formal: Formal) bool {
+        fn spentDuty(self: Single, state: *const Ledger) ?Duty {
             if (state.session != self.ref.domain or state.incomplete or state.trial != null or
-                (state.bindings.get(self.ref.place) orelse return false) != .spent) return false;
-            const resource = state.resources.get(self.root) orelse return false;
-            if (resource.origin != self.origin or resource.received or resource.loans != 0 or resource.revision != null or resource.exclusive) return false;
+                (state.bindings.get(self.ref.place) orelse return null) != .spent) return null;
+            const resource = state.resources.get(self.root) orelse return null;
+            if (resource.origin != self.origin or resource.received or resource.loans != 0 or resource.revision != null or resource.exclusive) return null;
+            return resource.duty;
+        }
+
+        // Only a local edge fact. In particular forwarding a formal
+        // cannot certify a leaf release, even if both ledgers are settled.
+        pub fn handedTo(self: Single, state: *const Ledger, formal: Formal) bool {
+            const duty = self.spentDuty(state) orelse return false;
+            return duty == .handed and duty.handed == .callee and std.meta.eql(formal, duty.handed.callee);
+        }
+
+        pub fn endedAt(self: Single, state: *const Ledger, formal: Formal) bool {
             return switch (self.origin) {
-                .heap => resource.duty == .handed and resource.duty.handed == .callee and std.meta.eql(formal, resource.duty.handed.callee),
-                .owned_parameter => resource.duty == .released,
+                .heap => self.handedTo(state, formal),
+                .owned_parameter => (self.spentDuty(state) orelse return false) == .released,
             };
         }
     };
@@ -741,6 +752,20 @@ fn acquire(state: *Ledger, at: Place) !Ref {
 
 fn readView(state: *Ledger, source: Ref, at: Place) !Ref {
     return (try state.apply(.{ .lend = .{ .from = source, .to = at, .access = .shared, .scope = 1 } })).?;
+}
+
+test "text ledger: forwarding a formal is a handoff, not local disposal" {
+    var issuer: Session = .{};
+    var state = issuer.start(std.testing.allocator);
+    defer state.deinit();
+    const ref = (try state.apply(.{ .acquire = .{ .at = 0, .origin = .owned_parameter } })).?;
+    const token = Ledger.Single.capture(&state, .owned_parameter).?;
+    const next = Formal{ .declaration = 2, .symbol = 9 };
+    try std.testing.expect(!token.handedTo(&state, next));
+    _ = try state.apply(.{ .handoff = .{ .from = ref, .recipient = .{ .callee = next } } });
+    try std.testing.expect(token.handedTo(&state, next));
+    try std.testing.expect(!token.handedTo(&state, .{ .declaration = 1, .symbol = 9 }));
+    try std.testing.expect(!token.ended(&state, next));
 }
 
 test "text ledger: a settled handoff is not an explicit local discharge" {
