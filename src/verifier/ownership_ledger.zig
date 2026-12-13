@@ -132,6 +132,26 @@ pub const Ledger = struct {
         return b.root;
     }
 
+    /// Read facts for a direct heap-root view. Merely having the same
+    /// place or a live local view does not prove a parent relationship.
+    pub fn directCount(self: *const Ledger, parent: Ref) !u32 {
+        const b = try self.binding(parent);
+        const root = self.localHeap(parent.place) orelse return error.MissingOrigin;
+        if (b.root != root) return error.MissingOrigin;
+        const resource = self.resources.get(root) orelse return error.MissingOrigin;
+        if (b.children != resource.loans) return error.MissingEvidence;
+        return b.children;
+    }
+
+    pub fn directParent(self: *const Ledger, ref: Ref, scope: ?u32) !Ref {
+        const b = try self.binding(ref);
+        const loan = b.loan orelse return error.NotLoan;
+        if (scope == null or loan.scope != scope.?) return error.MissingScope;
+        const root = self.localHeap(loan.parent.place) orelse return error.MissingOrigin;
+        if (root != b.root or try self.directCount(loan.parent) == 0) return error.MissingOrigin;
+        return loan.parent;
+    }
+
     /// Forget only the local binding on an edge outside the projected
     /// contract. Retain the duty and rule out a complete join/exit proof.
     pub fn awaitProof(self: *Ledger, ref: Ref) !void {

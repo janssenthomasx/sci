@@ -213,6 +213,43 @@ pub fn localAction(
 const regs = @import("reg_state_change.zig");
 const maskOf = regs.maskOf;
 
+/// The typed arm maintains these slices in place. Check them both before
+/// and after the instruction: a second reader changes only a count, so a
+/// mask delta alone does not suffice. A scope is a resolved declaration
+/// in this verification session, not a line or an allocation identifier.
+pub const LoanEvidence = struct {
+    scope: ?u32 = null,
+    origins: []const ?u32 = &.{},
+    locks: []const u16 = &.{},
+
+    fn checkRoot(self: LoanEvidence, masks: []const u16, at: u32, count: u32, mode: ?ledger.Access) !void {
+        if (at >= masks.len or at >= self.origins.len or at >= self.locks.len) return error.MissingPlace;
+        if (self.origins[at] != null or self.locks[at] != count) return error.MissingEvidence;
+        const mask = masks[at] & ~maskOf(.immutable);
+        if (count == 0) {
+            if (mask != maskOf(.active)) return error.MissingEvidence;
+        } else if (mask == maskOf(.locked_mut)) {
+            // A checked write through a sole view may upgrade a shared
+            // lock. This does not grant any additional disposal rights.
+            if (count != 1 or mode == .shared) return error.MissingEvidence;
+        } else if (mask != maskOf(.locked_read) or mode == .exclusive) return error.MissingEvidence;
+    }
+
+    fn checkView(self: LoanEvidence, masks: []const u16, at: u32, parent: ?u32) !void {
+        if (at >= masks.len or at >= self.origins.len or at >= self.locks.len) return error.MissingPlace;
+        if (self.origins[at] != parent or self.locks[at] != 0) return error.MissingEvidence;
+        const required = if (parent == null) 0 else maskOf(.active) | maskOf(.borrow_view);
+        if (masks[at] != required) return error.MissingEvidence;
+    }
+
+    fn ended(self: LoanEvidence, state: *const ledger.Ledger, after: []const u16, ref: ledger.Ref) !void {
+        const root = try state.directParent(ref, self.scope);
+        const prior = try state.directCount(root);
+        try self.checkView(after, ref.place, null);
+        try self.checkRoot(after, root.place, prior - 1, null);
+    }
+};
+
 /// A plan selects a contract *before* the typed arm runs. The typed arm
 /// still checks its own access, type and shape preconditions, but cannot
 /// turn a failed ownership transition into a successful annotation.
@@ -235,7 +272,7 @@ pub const LocalPlan = union(enum) {
     /// Commit a local transition only if the completed, typed register
     /// update agrees at both ends. On disagreement there is no annotation,
     /// ledger fallback, or continuation to another instruction.
-    pub fn commit(self: LocalPlan, state: *ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
+    pub fn commit(self: LocalPlan, evidence: LoanEvidence, state: *ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
         switch (self) {
             .no_resource => if (changes.len != 0) return error.UnexpectedChange,
             .action => |a| {
@@ -246,7 +283,15 @@ pub const LocalPlan = union(enum) {
                         try expectOwner(after, op.to);
                     },
                     .release => |ref| try expectConsumed(after, ref.place),
-                    .lend, .end, .handoff => return error.MissingProof,
+                    .lend => |op| {
+                        if (op.scope == null or op.scope != evidence.scope) return error.MissingScope;
+                        const prior = try state.directCount(op.from);
+                        if (prior >= std.math.maxInt(u16)) return error.LoanLimit;
+                        try evidence.checkRoot(after, op.from.place, prior + 1, op.access);
+                        try evidence.checkView(after, op.to, op.from.place);
+                    },
+                    .end => |ref| try evidence.ended(state, after, ref),
+                    .handoff => return error.MissingProof,
                 }
                 _ = try state.apply(a);
             },
@@ -257,26 +302,62 @@ pub const LocalPlan = union(enum) {
                 for (changes) |change| {
                     if (change.after != 0 and change.after != maskOf(.consumed) and change.after != maskOf(.untracked)) continue;
                     const current = state.current(change.reg) orelse continue;
-                    try state.awaitProof(current.ref);
+                    if (current.is_loan) {
+                        // Even if the typed arm ended this view implicitly,
+                        // only the local end is proved. Do not manufacture a
+                        // new view or rights for an unverified recipient.
+                        try evidence.ended(state, after, current.ref);
+                        _ = try state.apply(.{ .end = current.ref });
+                        state.incomplete = true;
+                    } else try state.awaitProof(current.ref);
                 }
             },
         }
     }
 };
 
-pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, before: []const u16, flags: []const u8) !LocalPlan {
+pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, before: []const u16, flags: []const u8, evidence: LoanEvidence) !LocalPlan {
     const why = rule(item.kind);
     switch (why) {
         .no_resource, .acquire => {},
-        .copy_or_move, .end_or_release => {
+        .lend => {
+            const source = if (item.operands[1] == .reg) item.operands[1] else item.operands[2];
+            if (source != .reg or state.localHeap(source.reg) == null) return .{ .needs = why };
+            const src = source.reg;
+            if (src >= before.len or src >= flags.len) return error.MissingPlace;
+            if (flags[src] & (regs.regFlagRawPointer | regs.regFlagEphemeralScalar) != 0) return .{ .needs = why };
+            // No parent proof for a container, derived address, caller's
+            // loan or reborrow. Their separate access rules still apply.
+            const mask = before[src] & ~maskOf(.immutable);
+            if (mask != maskOf(.active) and mask != maskOf(.locked_read) and mask != maskOf(.locked_mut))
+                return .{ .needs = why };
+            const owner = state.current(src) orelse return error.MissingBinding;
+            const count = try state.directCount(owner.ref);
+            if (count >= std.math.maxInt(u16)) return error.LoanLimit;
+            try evidence.checkRoot(before, src, count, null);
+        },
+        .end_or_release => {
+            const src = try place(item.operands[0]);
+            const value = state.current(src) orelse return .{ .needs = why };
+            if (value.is_loan) {
+                const parent = try state.directParent(value.ref, evidence.scope);
+                try evidence.checkView(before, src, parent.place);
+                try evidence.checkRoot(before, parent.place, try state.directCount(parent), null);
+            } else {
+                if (state.localHeap(src) == null) return .{ .needs = why };
+                if (src >= flags.len) return error.MissingPlace;
+                if (flags[src] & (regs.regFlagRawPointer | regs.regFlagEphemeralScalar) != 0) return .{ .needs = why };
+            }
+        },
+        .copy_or_move => {
             // Select only direct, known local heap owners. Do not infer
             // an owner from a register spelling, a mask or a missing token.
-            const op = item.operands[if (why == .copy_or_move) @as(usize, 1) else 0];
+            const op = item.operands[1];
             if (op != .reg or state.localHeap(op.reg) == null) return .{ .needs = why };
             if (op.reg >= before.len or op.reg >= flags.len) return error.MissingPlace;
             if (flags[op.reg] & (regs.regFlagRawPointer | regs.regFlagEphemeralScalar) != 0) return .{ .needs = why };
             // The existing immutable assignment is a copy, not a move.
-            if (why == .copy_or_move and regs.isImmutableConst(before, flags, op.reg)) return .{ .needs = why };
+            if (regs.isImmutableConst(before, flags, op.reg)) return .{ .needs = why };
         },
         .call, .indirect_call => return .{ .boundary = why },
         .unsupported_boundary => switch (item.kind) {
@@ -285,7 +366,7 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
         },
         else => return .{ .needs = why },
     }
-    const action = try localAction(state, item, null);
+    const action = try localAction(state, item, evidence.scope);
     if (action) |a| return .{ .action = a };
     if (why != .no_resource) return error.MissingProof;
     return .no_resource;
@@ -299,35 +380,35 @@ test "text dispatch: local plans bind both sides before committing, with no fall
     const consumed = maskOf(.consumed);
     const flags = [_]u8{ 0, 0 };
     const acquire = LocalPlan{ .action = .{ .acquire = .{ .at = 0, .origin = .heap } } };
-    try acquire.commit(&state, &.{ active, 0 }, &.{});
+    try acquire.commit(.{}, &state, &.{ active, 0 }, &.{});
     const first = state.localHeap(0).?;
     const old = state.current(0).?.ref;
     const move = LocalPlan{ .action = .{ .move = .{ .from = old, .to = 1 } } };
-    try testing.expectError(error.MissingConsumption, move.commit(&state, &.{ active, active }, &.{}));
-    try testing.expectError(error.MissingDestination, move.commit(&state, &.{ consumed, 0 }, &.{}));
+    try testing.expectError(error.MissingConsumption, move.commit(.{}, &state, &.{ active, active }, &.{}));
+    try testing.expectError(error.MissingDestination, move.commit(.{}, &state, &.{ consumed, 0 }, &.{}));
     try testing.expectEqual(first, state.localHeap(0).?);
     try testing.expect(state.current(1) == null);
-    try move.commit(&state, &.{ consumed, active }, &.{});
+    try move.commit(.{}, &state, &.{ consumed, active }, &.{});
     try testing.expectEqual(first, state.localHeap(1).?);
     try testing.expect(state.current(0) == null);
-    try acquire.commit(&state, &.{ active, active }, &.{});
+    try acquire.commit(.{}, &state, &.{ active, active }, &.{});
     const next = state.localHeap(0).?;
     try testing.expect(first != next);
-    try testing.expectError(error.StaleBinding, move.commit(&state, &.{ consumed, active }, &.{}));
+    try testing.expectError(error.StaleBinding, move.commit(.{}, &state, &.{ consumed, active }, &.{}));
     try testing.expectEqual(first, state.localHeap(1).?);
     try testing.expectEqual(next, state.localHeap(0).?);
 
     var fence = isa.makeInstruction(.fence, 1, 1, null, "fence seq_cst");
     fence.atomic_ordering = .seq_cst;
-    const plan = try planLocal(&state, &fence, &.{ active, active }, &flags);
+    const plan = try planLocal(&state, &fence, &.{ active, active }, &flags, .{});
     try testing.expect(plan == .no_resource);
-    try plan.commit(&state, &.{ active, active }, &.{});
-    try testing.expectError(error.UnexpectedChange, plan.commit(&state, &.{ active, active }, &.{.{ .reg = 1, .before = 0, .after = active }}));
+    try plan.commit(.{}, &state, &.{ active, active }, &.{});
+    try testing.expectError(error.UnexpectedChange, plan.commit(.{}, &state, &.{ active, active }, &.{.{ .reg = 1, .before = 0, .after = active }}));
     const released = LocalPlan{ .action = .{ .release = state.current(1).?.ref } };
-    try released.commit(&state, &.{ active, consumed }, &.{});
+    try released.commit(.{}, &state, &.{ active, consumed }, &.{});
     try testing.expectEqual(1, state.outstanding());
     const unknown = LocalPlan{ .needs = .handoff };
-    try unknown.commit(&state, &.{ consumed, consumed }, &.{.{ .reg = 0, .before = active, .after = consumed }});
+    try unknown.commit(.{}, &state, &.{ consumed, consumed }, &.{.{ .reg = 0, .before = active, .after = consumed }});
     try testing.expect(state.current(0) == null);
     try testing.expectError(error.UnsettledDuty, state.checkExit());
 }
@@ -453,4 +534,61 @@ test "text inventory: ordinary flattened local actions select exactly one ledger
         // a returned owner still needs the separate exit proof.
         if (i == 0) try testing.expectError(error.UnsettledDuty, state.checkExit()) else try state.checkExit();
     }
+}
+
+test "text dispatch: typed local loans carry one duty across sibling and exclusive views" {
+    const active = maskOf(.active);
+    const read = maskOf(.locked_read);
+    const write = maskOf(.locked_mut);
+    const view = active | maskOf(.borrow_view);
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const root = (try state.apply(.{ .acquire = .{ .at = 0, .origin = .heap } })).?;
+    const id = state.localHeap(0).?;
+    var origins = [_]?u32{ null, 0, null };
+    var locks = [_]u16{ 1, 0, 0 };
+    const evidence = LoanEvidence{ .scope = 31, .origins = &origins, .locks = &locks };
+    const first = LocalPlan{ .action = .{ .lend = .{ .from = root, .to = 1, .access = .shared, .scope = 31 } } };
+    const second = LocalPlan{ .action = .{ .lend = .{ .from = root, .to = 2, .access = .shared, .scope = 31 } } };
+    var different = evidence;
+    different.scope = 32;
+    try testing.expectError(error.MissingScope, first.commit(different, &state, &.{ read, view, 0 }, &.{}));
+    try testing.expectEqual(0, try state.directCount(root));
+    try first.commit(evidence, &state, &.{ read, view, 0 }, &.{});
+    const left = state.current(1).?.ref;
+    try testing.expectError(error.MissingScope, state.directParent(left, null));
+    origins[2] = 0;
+    try testing.expectError(error.MissingEvidence, second.commit(evidence, &state, &.{ read, view, view }, &.{}));
+    try testing.expect(state.current(2) == null);
+    locks[0] = 2;
+    try second.commit(evidence, &state, &.{ read, view, view }, &.{});
+    try testing.expectEqual(1, state.outstanding());
+    try testing.expectEqual(2, try state.directCount(root));
+    const right = state.current(2).?.ref;
+    const end_left = LocalPlan{ .action = .{ .end = left } };
+    const end_right = LocalPlan{ .action = .{ .end = right } };
+    origins[1] = null;
+    locks[0] = 1;
+    try end_left.commit(evidence, &state, &.{ read, 0, view }, &.{});
+    try testing.expectEqual(1, try state.directCount(root));
+    try testing.expect(state.current(2).?.is_loan);
+    origins[2] = null;
+    locks[0] = 0;
+    try end_right.commit(evidence, &state, &.{ active, 0, 0 }, &.{});
+
+    const exclusive = LocalPlan{ .action = .{ .lend = .{ .from = root, .to = 1, .access = .exclusive, .scope = 31 } } };
+    locks[0] = 1;
+    origins[1] = 0;
+    try testing.expectError(error.MissingEvidence, exclusive.commit(evidence, &state, &.{ read, view, 0 }, &.{}));
+    try exclusive.commit(evidence, &state, &.{ write, view, 0 }, &.{});
+    const end_exclusive = LocalPlan{ .action = .{ .end = state.current(1).?.ref } };
+    origins[1] = null;
+    locks[0] = 0;
+    try testing.expectError(error.StaleBinding, end_left.commit(evidence, &state, &.{ active, 0, 0 }, &.{}));
+    try end_exclusive.commit(evidence, &state, &.{ active, 0, 0 }, &.{});
+    try testing.expectEqual(id, state.localHeap(0).?);
+    try testing.expectEqual(1, state.outstanding());
+    _ = try state.apply(.{ .release = root });
+    try state.checkExit();
 }

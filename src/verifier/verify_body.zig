@@ -734,8 +734,13 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
     const snapshot_before = vb.snapshot_scratch[0..vb.state.len];
     @memcpy(snapshot_before, vb.state);
 
+    const evidence = text_effects.LoanEvidence{
+        .scope = if (vb.current_sig) |*decl| decl.id else null,
+        .origins = vb.origins,
+        .locks = vb.locks,
+    };
     const plan = if (vb.isOrdinaryTextBody())
-        text_effects.planLocal(&vb.local_owners, &item, vb.state, vb.flags) catch
+        text_effects.planLocal(&vb.local_owners, &item, vb.state, vb.flags, evidence) catch
             return trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "cannot resolve the local ownership action", null)
     else
         null;
@@ -850,7 +855,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
     var delta = try diffState(vb.allocator, snapshot_before, vb.state);
     errdefer delta.deinit(vb.allocator);
     if (plan) |step| {
-        step.commit(&vb.local_owners, vb.state, delta.changes) catch |err| {
+        step.commit(evidence, &vb.local_owners, vb.state, delta.changes) catch |err| {
             if (err == error.OutOfMemory) return err;
             delta.deinit(vb.allocator);
             return switch (err) {
