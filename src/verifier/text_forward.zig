@@ -89,6 +89,7 @@ pub const Blocks = struct {
     closed_head: ?u32 = null,
     targets: std.AutoHashMapUnmanaged(u32, ledger.Incoming) = .empty,
     integers: effects.IntegerFacts = .{},
+    next_number: ?effects.Calculated = null,
     next_field: ?effects.IntegerField = null,
     next_question: ?effects.ScalarPair = null,
 
@@ -191,6 +192,7 @@ pub const Blocks = struct {
                 // Publish a new scalar only after the typed delta and
                 // the source's single-definition proof both matched.
                 switch (access.op) {
+                    .calculation => |calc| self.next_number = .{ .dest = access.scalar, .value = calc.value },
                     .write => |field| self.next_field = field,
                     .read, .copy => try self.integers.remember(vb.allocator, access.scalar),
                 }

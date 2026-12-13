@@ -481,6 +481,8 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     // instructions. No stale store can follow a label or declaration.
     const question = joins.next_question;
     joins.next_question = null;
+    const previous_number = joins.next_number;
+    joins.next_number = null;
     const previous_field = joins.next_field;
     joins.next_field = null;
     const previous_store = vb.checked_store;
@@ -761,10 +763,10 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     const stored = if (item.kind == .store) @import("verify_body_arms_alloc_borrow.zig").storeValue(vb, &item) else null;
     // Capture the current result and obligations before typed consumption.
     // A literal and a binding must both settle this exact path.
-    const account = text_effects.ScalarResult.observe(vb, &item, operand);
+    const account = text_effects.ScalarResult.observe(vb, &item, operand, previous_number);
     var evidence = text_effects.LocalEvidence{
         .previous_field = previous_field,
-        .scalar_access = if ((item.kind == .load or item.kind == .store or item.kind == .assign) and vb.isOrdinaryTextBody() and
+        .scalar_access = if ((item.kind == .load or item.kind == .store or item.kind == .assign or item.kind == .op) and vb.isOrdinaryTextBody() and
             joins.targets.count() == 0 and vb.defined_labels.count() == 0)
             text_effects.ScalarAccess.capture(vb, &joins.integers, &item, stored, .before)
         else

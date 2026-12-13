@@ -23,6 +23,7 @@ pub fn route(kind: isa.InstKind, plan: effects.LocalPlan) Route {
             (plan == .action and (plan.action == .end or plan.action == .release))) .local else .needs,
         .copy_or_move => if (plan == .scalar_access and plan.scalar_access.op == .copy) .integer else if (plan == .no_resource or
             (plan == .action and plan.action == .move)) .local else .needs,
+        .operation => if (plan == .scalar_access and plan.scalar_access.op == .calculation) .integer else .needs,
         .read => if (kind == .load and plan == .scalar_access and plan.scalar_access.op == .read) .integer else .needs,
         .write => if (kind == .store and plan == .scalar_access and plan.scalar_access.op == .write) .integer else .needs,
         .no_resource => if (plan == .no_resource) .local else .needs,
@@ -38,7 +39,7 @@ pub fn route(kind: isa.InstKind, plan: effects.LocalPlan) Route {
             (plan == .action and plan.action == .handoff and plan.action.handoff.recipient != null and
                 plan.action.handoff.recipient.? == .caller)) .finish else .needs,
         // A checked field handoff does not prove all container cleanup.
-        .frame, .take, .read_write, .operation, .projection, .handoff, .into_container => .needs,
+        .frame, .take, .read_write, .projection, .handoff, .into_container => .needs,
         .indirect_call, .abnormal_exit, .unsupported_boundary => .boundary,
     };
 }
@@ -229,10 +230,11 @@ test "text dispatch: the actual scalar exit receipt is required across all chunk
     // A checked sibling must not turn an unprojected operation into proof.
     const literal = "@main() -> i32:\n    return 0\n";
     const value = "@export route_by_flat() -> u64:\n    return 7\n";
+    const fee = "@export route_by_fee() -> i64:\n    total = add 7, 3\n    return total\n";
     const other = "@export preview(weight: u64) -> u64:\n    total = add weight, weight\n    return total\n";
     for ([_][]const u8{
-        basic ++ posted, basic ++ literal, value ++ basic, other ++ literal, literal ++ other,
-    }, [_]Status{ .complete, .complete, .complete, .pending, .pending }) |source, expected| {
+        basic ++ posted, basic ++ literal, value ++ basic, fee ++ value, other ++ literal, literal ++ other,
+    }, [_]Status{ .complete, .complete, .complete, .complete, .pending, .pending }) |source, expected| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
