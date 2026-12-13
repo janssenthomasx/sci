@@ -113,7 +113,8 @@ pub const Admission = union(enum) {
 };
 
 /// Fixed after the declaration pass, before any body is checked. Admit
-/// only entire modules of direct local fixed-integer leaves. Other
+/// only entire modules of local fixed-integer leaves with every
+/// scheduled exit individually discharged. Other
 /// modules still undergo normal verification, but even a fully observed
 /// walk cannot upgrade them to strict. No plan is chosen from statistics.
 pub const Selection = union(enum) {
@@ -486,6 +487,47 @@ test "text dispatch: direct integer locals and a released heap share a strict le
     const quantity = "@export quantity(value: i32) -> i32:\n    count = value\n    return count\n";
     const fee = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n";
     for ([_][]const u8{ shipment ++ quantity, quantity ++ shipment, shipment ++ fee, fee ++ shipment }, [_]bool{ true, true, false, false }) |source, strict| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try std.testing.expectEqual(strict, out.admission == .strict);
+            if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
+}
+
+test "text dispatch: independently released forward exits in either source order" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const head =
+        \\@export service_fee(priority: u8) -> u16:
+        \\    parcel = alloc 8
+        \\    br priority -> L_EXPRESS, L_BASIC
+        \\
+    ;
+    const basic =
+        \\L_BASIC:
+        \\    !parcel
+        \\    return 3
+        \\
+    ;
+    const express =
+        \\L_EXPRESS:
+        \\    !parcel
+        \\    return 7
+        \\
+    ;
+    const literal = "@main() -> i32:\n    return 0\n\n";
+    const sibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
+    for ([_][]const u8{
+        head ++ basic ++ express,                    literal ++ head ++ express ++ basic,
+        head ++ express ++ basic ++ "\n" ++ literal, sibling ++ head ++ basic ++ express,
+    }, [_]bool{ true, true, true, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {

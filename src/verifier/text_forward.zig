@@ -88,6 +88,7 @@ pub const Blocks = struct {
     linear: ?Linear = null,
     closed_head: ?u32 = null,
     targets: std.AutoHashMapUnmanaged(u32, ledger.Incoming) = .empty,
+    exits: ?effects.ForwardExits = null,
     integers: effects.IntegerFacts = .{},
     next_number: ?effects.Calculated = null,
     next_field: ?effects.IntegerField = null,
@@ -134,6 +135,9 @@ pub const Blocks = struct {
                 entry.value_ptr.expected += 1;
             }
         }
+        if (self.targets.count() == 2 and decl.id < vb.metadata.sigs.items.len) {
+            self.exits = effects.ForwardExits.select(&vb.metadata.sigs.items[decl.id], body[0..count]);
+        }
         if (self.targets.count() == 2 and vb.backedge_labels.count() != 0) {
             if (Linear.identify(body[0..count])) |loop| {
                 if (vb.backedge_labels.contains(loop.head) and !vb.backedge_labels.contains(loop.done) and
@@ -169,6 +173,7 @@ pub const Blocks = struct {
     /// only closeTrial can discharge their unique outstanding backedge.
     pub fn closed(self: *const Blocks) bool {
         if (self.ready or self.next_question != null) return false;
+        if (self.exits) |*pair| if (!pair.complete()) return false;
         if (self.targets.count() == 0) return true;
         const head = self.closed_head orelse return false;
         return self.targets.count() == 1 and self.targets.contains(head);
@@ -177,7 +182,7 @@ pub const Blocks = struct {
     /// Run the selected schedule only after the typed and local commits.
     /// Keep the ordinary fallback projection conservative when a rule is
     /// pending; never turn that compatibility decision into a receipt.
-    pub fn step(self: *Blocks, vb: *Context, item: *const isa.Instruction, plan: effects.LocalPlan) !schedule.Event {
+    pub fn step(self: *Blocks, vb: *Context, raw: *const isa.Instruction, item: *const isa.Instruction, plan: effects.LocalPlan) !schedule.Event {
         self.ready = false;
         const route = schedule.route(item.kind, plan);
         if (route == .boundary) {
@@ -186,7 +191,12 @@ pub const Blocks = struct {
         }
         if (vb.local_owners.incomplete) return .needs;
         switch (route) {
-            .local => return .step,
+            .local => {
+                if (self.exits) |*pair| {
+                    if (item.kind == .release) pair.release(vb, raw, plan);
+                }
+                return .step;
+            },
             .integer => {
                 const access = plan.scalar_access;
                 // Publish a new scalar only after the typed delta and
@@ -207,8 +217,14 @@ pub const Blocks = struct {
                 // Observe this function's precise terminal state before
                 // invalidating the block. A handoff can settle the ordinary
                 // walk but cannot discharge a strict local leaf.
-                const discharged = settled and plan == .scalar_result and self.targets.count() == 0 and
-                    vb.defined_labels.count() == 0 and self.integers.localExit(vb, plan.scalar_result);
+                // A return can settle just its own outgoing path. The
+                // enclosing walk must also close the full pair in closed().
+                const discharged = settled and plan == .scalar_result and
+                    (if (self.exits) |*pair|
+                        pair.finish(vb, raw, plan.scalar_result)
+                    else
+                        self.targets.count() == 0 and vb.defined_labels.count() == 0 and
+                            self.integers.localExit(vb, plan.scalar_result));
                 invalidate(vb);
                 if (discharged) return .locally_released;
                 return if (settled) .settled else .needs;
@@ -254,6 +270,9 @@ pub const Blocks = struct {
                 }
             }
             try pending.?.observe(&vb.local_owners);
+        }
+        if (result == .edge) {
+            if (self.exits) |*pair| pair.split(vb, raw);
         }
         return result;
     }

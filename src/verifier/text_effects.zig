@@ -737,6 +737,164 @@ pub const ScalarResult = struct {
     }
 };
 
+/// A forward split with no implicit edge. Selection records the expected
+/// sites, not permission to issue a terminal receipt. The live pass binds
+/// each release to the original heap token, not merely the same local.
+/// Nothing here is retained beyond the current declaration.
+pub const ForwardExits = struct {
+    const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
+    const ExitSite = struct {
+        label: u32,
+        release: *const isa.Instruction,
+        terminal: *const isa.Instruction,
+        amount: i64,
+    };
+    const Origin = struct {
+        signature: *const sig.FunctionSig,
+        control: IntegerBinding,
+        owner: ledger.Ref,
+        object: ledger.ResourceId,
+    };
+    const Discharge = struct {
+        origin: Origin,
+        label: u32,
+        release: *const isa.Instruction,
+    };
+    const Receipt = struct {
+        discharge: Discharge,
+        terminal: *const isa.Instruction,
+        result: ScalarResult,
+    };
+
+    decl: *const sig.FunctionSig,
+    branch: *const isa.Instruction,
+    sites: [2]ExitSite,
+    root: ?Origin = null,
+    pending: ?Discharge = null,
+    receipts: [2]?Receipt = .{ null, null },
+    invalid: bool = false,
+
+    /// The initial domain has one unaliased heap root and a single
+    /// fixed-width by-value selector. Each successor locally settles it
+    /// and returns its own representable integer. Do not infer a join,
+    /// cross-arm value, or branch outcome from textual proximity.
+    pub fn select(decl: *const sig.FunctionSig, body: []const isa.Instruction) ?ForwardExits {
+        if (body.len != 8 or body[0].kind != .alloc or body[1].kind != .br) return null;
+        if ((decl.kind != .normal and decl.kind != .exported) or decl.is_variadic or
+            decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return null;
+        if (decl.params.len != 1 or decl.param_ids.len != 1 or decl.reg_ids.len != 2 or
+            decl.param_ids[0] != decl.reg_ids[0] or decl.reg_ids[0] == decl.reg_ids[1] or
+            parameter(decl.params[0]) != .scalar or IntegerBinding.width(decl.params[0].ty) == null)
+            return null;
+        const alloc = body[0].operands;
+        if (alloc[0] != .reg or alloc[0].reg != decl.reg_ids[1] or alloc[1] != .imm_u64 or
+            alloc[1].imm_u64 == 0 or alloc[2] != .none or alloc[3] != .none) return null;
+        const edge = body[1].operands;
+        if (edge[0] != .reg or edge[0].reg != decl.param_ids[0] or edge[1] != .label or
+            edge[2] != .label or edge[3] != .label or edge[1].label != edge[2].label or
+            edge[1].label == edge[3].label) return null;
+        var sites: [2]ExitSite = undefined;
+        for (&sites, 0..) |*slot, i| {
+            const arm = body[2 + 3 * i ..][0..3];
+            const head = arm[0].operands;
+            if (arm[0].kind != .label or head[1] != .label or head[0] != .symbol or
+                head[0].symbol != head[1].label or head[2] != .none or head[3] != .none) return null;
+            const label = head[1].label;
+            if ((label != edge[1].label and label != edge[3].label) or (i == 1 and label == sites[0].label))
+                return null;
+            const drop = arm[1].operands;
+            if (arm[1].kind != .release or drop[0] != .reg or drop[0].reg != decl.reg_ids[1]) return null;
+            for (drop[1..]) |op| if (op != .none) return null;
+            if (!ScalarResult.literalDomain(decl, &arm[2])) return null;
+            slot.* = .{
+                .label = label,
+                .release = &arm[1],
+                .terminal = &arm[2],
+                .amount = ScalarResult.decimal(decl.return_ty, arm[2].operands[0]) orelse return null,
+            };
+        }
+        return .{ .decl = decl, .branch = &body[1], .sites = sites };
+    }
+
+    fn condition(self: *const ForwardExits, vb: *const Context) ?IntegerBinding {
+        const decl = if (vb.current_sig) |*d| d else return null;
+        if (decl.id >= vb.metadata.sigs.items.len or &vb.metadata.sigs.items[decl.id] != self.decl or
+            !std.meta.eql(self.decl.*, decl.*) or vb.state.len != 2 or !IntegerFacts.typed(vb, 0, .condition))
+            return null;
+        const value = IntegerBinding.formal(&vb.local_owners, decl, 0) orelse return null;
+        return if (value.current(&vb.local_owners, decl.id)) value else null;
+    }
+
+    /// Both typed successors and both ledger edges were recorded.
+    pub fn split(self: *ForwardExits, vb: *const Context, raw: *const isa.Instruction) void {
+        if (self.invalid) return;
+        self.invalid = true;
+        if (self.root != null or raw != self.branch or !vb.terminated or vb.defined_labels.count() != 0) return;
+        const control = self.condition(vb) orelse return;
+        const state = &vb.local_owners;
+        if (state.resources.count() != 1 or state.bindings.count() != 1 or state.receivedAt(1)) return;
+        const owner = localOwner(state, self.decl, @import("clear_borrow_ctx.zig").liveBinding(vb, 1)) orelse return;
+        self.root = .{
+            .signature = self.decl,
+            .control = control,
+            .owner = owner,
+            .object = state.localHeap(owner.place) orelse return,
+        };
+        self.invalid = false;
+    }
+
+    fn released(self: *const ForwardExits, vb: *const Context, root: Origin) bool {
+        const control = self.condition(vb) orelse return false;
+        const state = &vb.local_owners;
+        return std.meta.eql(root.control, control) and state.resourcesReleased(1, 2) and
+            state.resources.count() == 1 and state.resources.contains(root.object) and
+            state.bindings.contains(root.owner.place) and vb.state[root.owner.place] == maskOf(.consumed);
+    }
+
+    /// Called after the real typed release committed. The transition
+    /// retains its precise pre-release reference even on a spent slot.
+    pub fn release(self: *ForwardExits, vb: *const Context, raw: *const isa.Instruction, plan: LocalPlan) void {
+        if (self.invalid) return;
+        self.invalid = true;
+        const root = self.root orelse return;
+        if (self.pending != null or plan != .action or plan.action != .release or
+            !root.owner.same(plan.action.release) or !self.released(vb, root)) return;
+        self.pending = .{ .origin = root, .label = vb.last_seen_label orelse return, .release = raw };
+        self.invalid = false;
+    }
+
+    pub fn finish(self: *ForwardExits, vb: *const Context, raw: *const isa.Instruction, result: ScalarResult) bool {
+        const drop = self.pending orelse return self.record(null);
+        self.pending = null;
+        if (vb.last_seen_label != drop.label or !self.released(vb, drop.origin)) return self.record(null);
+        return self.record(.{ .discharge = drop, .terminal = raw, .result = result });
+    }
+
+    /// Source order, not true/false order. Missing, duplicate or foreign
+    /// proof is sticky; a later successful return cannot repair it.
+    fn record(self: *ForwardExits, evidence: ?Receipt) bool {
+        if (self.invalid) return false;
+        self.invalid = true;
+        const row = evidence orelse return false;
+        const root = self.root orelse return false;
+        const i: usize = if (self.receipts[0] == null) 0 else 1;
+        const exit_site = self.sites[i];
+        if (self.receipts[i] != null or root.signature != self.decl or
+            !std.meta.eql(root, row.discharge.origin) or exit_site.label != row.discharge.label or
+            exit_site.release != row.discharge.release or exit_site.terminal != row.terminal or
+            row.result.domain != root.owner.domain or row.result.scope != self.decl.id or
+            row.result.ty != self.decl.return_ty or row.result.source != .decimal or
+            row.result.source.decimal != exit_site.amount) return false;
+        self.receipts[i] = row;
+        self.invalid = false;
+        return true;
+    }
+
+    pub fn complete(self: *const ForwardExits) bool {
+        return !self.invalid and self.pending == null and self.receipts[0] != null and self.receipts[1] != null;
+    }
+};
+
 /// Pre-body routing only. Use the flattened symbols, not the localized
 /// slots. Keep just static producer classes, never a second liveness or
 /// ownership ledger. Only commit and the final local discharge can prove
@@ -744,6 +902,7 @@ pub const ScalarResult = struct {
 pub fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, body: []const isa.Instruction) !bool {
     if (body.len == 0 or decl.is_variadic or decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return false;
     if (decl.kind != .normal and decl.kind != .exported) return false;
+    if (ForwardExits.select(decl, body) != null) return true;
     const last = &body[body.len - 1];
     const allocator = metadata.sigs.allocator;
     // Only one declared numeric type, with no conversions or rebinding.
@@ -888,7 +1047,7 @@ pub const IntegerFacts = struct {
         return true;
     }
 
-    const Expected = enum { fresh, active, returned, computed };
+    const Expected = enum { fresh, active, returned, computed, condition };
 
     fn accepts(slot: regs.LabelStateChange, expected: Expected) bool {
         if (slot.locks != 0 or slot.origins != null or slot.interior_parent != null or
@@ -898,6 +1057,7 @@ pub const IntegerFacts = struct {
             .active => slot.state == maskOf(.active) and slot.flags == regs.regFlagEphemeralScalar,
             .returned => slot.state == maskOf(.consumed) and slot.flags == regs.regFlagEphemeralScalar,
             .computed => slot.state == maskOf(.untracked) and slot.flags == 0,
+            .condition => slot.state == maskOf(.active) and slot.flags == (regs.regFlagEphemeralScalar | regs.regFlagBranchCondition),
         };
     }
 
@@ -2061,4 +2221,78 @@ test "text ledger: a scalar failure exit sees the original obligation, not a lat
     const success = LocalPlan{ .scalar_unwrap = pair };
     try testing.expectError(error.UnexpectedChange, success.commit(ev, &state, &.{ active, maybe, active, 0 }, &.{}));
     try testing.expectError(error.MissingProof, success.commit(.{}, &state, &.{ active, maybe, active, 0 }, &.{}));
+}
+
+test "text dispatch: exact terminal pairs cannot be replaced by last success" {
+    const expect = std.testing.expect;
+    const T = ForwardExits;
+    // Opaque live identities, never interpreted as instructions.
+    var sites: [5]isa.Instruction = undefined;
+    var session: ledger.Session = .{};
+    var book = session.start(std.testing.allocator);
+    defer book.deinit();
+    const owner = (try book.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
+    const decl = sig.FunctionSig{
+        .name = "fee",
+        .id = 2,
+        .kind = .exported,
+        .params = &.{.{ .name = "priority", .ty = .u8, .cap = .by_value }},
+        .return_cap = null,
+        .return_ty = .u16,
+        .entry_inst_idx = 0,
+        .is_ffi_wrapper = false,
+        .param_ids = &.{4},
+        .reg_ids = &.{ 4, 5 },
+    };
+    var other = decl;
+    const root = T.Origin{
+        .signature = &decl,
+        .control = IntegerBinding.formal(&book, &decl, 0).?,
+        .owner = owner,
+        .object = book.localHeap(1).?,
+    };
+    const draft = T{
+        .decl = &decl,
+        .branch = &sites[0],
+        .sites = .{
+            .{ .label = 14, .release = &sites[1], .terminal = &sites[2], .amount = 3 },
+            .{ .label = 17, .release = &sites[3], .terminal = &sites[4], .amount = 7 },
+        },
+        .root = root,
+    };
+    var rows: [2]T.Receipt = undefined;
+    for (&rows, draft.sites) |*row, exit_site| row.* = .{
+        .discharge = .{ .origin = root, .label = exit_site.label, .release = exit_site.release },
+        .terminal = exit_site.terminal,
+        .result = .{ .domain = &session, .scope = decl.id, .ty = .u16, .source = .{ .decimal = exit_site.amount } },
+    };
+    var good = draft;
+    try expect(!good.complete() and good.record(rows[0]) and !good.complete());
+    try expect(good.record(rows[1]) and good.complete());
+    try expect(!good.record(rows[1]) and !good.complete());
+    var reversed = draft;
+    try expect(!reversed.record(rows[1]) and !reversed.record(rows[0]) and !reversed.complete());
+    var absent = draft;
+    try expect(!absent.record(null) and !absent.record(rows[1]) and !absent.complete());
+    var partial = draft;
+    try expect(partial.record(rows[0]));
+    const later = (try book.apply(.{ .acquire = .{ .at = 2, .origin = .heap } })).?;
+    const Difference = enum { repeated, release, terminal, signature, control, generation, object, result, amount };
+    for (std.enums.values(Difference)) |what| {
+        var test_case = partial;
+        var wrong = rows[1];
+        switch (what) {
+            .repeated => wrong = rows[0],
+            .release => wrong.discharge.release = rows[0].discharge.release,
+            .terminal => wrong.terminal = rows[0].terminal,
+            .signature => wrong.discharge.origin.signature = &other,
+            .control => wrong.discharge.origin.control.symbol += 1,
+            .generation => wrong.discharge.origin.owner.generation = later.generation,
+            .object => wrong.discharge.origin.object = book.localHeap(2).?,
+            .result => wrong.result.ty = .i16,
+            .amount => wrong.result.source.decimal = 3,
+        }
+        try expect(!test_case.record(wrong));
+        try expect(!test_case.record(rows[1]) and !test_case.complete());
+    }
 }
