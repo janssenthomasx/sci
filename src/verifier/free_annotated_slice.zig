@@ -717,7 +717,7 @@ fn verifyCore(
         return .{ .trap = report };
     }
 
-    const selection = if (planned) try schedule.Selection.choose(&metadata, instructions, const_decls.len != 0) else {};
+    const selection = if (planned) try schedule.Selection.choose(&metadata, instructions, const_decls.len != 0, options.default_immutable) else {};
     defer if (planned) selection.deinit(allocator);
     const pass = ReceiverPass{
         .allocator = allocator,

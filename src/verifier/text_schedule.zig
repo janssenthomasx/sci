@@ -145,7 +145,7 @@ pub const Selection = union(enum) {
         }
     }
 
-    pub fn choose(metadata: *const regs.CollectResult, input: []const isa.Instruction, has_constants: bool) !Selection {
+    pub fn choose(metadata: *const regs.CollectResult, input: []const isa.Instruction, has_constants: bool, default_immutable: bool) !Selection {
         if (has_constants or input.len == 0 or effects.rule(input[0].kind) != .function) return .compatibility;
         const decls = metadata.sigs.items;
         const starts = metadata.function_starts.items;
@@ -164,7 +164,7 @@ pub const Selection = union(enum) {
                 return error.WrongTextDeclaration;
             if (decl.id != i or decl.kind != kind or metadata.sig_index_by_name.get(decl.name) != i)
                 return error.WrongTextDeclaration;
-            const goal = (try effects.ExitPlan.choose(metadata, decl, input[start..end])) orelse return .compatibility;
+            const goal = (try effects.ExitPlan.choose(metadata, decl, input[start..end], default_immutable)) orelse return .compatibility;
             if (i == 0) plans = try allocator.alloc(effects.ExitPlan, decls.len);
             plans[i] = goal;
             has_loop = has_loop or goal.loop != null;
@@ -608,6 +608,58 @@ test "text dispatch: direct heap leaves use one real discharge per function" {
             defer out.checked.deinit(a);
             try std.testing.expectEqual(strict, out.admission == .strict);
             if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
+}
+
+test "text dispatch: strict assignment selects movable direct owners before checking the body" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const parcel =
+        \\@export pack() -> u32:
+        \\    carton = alloc 8
+        \\    parcel = carton
+        \\    !parcel
+        \\    return 3
+        \\
+    ;
+    const scale =
+        \\@export weigh(weight: u64) -> u64:
+        \\    grams = weight
+        \\    small = alloc 8
+        \\    large = alloc 8
+        \\    envelope = small
+        \\    package = large
+        \\    !package
+        \\    !envelope
+        \\    return grams
+        \\
+    ;
+    // Classify the same input for both binding policies. The immutable
+    // mode is an admission decision only, never a synthetic move.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const source = try @import("../flattener.zig").flatten(scratch, parcel);
+    const lines = try regs.classifyInstructions(scratch, source.instructions, &.{});
+    var metadata = try @import("collect_metadata.zig").collectMetadata(scratch, source.instructions, lines, source.const_decls, null);
+    for ([_]bool{ false, true }) |immutable| {
+        const selected = try Selection.choose(&metadata, source.instructions, false, immutable);
+        defer selected.deinit(scratch);
+        try std.testing.expect((selected == .strict) == !immutable);
+    }
+
+    for ([_][]const u8{ parcel, scale, parcel ++ scale, scale ++ parcel, plainSibling ++ parcel }, 0..) |input, i| {
+        var flat = try @import("../flattener.zig").flatten(a, input);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try std.testing.expectEqual(i != 4, out.admission == .strict);
+            try out.admission.require(flat.instructions, &out.checked);
         }
     }
 }

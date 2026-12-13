@@ -1947,7 +1947,7 @@ pub const ExitPlan = struct {
         return null;
     }
 
-    pub fn choose(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, input: []const isa.Instruction) !?ExitPlan {
+    pub fn choose(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, input: []const isa.Instruction, default_immutable: bool) !?ExitPlan {
         if (input.len < 2 or (decl.kind != .normal and decl.kind != .exported) or decl.is_variadic or
             decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return null;
         const scope = Scope{ .issuer = metadata, .input = input, .decl = decl };
@@ -1968,7 +1968,7 @@ pub const ExitPlan = struct {
                 if (returnedSymbol(metadata, last) != producer.operands[0].reg) return null;
                 break :blk exact;
             } else null;
-            if (!try directDomain(metadata, decl, entry, calculation != null)) return null;
+            if (!try directDomain(metadata, decl, entry, calculation != null, default_immutable)) return null;
             return .{ .scope = scope, .calculation = calculation };
         }
 
@@ -2128,6 +2128,15 @@ pub const ExitPlan = struct {
     }
 };
 
+// The typed delta for retiring an owner and populating a fresh slot is
+// common to handoff and assignment. It says nothing about who holds the
+// resource afterwards. Only the ledger can establish that distinction.
+fn retiredInto(from: u32, to: u32, before: u16, changes: []const regs.RegStateChange) bool {
+    return changes.len == 2 and changes[0].reg == from and changes[0].before == before and
+        changes[0].after == maskOf(.consumed) and changes[1].reg == to and changes[1].before == 0 and
+        changes[1].after == maskOf(.active);
+}
+
 /// A direct sink call has no owned result. The existing typed argument
 /// arm performs exactly one handoff. This witness validates its outcome,
 /// never performs a second transfer or binds a result as a resource.
@@ -2138,9 +2147,7 @@ const Handoff = struct {
 
     fn changed(point: ExitPlan.Link.Point, before: u16, changes: []const regs.RegStateChange) bool {
         return (before == maskOf(.active) or before == regs.allocDefaultMask(true)) and
-            changes.len == 2 and changes[0].reg == point.root and changes[0].before == before and
-            changes[0].after == maskOf(.consumed) and changes[1].reg == point.result and changes[1].before == 0 and
-            changes[1].after == maskOf(.active);
+            retiredInto(point.root, point.result, before, changes);
     }
 
     fn confirm(self: Handoff, evidence: LocalEvidence, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
@@ -2896,11 +2903,11 @@ pub const ExitCoverage = struct {
 /// slots. Keep just static producer classes, never a second liveness or
 /// ownership ledger. Only commit and the final local discharge can prove
 /// the order, loan counts, actual consumption and return value.
-fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, body: []const isa.Instruction, calculated: bool) !bool {
+fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, body: []const isa.Instruction, calculated: bool, default_immutable: bool) !bool {
     const last = &body[body.len - 1];
     const allocator = metadata.sigs.allocator;
     // Only one declared numeric type, with no conversions or rebinding.
-    const Producer = union(enum) { heap: u64, direct_view, integer };
+    const Producer = union(enum) { heap: u64, relocated, direct_view, integer };
     var defs: std.AutoHashMapUnmanaged(u32, Producer) = .empty;
     defer defs.deinit(allocator);
     switch (decl.params.len) {
@@ -2916,6 +2923,11 @@ fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSi
         },
         else => return false,
     }
+    // The assignment arm copies immutable bindings. Do not select a
+    // move based on the spelling alone, or carry any alias/field facts
+    // into this domain. This is independent of instruction order.
+    var moves_owner = false;
+    var has_view_or_field = false;
     var pending: ?FieldShape = null;
     for (body[0 .. body.len - 1], 0..) |*item, i| {
         const ops = item.operands;
@@ -2927,16 +2939,26 @@ fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSi
                 .{ .heap = ops[1].imm_u64 }
             else
                 return false,
-            .lend => if (ops[1] == .reg and (defs.get(ops[1].reg) orelse return false) == .heap and borrowAccess(ops) != null)
-                .direct_view
-            else
-                return false,
+            .lend => blk: {
+                if (ops[1] != .reg or (defs.get(ops[1].reg) orelse return false) != .heap or borrowAccess(ops) == null)
+                    return false;
+                has_view_or_field = true;
+                break :blk .direct_view;
+            },
             .copy_or_move => blk: {
                 if (!fieldTransparent(item)) return false;
-                if ((defs.get(ops[1].reg) orelse return false) != .integer) return false;
-                break :blk .integer;
+                switch (defs.get(ops[1].reg) orelse return false) {
+                    .integer => break :blk .integer,
+                    .direct_view => return false,
+                    .heap, .relocated => {
+                        if (default_immutable) return false;
+                        moves_owner = true;
+                        break :blk .relocated;
+                    },
+                }
             },
             .write, .read => blk: {
+                has_view_or_field = true;
                 const field = FieldShape.decode(item) orelse return false;
                 const base = defs.get(field.root) orelse return false;
                 if (base != .heap or field.ty != decl.return_ty or !field.fits(base.heap)) return false;
@@ -2964,7 +2986,7 @@ fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSi
         if (def.found_existing) return false;
         def.value_ptr.* = producer;
     }
-    if (pending != null) return false;
+    if (pending != null or (moves_owner and has_view_or_field)) return false;
     if (decl.params.len != 0 or calculated) {
         const result = switch (last.operands[0]) {
             .reg => |id| id,
@@ -3197,6 +3219,7 @@ pub const ScalarAccess = struct {
 /// in this verification session, not a line or an allocation identifier.
 pub const LocalEvidence = struct {
     frozen: ?Calculation = null,
+    strict_assignment: ?*const isa.Instruction = null,
     visit: ?ReadVisit = null,
     one_way: ?Handoff = null,
     previous_field: ?IntegerField = null,
@@ -3340,11 +3363,21 @@ pub const LocalPlan = union(enum) {
             .scalar_result => |result| try result.confirm(evidence, state, after, changes),
             .scalar_unwrap => |pair| try pair.confirm(true, evidence.scope, state, after, changes),
             .action => |a| {
+                var moving: ?ledger.Ledger.Single = null;
                 switch (a) {
                     .acquire => |op| try expectOwner(after, op.at),
                     .move => |op| {
                         try expectConsumed(after, op.from.place);
                         try expectOwner(after, op.to);
+                        if (evidence.strict_assignment) |item| {
+                            if (!fieldTransparent(item) or item.operands[1].reg != op.from.place or item.operands[0].reg != op.to or
+                                state.bindings.contains(op.to) or after[op.to] != maskOf(.active) or
+                                !retiredInto(op.from.place, op.to, maskOf(.active), changes)) return error.UnexpectedChange;
+                            try evidence.checkRoot(after, op.to, 0, null);
+                            const prior = ledger.Ledger.Single.captureAt(state, .heap, op.from.place) orelse return error.MissingProof;
+                            if (!prior.ref.same(op.from)) return error.StaleBinding;
+                            moving = prior;
+                        }
                     },
                     .release => |ref| try expectConsumed(after, ref.place),
                     .lend => |op| {
@@ -3375,7 +3408,16 @@ pub const LocalPlan = union(enum) {
                         try expectConsumed(after, op.from.place);
                     },
                 }
-                _ = try state.apply(a);
+                const updated = try state.apply(a);
+                if (moving) |prior| {
+                    const next = updated orelse return error.MissingDestination;
+                    const held = ledger.Ledger.Single.captureAt(state, .heap, a.move.to) orelse return error.MissingProof;
+                    if (prior.ref.domain != next.domain or prior.ref.generation == next.generation or
+                        state.current(prior.ref.place) != null or !state.bindings.contains(prior.ref.place) or
+                        held.root != prior.root or !held.ref.same(next)) return error.MissingProof;
+                    // Still owed here. Only resourcesReleased at the typed
+                    // exit may accept this identity's final disposition.
+                }
             },
             .boundary => state.restartProjection(),
             .needs => {
@@ -3816,6 +3858,37 @@ test "text dispatch: integer fields retain the actual owner only with matching t
     try testing.expectEqual(1, state.outstanding());
     _ = try state.apply(.{ .release = next });
     try state.checkExit();
+}
+
+test "text dispatch: strict assignment checks both deltas and keeps one outstanding identity" {
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const active = maskOf(.active);
+    const spent = maskOf(.consumed);
+    const prior = (try state.apply(.{ .acquire = .{ .at = 0, .origin = .heap } })).?;
+    const root = state.localHeap(0).?;
+    var assignment = isa.makeInstruction(.assign, 1, 1, null, "");
+    assignment.operands[0] = .{ .reg = 1 };
+    assignment.operands[1] = .{ .reg = 0 };
+    const evidence = LocalEvidence{ .strict_assignment = &assignment, .scope = 5, .locks = &.{ 0, 0 }, .origins = &.{ null, null } };
+    const plan = try planLocal(&state, &assignment, &.{ active, 0 }, &.{ 0, 0 }, evidence);
+    const delta = [_]regs.RegStateChange{
+        .{ .reg = 0, .before = active, .after = spent },
+        .{ .reg = 1, .before = 0, .after = active },
+    };
+    try testing.expect(plan == .action and plan.action == .move);
+    for (0..2) |i| {
+        try testing.expectError(error.UnexpectedChange, plan.commit(evidence, &state, &.{ spent, active }, delta[i..][0..1]));
+        try testing.expect(state.current(0).?.ref.same(prior) and state.current(1) == null);
+    }
+    try plan.commit(evidence, &state, &.{ spent, active }, &delta);
+    const next = state.current(1).?.ref;
+    try testing.expect(state.current(0) == null and prior.generation != next.generation and state.localHeap(1).? == root);
+    try testing.expect(state.outstanding() == 1 and !state.resourcesReleased(0, 2));
+    const release = LocalPlan{ .action = .{ .release = next } };
+    try release.commit(.{}, &state, &.{ spent, spent }, &.{.{ .reg = 1, .before = active, .after = spent }});
+    try testing.expect(state.outstanding() == 0 and state.resourcesReleased(0, 2));
 }
 
 test "text dispatch: local plans bind both sides before committing, with no fallback" {

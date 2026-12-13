@@ -770,6 +770,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         null;
     var evidence = text_effects.LocalEvidence{
         .frozen = frozen,
+        .strict_assignment = if (joins.exits != null and item.kind == .assign) &item else null,
         .visit = if (joins.exits) |*gate| try gate.visit(vb, &item, &joins.integers, previous_field, .before) else null,
         .one_way = if (joins.exits) |*gate| gate.one_way else null,
         .previous_field = previous_field,
