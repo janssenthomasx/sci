@@ -459,6 +459,16 @@ test "text dispatch: a verified explicit diamond carries the same owner and dire
                 releases += 1;
             }
             try std.testing.expectEqual(2, releases);
+            // The same two binding identities and the actual ordered
+            // pair of actions must also reach the strict native admission.
+            const checked = try @import("free_annotated_slice.zig").verifyForEmission(a, flat.instructions, flat.const_decls, .{ .jobs = jobs });
+            var out = switch (checked) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try std.testing.expect(out.admission == .strict);
+            try out.admission.strict.require(flat.instructions, &out.checked);
         }
     }
 }

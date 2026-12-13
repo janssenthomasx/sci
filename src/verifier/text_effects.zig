@@ -842,7 +842,9 @@ pub const ExitPlan = struct {
         label: u32,
         release: *const isa.Instruction,
         terminal: *const isa.Instruction,
-        amount: i64,
+        // A shared view has to end at this exact site, before the root
+        // release. Only this case returns the original scalar control.
+        result: union(enum) { amount: i64, end_view: *const isa.Instruction },
     };
     const Predecessor = struct {
         head: *const isa.Instruction,
@@ -877,16 +879,29 @@ pub const ExitPlan = struct {
             return .{ .head = head, .label = label, .body = block(rest) orelse return null };
         }
 
-        fn exit(self: Block, decl: *const sig.FunctionSig) ?Arm {
-            if (self.body.len != 2 or !drops(&self.body[0], decl.reg_ids[1]) or
-                !ScalarResult.literalDomain(decl, &self.body[1])) return null;
-            return .{
+        fn exit(self: Block, metadata: *const regs.CollectResult, decl: *const sig.FunctionSig) ?Arm {
+            const has_view = decl.reg_ids.len == 3;
+            if (self.body.len != (if (has_view) @as(usize, 3) else 2)) return null;
+            const release = &self.body[self.body.len - 2];
+            const terminal = &self.body[self.body.len - 1];
+            if (!drops(release, decl.reg_ids[1])) return null;
+            var arm = Arm{
                 .head = self.head,
                 .label = self.label,
-                .release = &self.body[0],
-                .terminal = &self.body[1],
-                .amount = ScalarResult.decimal(decl.return_ty, self.body[1].operands[0]) orelse return null,
+                .release = release,
+                .terminal = terminal,
+                .result = undefined,
             };
+            if (has_view) {
+                if (!drops(&self.body[0], decl.reg_ids[2]) or returnedSymbol(metadata, terminal) != decl.param_ids[0] or
+                    decl.return_ty != decl.params[0].ty or decl.return_nominal != null or
+                    (decl.return_cap orelse .by_value) != .by_value) return null;
+                arm.result = .{ .end_view = &self.body[0] };
+            } else {
+                if (!ScalarResult.literalDomain(decl, terminal)) return null;
+                arm.result = .{ .amount = ScalarResult.decimal(decl.return_ty, terminal.operands[0]) orelse return null };
+            }
+            return arm;
         }
 
         fn incoming(self: Block, target: u32, local: ?u32) ?Predecessor {
@@ -915,6 +930,13 @@ pub const ExitPlan = struct {
         const fork = if (self.fork) |*f| f else return null;
         if (fork.flow != .joined or !fork.flow.joined.per_path) return null;
         return fork.flow.joined.exit.label;
+    }
+
+    fn sharedEnd(self: *const ExitPlan) ?*const isa.Instruction {
+        const fork = if (self.fork) |*f| f else return null;
+        if (fork.flow != .joined or fork.flow.joined.per_path) return null;
+        const outcome = fork.flow.joined.exit.result;
+        return if (outcome == .end_view) outcome.end_view else null;
     }
 
     // A flattened label declaration and an explicit jump carry the
@@ -1290,12 +1312,19 @@ pub const ExitPlan = struct {
         // Normalize successor order independently of lexical block order.
         // One heap token reaches exactly one explicit release on each
         // path. An exit can be shared only by two explicit predecessors.
-        if (last.kind != .br or entry.len > 2) return null;
-        if (decl.params.len != 1 or decl.param_ids.len != 1 or decl.reg_ids.len != 2 or
+        if (last.kind != .br or entry.len > 3) return null;
+        const has_view = entry.len == 3;
+        if (decl.params.len != 1 or decl.param_ids.len != 1 or decl.reg_ids.len != (if (has_view) @as(usize, 3) else 2) or
             decl.param_ids[0] != decl.reg_ids[0] or decl.reg_ids[0] == decl.reg_ids[1] or
             parameter(decl.params[0]) != .scalar or IntegerBinding.width(decl.params[0].ty) == null) return null;
         const local: ?u32 = if (entry.len == 1) decl.reg_ids[1] else null;
         if (local == null and !heap(&entry[0], decl.reg_ids[1])) return null;
+        if (has_view) {
+            const loan = entry[1].operands;
+            if (entry[1].kind != .borrow or borrowAccess(loan) != .shared or
+                loan[0] != .reg or loan[0].reg != decl.reg_ids[2] or loan[1] != .reg or loan[1].reg != decl.reg_ids[1] or
+                decl.reg_ids[2] == decl.reg_ids[0] or decl.reg_ids[2] == decl.reg_ids[1]) return null;
+        }
         const edge = last.operands;
         if (edge[0] != .reg or edge[0].reg != decl.param_ids[0] or edge[1] != .label or
             edge[2] != .label or edge[3] != .label or edge[1].label != edge[2].label or
@@ -1306,9 +1335,9 @@ pub const ExitPlan = struct {
             second.label != (if (first.label == edge[1].label) edge[3].label else edge[1].label)) return null;
         var fork = Fork{ .branch = last, .successors = .{ edge[1].label, edge[3].label }, .flow = undefined };
         if (rest.len == 0) {
-            if (local != null) return null;
+            if (local != null or has_view) return null;
             fork.flow = .{ .separate = .{
-                first.exit(decl) orelse return null, second.exit(decl) orelse return null,
+                first.exit(metadata, decl) orelse return null, second.exit(metadata, decl) orelse return null,
             } };
         } else {
             const common = Block.read(&rest) orelse return null;
@@ -1317,7 +1346,7 @@ pub const ExitPlan = struct {
                 .incoming = .{
                     first.incoming(common.label, local) orelse return null, second.incoming(common.label, local) orelse return null,
                 },
-                .exit = common.exit(decl) orelse return null,
+                .exit = common.exit(metadata, decl) orelse return null,
                 .per_path = local != null,
             } };
         }
@@ -1507,6 +1536,7 @@ pub const ExitCoverage = struct {
     const Origin = struct {
         signature: *const sig.FunctionSig,
         control: IntegerBinding,
+        view: ?ledger.Ref = null,
         // There is no common owner for two exclusive paths. In particular,
         // an empty projection at the join cannot prove the release.
         duties: union(enum) { vacant, single: Drop, paths: [2]Drop },
@@ -1515,6 +1545,7 @@ pub const ExitCoverage = struct {
         origin: Origin,
         label: u32,
         release: *const isa.Instruction,
+        ended: ?*const isa.Instruction = null,
     };
     const Receipt = struct {
         discharge: ?Discharge,
@@ -1527,6 +1558,7 @@ pub const ExitCoverage = struct {
     basis: ?Origin = null,
     hypothesis: ?ledger.Trial = null,
     incoming: [2]?Drop = .{ null, null },
+    ended: ?*const isa.Instruction = null,
     pending: ?Discharge = null,
     receipts: [2]?Receipt = .{ null, null },
     invalid: bool = false,
@@ -1639,7 +1671,7 @@ pub const ExitCoverage = struct {
         } else if (witness != .ordinary) return false;
         if (actual != .terminal) {
             const value = live orelse return false;
-            if (value.signature != scope.decl) return false;
+            if (value.signature != scope.decl or (value.view != null) != (self.plan.sharedEnd() != null)) return false;
             if (self.basis) |prior| {
                 if (!std.meta.eql(prior.control, value.control)) return false;
             } else if (self.cursor != 0 or actual != .edge) return false;
@@ -1799,12 +1831,27 @@ pub const ExitCoverage = struct {
             return .{ .signature = decl, .control = control, .duties = .vacant };
         }
         const slot: u32 = @intCast(decl.params.len);
+        if (state.receivedAt(slot)) return null;
+        if (self.plan.sharedEnd() != null) {
+            // Incoming and the sparse typed edge already agreed on every
+            // live binding. Record that same direct parent and view; do
+            // not infer the loan from a slot number or a lock count.
+            if (state.resources.count() != 1 or state.bindings.count() != 2) return null;
+            const view = (state.current(2) orelse return null).ref;
+            const owner = state.directParent(view, decl.id) catch return null;
+            if (owner.place != slot) return null;
+            const checked = LocalEvidence{ .scope = decl.id, .origins = vb.origins, .locks = vb.locks };
+            checked.checkRoot(vb.state, slot, 1, .shared) catch return null;
+            return .{ .signature = decl, .control = control, .view = view, .duties = .{ .single = .{
+                .ref = owner,
+                .root = state.localHeap(slot) orelse return null,
+            } } };
+        }
         if (self.plan.loop != null) {
             // At the branch the verified iteration may have spent locals.
             // The existing invariant already checks all live obligations.
             if (state.liveCount() != 1 or state.outstanding() != 1) return null;
         } else if (state.resources.count() != 1 or state.bindings.count() != 1) return null;
-        if (state.receivedAt(slot)) return null;
         const owner = localOwner(state, decl, @import("clear_borrow_ctx.zig").liveBinding(vb, slot)) orelse return null;
         return .{ .signature = decl, .control = control, .duties = .{ .single = .{
             .ref = owner,
@@ -1829,7 +1876,9 @@ pub const ExitCoverage = struct {
             }
             return value;
         }
-        if (vb.state.len != 2 or !IntegerFacts.typed(vb, 0, .condition)) return null;
+        const shared = self.plan.sharedEnd() != null;
+        if (vb.state.len != (if (shared) @as(usize, 3) else 2) or
+            !IntegerFacts.typed(vb, 0, if (shared and returned) .returned_condition else .condition)) return null;
         return if (value.current(state, decl.id)) value else null;
     }
 
@@ -1876,7 +1925,11 @@ pub const ExitCoverage = struct {
     }
 
     fn releasedDrop(state: *const ledger.Ledger, drop: Drop, slot: usize) bool {
-        return state.session == drop.ref.domain and drop.ref.place == slot and state.resourcesReleased(slot, slot + 1) and
+        return releasedRange(state, drop, slot, slot + 1);
+    }
+
+    fn releasedRange(state: *const ledger.Ledger, drop: Drop, slot: usize, limit: usize) bool {
+        return state.session == drop.ref.domain and drop.ref.place == slot and state.resourcesReleased(slot, limit) and
             state.resources.count() == 1 and state.resources.contains(drop.root) and state.bindings.contains(drop.ref.place);
     }
 
@@ -1887,7 +1940,11 @@ pub const ExitCoverage = struct {
         if (!std.meta.eql(proof.control, control) or vb.state[slot] != maskOf(.consumed)) return false;
         return switch (proof.duties) {
             .vacant => false,
-            .single => |drop| releasedDrop(state, drop, slot),
+            .single => |drop| if (proof.view) |view|
+                view.place == slot + 1 and state.bindings.contains(view.place) and vb.state[view.place] == 0 and
+                    releasedRange(state, drop, slot, slot + 2)
+            else
+                releasedDrop(state, drop, slot),
             .paths => state.resources.count() == 0 and state.bindings.count() == 0 and state.exit() == .settled,
         };
     }
@@ -1920,8 +1977,28 @@ pub const ExitCoverage = struct {
         } else if (self.plan.fork == null) return;
         self.invalid = true;
         const proof = self.basis orelse return;
-        if (self.pending != null or !committed(proof, action, alternatives) or !self.released(vb, proof, false)) return;
-        self.pending = .{ .origin = proof, .label = vb.last_seen_label orelse return, .release = raw };
+        if (self.pending != null) return;
+        const label = vb.last_seen_label orelse return;
+        if (self.plan.sharedEnd()) |end| {
+            if (proof.duties != .single or alternatives != null or label != self.plan.fork.?.flow.joined.exit.label) return;
+            if (self.ended == null) {
+                // LocalPlan.commit has ended the actual view. Bind this
+                // event to the same origin, then require the unlocked
+                // original owner before accepting its separate release.
+                const view = proof.view orelse return;
+                if (raw != end or action != .action or action.action != .end or !view.same(action.action.end)) return;
+                const drop = proof.duties.single;
+                const state = &vb.local_owners;
+                const owner = localOwner(state, proof.signature, @import("clear_borrow_ctx.zig").liveBinding(vb, drop.ref.place)) orelse return;
+                if (!owner.same(drop.ref) or state.localHeap(owner.place) != drop.root or state.current(view.place) != null) return;
+                self.ended = end;
+                self.invalid = false;
+                return;
+            }
+        }
+        if (!committed(proof, action, alternatives) or !self.released(vb, proof, false)) return;
+        self.pending = .{ .origin = proof, .label = label, .release = raw, .ended = self.ended };
+        self.ended = null;
         self.invalid = false;
     }
 
@@ -1969,9 +2046,14 @@ pub const ExitCoverage = struct {
             const arm = fork.terminal(i) orelse return false;
             if (basis.signature != scope.decl or !std.meta.eql(basis, drop.origin) or
                 basis.duties == .vacant or (basis.duties == .paths) != (self.plan.alternativeJoin() != null) or
-                arm.label != drop.label or arm.release != drop.release or
-                row.result.domain != basis.control.domain or row.result.source != .decimal or
-                row.result.source.decimal != arm.amount) return false;
+                arm.label != drop.label or arm.release != drop.release or row.result.domain != basis.control.domain) return false;
+            switch (arm.result) {
+                .amount => |amount| if (drop.ended != null or basis.view != null or
+                    row.result.source != .decimal or row.result.source.decimal != amount) return false,
+                .end_view => |end| if (drop.ended != end or basis.view == null or basis.duties != .single or
+                    row.result.source != .binding or row.result.source.binding.at != basis.control.at or
+                    row.result.ty != basis.control.ty) return false,
+            }
         } else if (self.plan.loop) |shape| {
             const drop = row.discharge orelse return false;
             const basis = self.basis orelse return false;
@@ -2005,7 +2087,7 @@ pub const ExitCoverage = struct {
     }
 
     pub fn seal(self: *const ExitCoverage) ?ExitPlan.Scope {
-        if (self.invalid or self.pending != null or self.plan.obligation(self.cursor) != null or
+        if (self.invalid or self.ended != null or self.pending != null or self.plan.obligation(self.cursor) != null or
             self.receipts[0] == null) return null;
         const second = if (self.plan.fork) |*fork| fork.terminal(1) != null else false;
         if ((self.receipts[1] != null) != second) return null;
@@ -2172,7 +2254,7 @@ pub const IntegerFacts = struct {
         return true;
     }
 
-    const Expected = enum { fresh, active, returned, computed, condition, fallible };
+    const Expected = enum { fresh, active, returned, computed, condition, returned_condition, fallible };
 
     fn accepts(slot: regs.LabelStateChange, expected: Expected) bool {
         if (slot.locks != 0 or slot.origins != null or slot.interior_parent != null or
@@ -2183,7 +2265,8 @@ pub const IntegerFacts = struct {
             .fallible => slot.state == maskOf(.fallible) and slot.flags == regs.regFlagEphemeralScalar,
             .returned => slot.state == maskOf(.consumed) and slot.flags == regs.regFlagEphemeralScalar,
             .computed => slot.state == maskOf(.untracked) and slot.flags == 0,
-            .condition => slot.state == maskOf(.active) and slot.flags == (regs.regFlagEphemeralScalar | regs.regFlagBranchCondition),
+            .condition, .returned_condition => slot.state == maskOf(if (expected == .condition) .active else .consumed) and
+                slot.flags == (regs.regFlagEphemeralScalar | regs.regFlagBranchCondition),
         };
     }
 
@@ -3479,8 +3562,8 @@ test "text dispatch: exact terminal pairs cannot be replaced by last success" {
             .branch = &sites[2],
             .successors = .{ 17, 14 },
             .flow = .{ .separate = .{
-                .{ .head = &sites[3], .label = 14, .release = &sites[4], .terminal = &sites[5], .amount = 3 },
-                .{ .head = &sites[6], .label = 17, .release = &sites[7], .terminal = &sites[8], .amount = 7 },
+                .{ .head = &sites[3], .label = 14, .release = &sites[4], .terminal = &sites[5], .result = .{ .amount = 3 } },
+                .{ .head = &sites[6], .label = 17, .release = &sites[7], .terminal = &sites[8], .result = .{ .amount = 7 } },
             } },
         },
     };
@@ -3488,7 +3571,7 @@ test "text dispatch: exact terminal pairs cannot be replaced by last success" {
     for (&rows, plan.fork.?.flow.separate) |*row, arm| row.* = .{
         .discharge = .{ .origin = root, .label = arm.label, .release = arm.release },
         .terminal = arm.terminal,
-        .result = .{ .domain = &session, .scope = decl.id, .ty = .u16, .source = .{ .decimal = arm.amount } },
+        .result = .{ .domain = &session, .scope = decl.id, .ty = .u16, .source = .{ .decimal = arm.result.amount } },
     };
     const events = [_]ExitPlan.Event{
         .{ .edge = .{ .from = &sites[2], .operand = 0, .target = 17 } },
@@ -3605,7 +3688,7 @@ test "text dispatch: both exact committed predecessors must reach the common rel
                 .{ .head = &sites[3], .label = 14, .jump = &sites[4] },
                 .{ .head = &sites[5], .label = 17, .jump = &sites[6] },
             },
-            .exit = .{ .head = &sites[7], .label = 22, .release = &sites[8], .terminal = &sites[9], .amount = 5 },
+            .exit = .{ .head = &sites[7], .label = 22, .release = &sites[8], .terminal = &sites[9], .result = .{ .amount = 5 } },
         } },
     } };
     const steps = [_]ExitPlan.Event{
@@ -3667,6 +3750,42 @@ test "text dispatch: both exact committed predecessors must reach the common rel
     }
     try expect(valid.record(scope, row) and valid.seal() != null);
     try expect(!valid.record(scope, row) and valid.seal() == null);
+
+    // Reuse those seven actual edge obligations for a shared view. Its
+    // binding, not just its parent, must agree at both jumps. Recording
+    // the root release alone can never attest to the view ending.
+    var borrowed = plan;
+    var shared_decl = decl;
+    shared_decl.return_ty = .u8;
+    shared_decl.reg_ids = &.{ 4, 5, 6 };
+    borrowed.scope.decl = &shared_decl;
+    var end_site: isa.Instruction = undefined;
+    borrowed.fork.?.flow.joined.exit.result = .{ .end_view = &end_site };
+    var held = try book.fork();
+    defer held.deinit();
+    var separate = try book.fork();
+    defer separate.deinit();
+    const lend = ledger.Action{ .lend = .{ .from = root.duties.single.ref, .to = 2, .access = .shared, .scope = decl.id } };
+    var at_edge = root;
+    at_edge.signature = &shared_decl;
+    at_edge.view = (try held.apply(lend)).?;
+    var another_view = at_edge;
+    another_view.view = (try separate.apply(lend)).?;
+    var schedule = T{ .plan = &borrowed };
+    for (steps[0..5]) |step| try expect(schedule.observe(borrowed.scope, step, at_edge));
+    var mismatch = schedule;
+    try expect(!mismatch.observe(borrowed.scope, steps[5], another_view) and mismatch.seal() == null);
+    var absent = schedule;
+    try expect(!absent.observe(borrowed.scope, steps[5], null) and absent.seal() == null);
+    for (steps[5..]) |step| try expect(schedule.observe(borrowed.scope, step, at_edge));
+    var ticket = row;
+    ticket.discharge.?.origin = at_edge;
+    ticket.result.ty = .u8;
+    ticket.result.source = .{ .binding = .{ .at = 0, .name = "priority" } };
+    var incomplete = schedule;
+    try expect(!incomplete.record(borrowed.scope, ticket) and incomplete.seal() == null);
+    ticket.discharge.?.ended = &end_site;
+    try expect(schedule.record(borrowed.scope, ticket) and schedule.seal() != null);
 
     // Same control obligations, but a separate token arrives from each
     // predecessor. The common projection can never serve as either one.
