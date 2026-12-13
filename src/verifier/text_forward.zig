@@ -150,7 +150,12 @@ pub const Blocks = struct {
                     self.linear = loop;
             }
         }
-        if (self.targets.count() == 3 and !decl.return_fallible and decl.return_nominal == null and
+        if (self.exits) |*exits| {
+            // The strict route already has a frozen plan. Do not rescan
+            // its syntax using the compatibility projection below.
+            self.direct_join = exits.plan.alternativeJoin();
+            self.release_join = self.direct_join;
+        } else if (self.targets.count() == 3 and !decl.return_fallible and decl.return_nominal == null and
             (decl.return_cap orelse .by_value) == .by_value and @import("../common/signature.zig").isScalarPrimType(decl.return_ty))
         {
             if (diamond(body[0..count])) |pair| {
@@ -202,7 +207,7 @@ pub const Blocks = struct {
         switch (route) {
             .local => {
                 if (self.exits) |*exits| {
-                    if (item.kind == .release) exits.release(vb, raw, plan);
+                    if (item.kind == .release) exits.release(vb, raw, plan, if (self.alternatives) |*paths| paths else null);
                 }
                 return .step;
             },
@@ -266,23 +271,24 @@ pub const Blocks = struct {
             }
             if (target == self.direct_join and item.kind == .jmp and pending.?.seen == 0)
                 self.first_arm = directArm(vb);
+            var paired = false;
             if (target == self.release_join and item.kind == .jmp and self.alternatives == null) {
-                if (try pending.?.takeAlternatives(&vb.local_owners)) |paths| {
-                    self.alternatives = paths;
-                    continue;
-                }
+                self.alternatives = try pending.?.takeAlternatives(&vb.local_owners);
+                paired = self.alternatives != null;
             }
-            try pending.?.observe(&vb.local_owners);
+            // takeAlternatives has already committed this edge, but it
+            // still owes the same source-bound successor observation.
+            if (!paired) try pending.?.observe(&vb.local_owners);
             if (self.exits) |*exits| {
                 // Only the ordinary incoming ledger establishes agreement.
                 // The plan binds this committed edge to its original source.
-                if (!vb.terminated or pending.?.common == null) return error.WrongTextSuccessor;
+                if (!vb.terminated or (!paired and pending.?.common == null)) return error.WrongTextSuccessor;
                 try exits.edge(vb, .{ .edge = .{
                     .from = raw,
                     .operand = operand,
                     .target = target,
                     .predecessor = vb.last_seen_label,
-                } });
+                } }, null);
             }
         }
         return result;
@@ -317,26 +323,29 @@ pub const Blocks = struct {
         const removed = self.targets.fetchRemove(target) orelse return;
         var pending = removed.value;
         defer pending.deinit();
+        var pair: ?*const ledger.Alternatives = null;
         if (target == self.release_join) {
             if (self.alternatives) |*paths| {
                 if (!terminated or vb.backedge_labels.contains(target) or pending.seen != 2 or pending.expected != 2) return;
                 for (&paths.sides) |*edge| if (!agrees(vb, edge, typed)) return;
                 // The local projection stays empty and incomplete until
                 // the next typed release has discharged both alternatives.
+                pair = paths;
                 self.ready = true;
-                return;
             }
         }
-        var common = pending.take(terminated, vb.backedge_labels.contains(target)) orelse return;
-        if (!agrees(vb, &common, typed)) {
-            common.deinit();
-            return;
+        if (pair == null) {
+            var common = pending.take(terminated, vb.backedge_labels.contains(target)) orelse return;
+            if (!agrees(vb, &common, typed)) {
+                common.deinit();
+                return;
+            }
+            if (is_test and pending.expected > 1) _ = joined_places.fetchAdd(common.bindings.count(), .monotonic);
+            vb.local_owners.deinit();
+            vb.local_owners = common;
         }
-        if (is_test and pending.expected > 1) _ = joined_places.fetchAdd(common.bindings.count(), .monotonic);
-        vb.local_owners.deinit();
-        vb.local_owners = common;
         if (self.exits) |*exits| {
-            try exits.edge(vb, .{ .restored = .{ .head = raw, .label = target, .predecessors = pending.seen } });
+            try exits.edge(vb, .{ .restored = .{ .head = raw, .label = target, .predecessors = pending.seen } }, pair);
         }
     }
 };
