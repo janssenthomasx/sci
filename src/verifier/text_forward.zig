@@ -274,8 +274,15 @@ pub const Blocks = struct {
             }
             try pending.?.observe(&vb.local_owners);
             if (self.exits) |*exits| {
-                if (!vb.terminated or vb.defined_labels.count() != 0) return error.WrongTextSuccessor;
-                try exits.edge(vb, .{ .edge = .{ .from = raw, .operand = operand, .target = target } });
+                // Only the ordinary incoming ledger establishes agreement.
+                // The plan binds this committed edge to its original source.
+                if (!vb.terminated or pending.?.common == null) return error.WrongTextSuccessor;
+                try exits.edge(vb, .{ .edge = .{
+                    .from = raw,
+                    .operand = operand,
+                    .target = target,
+                    .predecessor = vb.last_seen_label,
+                } });
             }
         }
         return result;
@@ -329,7 +336,7 @@ pub const Blocks = struct {
         vb.local_owners.deinit();
         vb.local_owners = common;
         if (self.exits) |*exits| {
-            try exits.edge(vb, .{ .restored = .{ .head = raw, .label = target } });
+            try exits.edge(vb, .{ .restored = .{ .head = raw, .label = target, .predecessors = pending.seen } });
         }
     }
 };

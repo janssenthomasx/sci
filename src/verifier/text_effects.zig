@@ -753,22 +753,83 @@ pub const ExitPlan = struct {
         terminal: *const isa.Instruction,
         amount: i64,
     };
+    const Predecessor = struct {
+        head: *const isa.Instruction,
+        label: u32,
+        jump: *const isa.Instruction,
+    };
     const Fork = struct {
         branch: *const isa.Instruction,
         successors: [2]u32,
-        arms: [2]Arm,
+        flow: union(enum) {
+            separate: [2]Arm,
+            joined: struct { incoming: [2]Predecessor, exit: Arm },
+        },
+
+        fn terminal(self: *const Fork, index: usize) ?*const Arm {
+            return switch (self.flow) {
+                .separate => |*arms| if (index < arms.len) &arms[index] else null,
+                .joined => |*join| if (index == 0) &join.exit else null,
+            };
+        }
     };
+    const Block = struct {
+        head: *const isa.Instruction,
+        label: u32,
+        body: []const isa.Instruction,
+
+        fn read(rest: *[]const isa.Instruction) ?Block {
+            if (rest.*.len == 0 or rest.*[0].kind != .label) return null;
+            const head = &rest.*[0];
+            const label = labelId(head) orelse return null;
+            rest.* = rest.*[1..];
+            return .{ .head = head, .label = label, .body = block(rest) orelse return null };
+        }
+
+        fn exit(self: Block, decl: *const sig.FunctionSig) ?Arm {
+            if (self.body.len != 2 or self.body[0].kind != .release or
+                !ScalarResult.literalDomain(decl, &self.body[1])) return null;
+            const drop = self.body[0].operands;
+            if (drop[0] != .reg or drop[0].reg != decl.reg_ids[1]) return null;
+            for (drop[1..]) |op| if (op != .none) return null;
+            return .{
+                .head = self.head,
+                .label = self.label,
+                .release = &self.body[0],
+                .terminal = &self.body[1],
+                .amount = ScalarResult.decimal(decl.return_ty, self.body[1].operands[0]) orelse return null,
+            };
+        }
+
+        fn incoming(self: Block, target: u32) ?Predecessor {
+            const jump = &self.body[self.body.len - 1];
+            if (jump.kind != .jmp or (labelId(jump) orelse return null) != target) return null;
+            // No new bindings, loans, calls or inferred fallthrough. Even
+            // these ordering-only actions must commit their normal plan.
+            for (self.body[0 .. self.body.len - 1]) |item| if (rule(item.kind) != .no_resource) return null;
+            return .{ .head = self.head, .label = self.label, .jump = jump };
+        }
+    };
+
+    // A flattened label declaration and an explicit jump carry the
+    // same symbol/label pair. Neither a textual name nor a slot suffices.
+    fn labelId(item: *const isa.Instruction) ?u32 {
+        const ops = item.operands;
+        if (ops[1] != .label or ops[0] != .symbol or ops[0].symbol != ops[1].label or
+            ops[2] != .none or ops[3] != .none) return null;
+        return ops[1].label;
+    }
     scope: Scope,
     fork: ?Fork = null,
 
     fn block(rest: *[]const isa.Instruction) ?[]const isa.Instruction {
         for (rest.*, 0..) |item, i| switch (rule(item.kind)) {
-            .branch, .normal_exit => {
+            .branch, .jump, .normal_exit => {
                 const result = rest.*[0 .. i + 1];
                 rest.* = rest.*[i + 1 ..];
                 return result;
             },
-            .join, .jump, .abnormal_exit, .success_or_early_exit => return null,
+            .join, .abnormal_exit, .success_or_early_exit => return null,
             else => {},
         };
         return null;
@@ -787,8 +848,8 @@ pub const ExitPlan = struct {
         }
 
         // Normalize successor order independently of lexical block order.
-        // Domain policy remains one explicit allocation and one release per
-        // arm. Recognizing control flow does not admit new action classes.
+        // One heap token reaches exactly one explicit release on each
+        // path. An exit can be shared only by two explicit predecessors.
         if (last.kind != .br or entry.len != 2 or entry[0].kind != .alloc) return null;
         if (decl.params.len != 1 or decl.param_ids.len != 1 or decl.reg_ids.len != 2 or
             decl.param_ids[0] != decl.reg_ids[0] or decl.reg_ids[0] == decl.reg_ids[1] or
@@ -800,51 +861,56 @@ pub const ExitPlan = struct {
         if (edge[0] != .reg or edge[0].reg != decl.param_ids[0] or edge[1] != .label or
             edge[2] != .label or edge[3] != .label or edge[1].label != edge[2].label or
             edge[1].label == edge[3].label) return null;
-        var arms: [2]Arm = undefined;
-        for (&arms, 0..) |*slot, i| {
-            if (rest.len == 0 or rest[0].kind != .label) return null;
-            const head = &rest[0];
-            const ops = head.operands;
-            if (ops[1] != .label or ops[0] != .symbol or ops[0].symbol != ops[1].label or
-                ops[2] != .none or ops[3] != .none) return null;
-            const label = ops[1].label;
-            if ((label != edge[1].label and label != edge[3].label) or
-                (i == 1 and label == arms[0].label)) return null;
-            rest = rest[1..];
-            const arm = block(&rest) orelse return null;
-            if (arm.len != 2 or arm[0].kind != .release or !ScalarResult.literalDomain(decl, &arm[1])) return null;
-            const drop = arm[0].operands;
-            if (drop[0] != .reg or drop[0].reg != decl.reg_ids[1]) return null;
-            for (drop[1..]) |op| if (op != .none) return null;
-            slot.* = .{
-                .head = head,
-                .label = label,
-                .release = &arm[0],
-                .terminal = &arm[1],
-                .amount = ScalarResult.decimal(decl.return_ty, arm[1].operands[0]) orelse return null,
-            };
+        const first = Block.read(&rest) orelse return null;
+        const second = Block.read(&rest) orelse return null;
+        if ((first.label != edge[1].label and first.label != edge[3].label) or
+            second.label != (if (first.label == edge[1].label) edge[3].label else edge[1].label)) return null;
+        var fork = Fork{ .branch = last, .successors = .{ edge[1].label, edge[3].label }, .flow = undefined };
+        if (rest.len == 0) {
+            fork.flow = .{ .separate = .{
+                first.exit(decl) orelse return null, second.exit(decl) orelse return null,
+            } };
+        } else {
+            const common = Block.read(&rest) orelse return null;
+            if (rest.len != 0 or common.label == first.label or common.label == second.label) return null;
+            fork.flow = .{ .joined = .{
+                .incoming = .{
+                    first.incoming(common.label) orelse return null, second.incoming(common.label) orelse return null,
+                },
+                .exit = common.exit(decl) orelse return null,
+            } };
         }
-        if (rest.len != 0) return null;
-        return .{ .scope = scope, .fork = .{ .branch = last, .successors = .{ edge[1].label, edge[3].label }, .arms = arms } };
+        return .{ .scope = scope, .fork = fork };
     }
 
     const Event = union(enum) {
-        edge: struct { from: *const isa.Instruction, operand: usize, target: u32 },
-        restored: struct { head: *const isa.Instruction, label: u32 },
+        edge: struct { from: *const isa.Instruction, operand: usize, target: u32, predecessor: ?u32 = null },
+        restored: struct { head: *const isa.Instruction, label: u32, predecessors: usize = 1 },
         terminal: *const isa.Instruction,
     };
 
-    /// Observe both destinations at the branch, then consume actual label
-    /// restorations and exits in source order. Even identical label values
-    /// or equal-width returns cannot stand in for another instruction.
+    /// Observe the branch destinations in operand order, then the lexical
+    /// blocks. A shared exit is reachable only after BOTH exact jumps,
+    /// followed by a real restoration of their common incoming ledger.
     fn obligation(self: *const ExitPlan, cursor: usize) ?Event {
         if (self.fork) |*fork| {
             if (cursor < fork.successors.len)
                 return .{ .edge = .{ .from = fork.branch, .operand = cursor, .target = fork.successors[cursor] } };
             const pos = cursor - fork.successors.len;
-            if (pos / 2 >= fork.arms.len) return null;
-            const arm = &fork.arms[pos / 2];
-            if (pos % 2 == 0) return .{ .restored = .{ .head = arm.head, .label = arm.label } };
+            const index = pos / 2;
+            if (fork.flow == .joined and index < fork.flow.joined.incoming.len) {
+                const join = &fork.flow.joined;
+                const leg = &join.incoming[index];
+                if (pos % 2 == 0) return .{ .restored = .{ .head = leg.head, .label = leg.label } };
+                return .{ .edge = .{ .from = leg.jump, .operand = 0, .target = join.exit.label, .predecessor = leg.label } };
+            }
+            const incoming = if (fork.flow == .joined) fork.flow.joined.incoming.len else 0;
+            const arm = fork.terminal(index - incoming) orelse return null;
+            if (pos % 2 == 0) return .{ .restored = .{
+                .head = arm.head,
+                .label = arm.label,
+                .predecessors = @max(1, incoming),
+            } };
             return .{ .terminal = arm.terminal };
         }
         if (cursor != 0) return null;
@@ -881,11 +947,21 @@ pub const ExitCoverage = struct {
     receipts: [2]?Receipt = .{ null, null },
     invalid: bool = false,
 
-    fn observe(self: *ExitCoverage, scope: ExitPlan.Scope, actual: ExitPlan.Event) bool {
+    fn observe(self: *ExitCoverage, scope: ExitPlan.Scope, actual: ExitPlan.Event, live: ?Origin) bool {
         if (self.invalid) return false;
         self.invalid = true;
         const expected = self.plan.obligation(self.cursor) orelse return false;
         if (!std.meta.eql(scope, self.plan.scope) or !std.meta.eql(actual, expected)) return false;
+        if (actual != .terminal) {
+            const value = live orelse return false;
+            if (value.signature != scope.decl) return false;
+            if (self.root) |root| {
+                if (!std.meta.eql(root, value)) return false;
+            } else {
+                if (self.cursor != 0 or actual != .edge) return false;
+                self.root = value;
+            }
+        } else if (live != null) return false;
         self.cursor += 1;
         self.invalid = false;
         return true;
@@ -929,11 +1005,7 @@ pub const ExitCoverage = struct {
     /// incoming snapshot. Both must carry the very same resource token.
     pub fn edge(self: *ExitCoverage, vb: *const Context, event: ExitPlan.Event) !void {
         const scope = self.current(vb) orelse return error.WrongTextDeclaration;
-        if (!self.observe(scope, event)) return error.WrongTextSuccessor;
-        const value = self.origin(vb) orelse return error.MissingTextSuccessor;
-        if (self.root) |root| {
-            if (!std.meta.eql(root, value)) return error.WrongTextSuccessor;
-        } else self.root = value;
+        if (!self.observe(scope, event, self.origin(vb))) return error.WrongTextSuccessor;
     }
 
     fn released(self: *const ExitCoverage, vb: *const Context, root: Origin) bool {
@@ -967,7 +1039,7 @@ pub const ExitCoverage = struct {
     }
 
     fn record(self: *ExitCoverage, scope: ExitPlan.Scope, row: Receipt) bool {
-        if (!self.observe(scope, .{ .terminal = row.terminal })) return false;
+        if (!self.observe(scope, .{ .terminal = row.terminal }, null)) return false;
         self.invalid = true;
         const i: usize = if (self.receipts[0] == null) 0 else 1;
         if (self.receipts[i] != null or row.result.scope != scope.decl.id or row.result.ty != scope.decl.return_ty)
@@ -975,7 +1047,7 @@ pub const ExitCoverage = struct {
         if (self.plan.fork) |*fork| {
             const drop = row.discharge orelse return false;
             const root = self.root orelse return false;
-            const arm = &fork.arms[i];
+            const arm = fork.terminal(i) orelse return false;
             if (root.signature != scope.decl or !std.meta.eql(root, drop.origin) or
                 arm.label != drop.label or arm.release != drop.release or
                 row.result.domain != root.owner.domain or row.result.source != .decimal or
@@ -988,7 +1060,9 @@ pub const ExitCoverage = struct {
 
     pub fn seal(self: *const ExitCoverage) ?ExitPlan.Scope {
         if (self.invalid or self.pending != null or self.plan.obligation(self.cursor) != null or
-            self.receipts[0] == null or (self.receipts[1] != null) != (self.plan.fork != null)) return null;
+            self.receipts[0] == null) return null;
+        const second = if (self.plan.fork) |*fork| fork.terminal(1) != null else false;
+        if ((self.receipts[1] != null) != second) return null;
         return self.plan.scope;
     }
 };
@@ -2353,14 +2427,14 @@ test "text dispatch: exact terminal pairs cannot be replaced by last success" {
         .fork = .{
             .branch = &sites[2],
             .successors = .{ 17, 14 },
-            .arms = .{
+            .flow = .{ .separate = .{
                 .{ .head = &sites[3], .label = 14, .release = &sites[4], .terminal = &sites[5], .amount = 3 },
                 .{ .head = &sites[6], .label = 17, .release = &sites[7], .terminal = &sites[8], .amount = 7 },
-            },
+            } },
         },
     };
     var rows: [2]T.Receipt = undefined;
-    for (&rows, plan.fork.?.arms) |*row, arm| row.* = .{
+    for (&rows, plan.fork.?.flow.separate) |*row, arm| row.* = .{
         .discharge = .{ .origin = root, .label = arm.label, .release = arm.release },
         .terminal = arm.terminal,
         .result = .{ .domain = &session, .scope = decl.id, .ty = .u16, .source = .{ .decimal = arm.amount } },
@@ -2375,9 +2449,9 @@ test "text dispatch: exact terminal pairs cannot be replaced by last success" {
     };
     // Matching control events in the absence of real terminal evidence
     // still cannot establish local discharge. Order and identity matter.
-    const draft = T{ .plan = &plan, .root = root };
+    const draft = T{ .plan = &plan };
     var empty = draft;
-    for (events) |event| try expect(empty.observe(scope, event));
+    for (events) |event| try expect(empty.observe(scope, event, if (event == .terminal) null else root));
     try expect(empty.seal() == null);
     for (events, 0..) |event, i| {
         var missing = draft;
@@ -2389,9 +2463,9 @@ test "text dispatch: exact terminal pairs cannot be replaced by last success" {
                 _ = repeated.record(scope, row);
                 if (i == j) try expect(!repeated.record(scope, row));
             } else {
-                if (i != j) _ = missing.observe(scope, current);
-                _ = repeated.observe(scope, current);
-                if (i == j) try expect(!repeated.observe(scope, event));
+                if (i != j) _ = missing.observe(scope, current, root);
+                _ = repeated.observe(scope, current, root);
+                if (i == j) try expect(!repeated.observe(scope, event, root));
             }
         }
         try expect(missing.seal() == null and repeated.seal() == null);
@@ -2410,16 +2484,16 @@ test "text dispatch: exact terminal pairs cannot be replaced by last success" {
             .restored => steps[2].restored.head = &sites[6],
             .from => steps[0].edge.from = &sites[1],
         }
-        for (steps) |event| _ = changed.observe(source, event);
+        for (steps) |event| _ = changed.observe(source, event, if (event == .terminal) null else root);
         try expect(changed.invalid and changed.seal() == null);
     }
     var opened = draft;
-    for (events[0..3]) |event| try expect(opened.observe(scope, event));
+    for (events[0..3]) |event| try expect(opened.observe(scope, event, root));
     var reversed = opened;
     try expect(!reversed.record(scope, rows[1]) and !reversed.record(scope, rows[0]) and reversed.seal() == null);
     var partial = opened;
     try expect(partial.record(scope, rows[0]) and partial.seal() == null);
-    try expect(partial.observe(scope, events[4]) and partial.seal() == null);
+    try expect(partial.observe(scope, events[4], root) and partial.seal() == null);
     var good = partial;
     try expect(good.record(scope, rows[1]) and good.seal() != null);
     try expect(!good.record(scope, rows[1]) and good.seal() == null);
@@ -2451,4 +2525,96 @@ test "text dispatch: exact terminal pairs cannot be replaced by last success" {
     try expect(leaf.seal() == null);
     try expect(leaf.record(scope, finish) and leaf.seal() != null);
     try expect(!leaf.record(scope, finish) and leaf.seal() == null);
+}
+
+test "text dispatch: both exact committed predecessors must reach the common release" {
+    const expect = std.testing.expect;
+    const T = ExitCoverage;
+    // Source and declaration identities only; no instruction here is executed.
+    var sites: [10]isa.Instruction = undefined;
+    var issuer: u8 = 0;
+    const decl = sig.FunctionSig{
+        .name = "delivery",
+        .id = 2,
+        .kind = .exported,
+        .params = &.{.{ .name = "priority", .ty = .u8, .cap = .by_value }},
+        .return_cap = null,
+        .return_ty = .u16,
+        .entry_inst_idx = 0,
+        .is_ffi_wrapper = false,
+        .param_ids = &.{4},
+        .reg_ids = &.{ 4, 5 },
+    };
+    const scope = ExitPlan.Scope{ .issuer = &issuer, .decl = &decl, .input = &sites };
+    const plan = ExitPlan{ .scope = scope, .fork = .{
+        .branch = &sites[2],
+        .successors = .{ 17, 14 },
+        .flow = .{ .joined = .{
+            .incoming = .{
+                .{ .head = &sites[3], .label = 14, .jump = &sites[4] },
+                .{ .head = &sites[5], .label = 17, .jump = &sites[6] },
+            },
+            .exit = .{ .head = &sites[7], .label = 22, .release = &sites[8], .terminal = &sites[9], .amount = 5 },
+        } },
+    } };
+    const steps = [_]ExitPlan.Event{
+        .{ .edge = .{ .from = &sites[2], .operand = 0, .target = 17 } },
+        .{ .edge = .{ .from = &sites[2], .operand = 1, .target = 14 } },
+        .{ .restored = .{ .head = &sites[3], .label = 14 } },
+        .{ .edge = .{ .from = &sites[4], .operand = 0, .target = 22, .predecessor = 14 } },
+        .{ .restored = .{ .head = &sites[5], .label = 17 } },
+        .{ .edge = .{ .from = &sites[6], .operand = 0, .target = 22, .predecessor = 17 } },
+        .{ .restored = .{ .head = &sites[7], .label = 22, .predecessors = 2 } },
+    };
+    var session: ledger.Session = .{};
+    var book = session.start(std.testing.allocator);
+    defer book.deinit();
+    var other = session.start(std.testing.allocator);
+    defer other.deinit();
+    const acquire = ledger.Action{ .acquire = .{ .at = 1, .origin = .heap } };
+    const root = T.Origin{
+        .signature = &decl,
+        .control = IntegerBinding.formal(&book, &decl, 0).?,
+        .owner = (try book.apply(acquire)).?,
+        .object = book.localHeap(1).?,
+    };
+    var different = root;
+    different.owner = (try other.apply(acquire)).?;
+    different.object = other.localHeap(1).?;
+    const row = T.Receipt{
+        .discharge = .{ .origin = root, .label = 22, .release = &sites[8] },
+        .terminal = &sites[9],
+        .result = .{ .domain = &session, .scope = decl.id, .ty = .u16, .source = .{ .decimal = 5 } },
+    };
+
+    var valid = T{ .plan = &plan };
+    for (steps, 0..) |step, i| {
+        var missing = valid;
+        for (steps[i + 1 ..]) |later| _ = missing.observe(scope, later, root);
+        try expect(!missing.record(scope, row) and missing.seal() == null);
+        var unknown = valid;
+        try expect(!unknown.observe(scope, step, null) and unknown.seal() == null);
+        if (i > 0) {
+            var mismatch = valid;
+            try expect(!mismatch.observe(scope, step, different));
+            try expect(!mismatch.observe(scope, step, root) and mismatch.seal() == null);
+        }
+        if (i == 5) {
+            var duplicate = valid;
+            try expect(!duplicate.observe(scope, steps[3], root));
+            var wrong = valid;
+            var renamed = step;
+            renamed.edge.predecessor = 14;
+            try expect(!wrong.observe(scope, renamed, root));
+        }
+        if (i == 6) {
+            var partial = valid;
+            var single = step;
+            single.restored.predecessors = 1;
+            try expect(!partial.observe(scope, single, root));
+        }
+        try expect(valid.observe(scope, step, root) and valid.seal() == null);
+    }
+    try expect(valid.record(scope, row) and valid.seal() != null);
+    try expect(!valid.record(scope, row) and valid.seal() == null);
 }

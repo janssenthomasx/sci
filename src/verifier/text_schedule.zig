@@ -582,3 +582,50 @@ test "text dispatch: independently released forward exits in either source order
         }
     }
 }
+
+test "text dispatch: one verified shared exit in both lexical orders" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const head =
+        \\@export delivery_fee(priority: u8) -> u16:
+        \\    parcel = alloc 8
+        \\    br priority -> L_EXPRESS, L_BASIC
+        \\
+    ;
+    const basic =
+        \\L_BASIC:
+        \\    jmp L_READY
+        \\
+    ;
+    const express =
+        \\L_EXPRESS:
+        \\    fence seq_cst
+        \\    jmp L_READY
+        \\
+    ;
+    const common =
+        \\L_READY:
+        \\    !parcel
+        \\    return 5
+        \\
+    ;
+    const normal = head ++ basic ++ express ++ common;
+    const reverse = head ++ express ++ basic ++ common;
+    const literal = "@main() -> i32:\n    return 0\n\n";
+    const sibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
+    for ([_][]const u8{
+        normal, reverse, literal ++ normal, reverse ++ "\n" ++ literal, sibling ++ normal,
+    }, [_]bool{ true, true, true, true, false }) |source, strict| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try std.testing.expectEqual(strict, out.admission == .strict);
+            if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
+}
