@@ -135,12 +135,12 @@ pub const Selection = union(enum) {
         issuer: *const regs.CollectResult,
         input: []const isa.Instruction,
         plans: []const effects.ExitPlan,
-        calls: []effects.ExitPlan.CallProof,
+        calls: effects.ExitPlan.CallProof.Plan,
     },
 
     pub fn deinit(self: Selection, allocator: std.mem.Allocator) void {
         if (self == .strict) {
-            allocator.free(self.strict.calls);
+            allocator.free(self.strict.calls.slots);
             allocator.free(self.strict.plans);
         }
     }
@@ -187,16 +187,7 @@ pub const Selection = union(enum) {
         }
         // A leaf and every occurrence in each independent caller have
         // distinct slots, each written by that declaration's worker.
-        const calls = try allocator.alloc(effects.ExitPlan.CallProof, endpoints);
-        @memset(calls, .{});
-        var next: usize = 0;
-        if (endpoints != 0) for (plans) |*p| {
-            const length = p.endpointCount();
-            if (length != 0) {
-                p.attach(calls[next..][0..length]);
-                next += length;
-            }
-        };
+        const calls = try effects.ExitPlan.CallProof.Plan.prepare(allocator, plans, endpoints);
         moved = true;
         return .{ .strict = .{ .issuer = metadata, .input = input, .plans = plans, .calls = calls } };
     }
@@ -238,10 +229,9 @@ pub const Selection = union(enum) {
                     }
                 }
                 // Only after the complete source and all typed bodies
-                // match. Discharge each dependency leaf, then any direct
-                // forwarder, before the corresponding caller, regardless
-                // of declaration order or worker completion order.
-                if (!effects.ExitPlan.CallProof.resolve(plan.calls, plan.issuer, plan.input, result)) return error.MissingTextReceiver;
+                // match. Follow the pre-bound dependencies, not declaration
+                // order or worker completion order.
+                if (!plan.calls.resolve(plan.issuer, plan.input, result)) return error.MissingTextReceiver;
                 return .{ .strict = .{
                     .input = plan.input,
                     .annotated = result.annotated,

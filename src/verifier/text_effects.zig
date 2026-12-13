@@ -1279,7 +1279,7 @@ pub const ExitPlan = struct {
         return true;
     }
 
-    pub fn attach(self: *ExitPlan, slots: []CallProof) void {
+    fn attach(self: *ExitPlan, slots: []CallProof) void {
         if (self.send) |*edge| edge.proof = &slots[0] else self.receive.?.proof = &slots[0];
         if (self.following) |*edge| edge.proof = &slots[1];
     }
@@ -1287,9 +1287,135 @@ pub const ExitPlan = struct {
     /// Exactly one writer per endpoint. The resolution pass runs only
     /// after all workers have joined, and signs each internal leaf once.
     pub const CallProof = struct {
+        // Immutable after routing. The same endpoint owns its worker's
+        // receipt and its position in the batch-wide signing order.
+        node: Node = .{},
         finished: ?End = null,
         trace: Trace = .{},
         final: union(enum) { pending, signed: Authority, claimed: Claim } = .pending,
+
+        const Node = struct {
+            index: ?usize = null,
+            edge: ?*const Link = null,
+            recipient: ?*CallProof = null,
+            earlier: ?*CallProof = null,
+            // Use the active parent link as the traversal stack. Once
+            // ordered, reuse that space for the next step in postorder.
+            state: union(enum) { fresh, active: ?*CallProof, next: ?*CallProof } = .fresh,
+
+            fn belongs(self: *const Node, slots: []const CallProof) bool {
+                const i = self.index orelse return false;
+                return i < slots.len and &slots[i].node == self;
+            }
+        };
+
+        /// Eligibility is still decided by ExitPlan. This only orders
+        /// its actual proof obligations; it never admits a new contract.
+        pub const Plan = struct {
+            slots: []CallProof,
+            first: ?*CallProof,
+
+            pub fn prepare(allocator: std.mem.Allocator, plans: []ExitPlan, count: usize) !Plan {
+                const slots = try allocator.alloc(CallProof, count);
+                errdefer allocator.free(slots);
+                @memset(slots, .{});
+                var at: usize = 0;
+                for (plans) |*p| {
+                    const n = p.endpointCount();
+                    if (n > slots.len - at) return error.MissingTextReceiver;
+                    if (n != 0) p.attach(slots[at..][0..n]);
+                    at += n;
+                }
+                if (at != count) return error.MissingTextReceiver;
+                // Attach every endpoint first: either declaration may be
+                // later in the input. Ordering cannot create a receiver.
+                at = 0;
+                for (plans, 0..) |*p, id| {
+                    var prior: ?*CallProof = null;
+                    for (0..p.endpointCount()) |i| {
+                        const edge = p.endpointAt(plans, @intCast(id), i) orelse return error.WrongTextReceiver;
+                        const slot = &slots[at];
+                        if (edge.proof != slot) return error.WrongTextReceiver;
+                        slot.node.edge = edge;
+                        if (edge.caller != null) {
+                            const target = edge.leaf orelse return error.MissingTextReceiver;
+                            slot.node.recipient = target.proof orelse return error.MissingTextReceiver;
+                            slot.node.earlier = prior;
+                        }
+                        prior = slot;
+                        at += 1;
+                    }
+                }
+                return .{ .slots = slots, .first = try order(slots) };
+            }
+
+            // One bounded walk of the in-batch dependencies. No recursion,
+            // level scans, or new per-edge allocations. A second occurrence
+            // needs both the recipient and the preceding *instance*.
+            fn order(slots: []CallProof) !?*CallProof {
+                for (slots, 0..) |*slot, i| {
+                    if (slot.node.index != null or slot.node.state != .fresh) return error.RepeatedTextReceipt;
+                    slot.node.index = i;
+                }
+                var first: ?*CallProof = null;
+                var tail: ?*CallProof = null;
+                for (slots) |*root| {
+                    if (root.node.state == .next) continue;
+                    root.node.state = .{ .active = null };
+                    var current: ?*CallProof = root;
+                    walk: while (current) |slot| {
+                        const node = &slot.node;
+                        if (node.earlier != null and (node.recipient == null or node.recipient == node.earlier))
+                            return error.WrongTextReceiver;
+                        for ([_]?*CallProof{ node.recipient, node.earlier }) |need| {
+                            const dependency = need orelse continue;
+                            if (!dependency.node.belongs(slots)) return error.WrongTextReceiver;
+                            switch (dependency.node.state) {
+                                .next => continue,
+                                .active => return error.CyclicTextReceipt,
+                                .fresh => {
+                                    dependency.node.state = .{ .active = slot };
+                                    current = dependency;
+                                    continue :walk;
+                                },
+                            }
+                        }
+                        current = node.state.active;
+                        node.state = .{ .next = null };
+                        if (tail) |last| last.node.state.next = slot else first = slot;
+                        tail = slot;
+                    }
+                }
+                return first;
+            }
+
+            /// Workers have joined and the complete annotations match
+            /// the source. Check the actual declaration, body and exit
+            /// exactly once for each planned instance, in dependency order.
+            pub fn resolve(self: Plan, issuer: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) bool {
+                var current = self.first;
+                for (0..self.slots.len) |_| {
+                    const slot = current orelse return false;
+                    const node = &slot.node;
+                    if (!node.belongs(self.slots) or node.state != .next or slot.final != .pending) return false;
+                    const end = if (slot.finished) |*e| e else return false;
+                    if (node.edge != end.edge) return false;
+                    const body = end.bind(slot, issuer, input, result) orelse return false;
+                    if (node.recipient) |target| {
+                        const claim = target.accept(end) orelse return false;
+                        if (!slot.trace.matches(end.edge, body)) return false;
+                        if (node.earlier) |prior| {
+                            if (prior.final != .claimed or !claim.follows(prior.final.claimed)) return false;
+                        } else if (end.edge.ordinal != 0) return false;
+                        slot.final = .{ .claimed = claim };
+                    } else {
+                        slot.final = .{ .signed = slot.certify(issuer, body) orelse return false };
+                    }
+                    current = node.state.next;
+                }
+                return current == null;
+            }
+        };
 
         // Store the actual committed changes, not a recipe for what
         // reparsing a caller might predict. The largest admitted window
@@ -1432,10 +1558,9 @@ pub const ExitPlan = struct {
             }
         };
 
-        fn certify(self: *const CallProof, issuer: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) ?Authority {
+        fn certify(self: *const CallProof, issuer: *const regs.CollectResult, body: []const regs.AnnotatedInstruction) ?Authority {
             const leaf = if (self.finished) |*end| end else return null;
             if (leaf.edge.caller != null or leaf.actual != null) return null;
-            const body = leaf.bind(self, issuer, input, result) orelse return null;
             const target = &leaf.signature;
             const prior = leaf.edge.prechecked(issuer.checked_receivers, target) orelse return null;
             switch (prior) {
@@ -1471,39 +1596,6 @@ pub const ExitPlan = struct {
                 prior.via != null or prior.source.effect != .consumes or
                 !std.meta.eql(prior.*, prior.source.claim(middle) orelse return null)) return null;
             return .{ .source = prior.source, .actual = actual, .via = prior };
-        }
-
-        pub fn resolve(slots: []CallProof, issuer: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) bool {
-            var next: usize = 0;
-            for (issuer.exit_plans) |*plan| for (0..plan.endpointCount()) |i| {
-                const edge = plan.linkAt(i) orelse return false;
-                if (next == slots.len or edge.proof != &slots[next]) return false;
-                const slot = &slots[next];
-                next += 1;
-                if (slot.final != .pending or (slot.finished orelse return false).edge != edge) return false;
-                if (edge.caller == null) slot.final = .{ .signed = slot.certify(issuer, input, result) orelse return false };
-            };
-            if (next != slots.len) return false;
-            // Acyclic by construction. Sign actual leaves first, then
-            // claim each relay's single transfer before any outer
-            // sender may depend on it, regardless of declaration order.
-            for ([_]bool{ true, false }) |forwarding| for (slots) |*slot| {
-                if (slot.final == .signed) continue;
-                const sender = &slot.finished.?;
-                if ((sender.edge.relay != null) != forwarding) continue;
-                if (slot.final != .pending) return false;
-                const body = sender.bind(slot, issuer, input, result) orelse return false;
-                const leaf = (sender.edge.leaf orelse return false).proof orelse return false;
-                const plan = &issuer.exit_plans[sender.signature.id];
-                const claim = leaf.accept(sender) orelse return false;
-                if (!slot.trace.matches(sender.edge, body)) return false;
-                if (sender.edge.ordinal != 0) {
-                    const prior = (plan.link() orelse return false).proof orelse return false;
-                    if (prior.final != .claimed or !claim.follows(prior.final.claimed)) return false;
-                }
-                slot.final = .{ .claimed = claim };
-            };
-            return true;
         }
     };
 
@@ -4558,6 +4650,60 @@ const TestSites = struct {
     const second = ExitPlan.Link.Point{ .root = 2, .result = 3, .begin = 3, .call = 4, .end = 5 };
     const read = ExitPlan.Link.Point{ .root = 1, .result = 2, .begin = 1, .call = 3, .end = 5 };
 };
+
+test "text dispatch: receipt DAG orders actual dependencies once, independent of slot order" {
+    const Proof = ExitPlan.CallProof;
+    const expect = testing.expect;
+    // Pure dependency state. One shared sink (L), a dependent node (M),
+    // its caller (C), and two separately owned instances (A, B) which
+    // share L but must be signed A before B. No language admission here.
+    for ([_][5]usize{ .{ 0, 1, 2, 3, 4 }, .{ 4, 3, 2, 1, 0 }, .{ 2, 4, 1, 3, 0 } }) |ids| {
+        const l, const m, const c, const a, const b = ids;
+        var slots: [5]Proof = @splat(.{});
+        slots[c].node.recipient = &slots[m];
+        slots[m].node.recipient = &slots[l];
+        slots[b].node.recipient = &slots[l];
+        slots[b].node.earlier = &slots[a];
+        slots[a].node.recipient = &slots[l];
+        var cursor = try Proof.Plan.order(&slots);
+        var seen: [5]bool = @splat(false);
+        for (0..slots.len) |_| {
+            const item = cursor orelse return error.TestUnexpectedResult;
+            const id = item.node.index.?;
+            try expect(!seen[id] and &slots[id] == item and item.final == .pending);
+            if (id == c) try expect(seen[m]);
+            if (id == b) try expect(seen[a]);
+            if (id != l) try expect(seen[l]);
+            seen[id] = true;
+            cursor = item.node.state.next;
+        }
+        try expect(cursor == null);
+        try testing.expectError(error.RepeatedTextReceipt, Proof.Plan.order(&slots));
+    }
+}
+
+test "text dispatch: receipt DAG rejects cycles, repeated roles and foreign dependencies before signing" {
+    const Proof = ExitPlan.CallProof;
+    var slots: [3]Proof = @splat(.{});
+    slots[0].node.recipient = &slots[1];
+    slots[1].node.recipient = &slots[2];
+    slots[2].node.recipient = &slots[0];
+    try testing.expectError(error.CyclicTextReceipt, Proof.Plan.order(&slots));
+    for (slots) |item| try testing.expect(item.final == .pending);
+
+    @memset(&slots, .{});
+    slots[0].node.recipient = &slots[1];
+    slots[0].node.earlier = &slots[1];
+    try testing.expectError(error.WrongTextReceiver, Proof.Plan.order(&slots));
+    @memset(&slots, .{});
+    slots[0].node.earlier = &slots[1];
+    try testing.expectError(error.WrongTextReceiver, Proof.Plan.order(&slots));
+    @memset(&slots, .{});
+    var other = [_]Proof{.{}};
+    _ = try Proof.Plan.order(&other);
+    slots[0].node.recipient = &other[0];
+    try testing.expectError(error.WrongTextReceiver, Proof.Plan.order(&slots));
+}
 
 test "text dispatch: successive calls require the exact ordered committed deltas" {
     const expect = testing.expect;
