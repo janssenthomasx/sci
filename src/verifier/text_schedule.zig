@@ -625,10 +625,39 @@ test "text dispatch: the actual scalar exit receipt is required across all chunk
     }
 }
 
-// Keep a fully scheduled but out-of-domain sibling when exact sums
-// qualify. A module never earns admission from just its other bodies.
+// A direct result has a named producer even when there are no copies.
+// Returning an unrelated literal with a parameter stays out of domain;
+// a module never earns admission from just its other bodies.
 const plainSibling = "@export quote(value: i64) -> i64:\n    return value\n\n";
+const detachedSibling = "@export flat_fee(value: i64) -> i64:\n    return 7\n\n";
 const sumSibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
+
+test "text dispatch: direct integer terminals consume exactly their own checked definition" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    for ([_][]const u8{ "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64" }) |width| {
+        const source = try std.fmt.allocPrint(a, "@export quote(value: {s}) -> {s}:\n    return value\n\n" ++
+            "@export receipt(fee: {s}) -> {s}:\n    billed = fee\n    return billed\n", .{ width, width, width, width });
+        defer a.free(source);
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |result| result,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try out.admission.requireStrict(flat.instructions, &out.checked);
+            try std.testing.expectEqual(@as(usize, 5), out.checked.annotated.len);
+            for ([_]usize{ 1, 4 }, [_]u32{ 0, 1 }) |position, slot| {
+                const terminal = out.checked.annotated[position];
+                try std.testing.expect(terminal.base.kind == .return_ and terminal.delta.changes.len == 1);
+                const delta = terminal.delta.changes[0];
+                try std.testing.expect(delta.reg == slot and delta.before == regs.maskOf(.active) and delta.after == regs.maskOf(.consumed));
+            }
+        }
+    }
+}
 
 test "text dispatch: check consumes the same plan without issuing a native unit" {
     const Seen = struct {
@@ -647,7 +676,7 @@ test "text dispatch: check consumes the same plan without issuing a native unit"
     const a = std.testing.allocator;
     const api = @import("free_annotated_slice.zig");
     const entry = "@main() -> i32:\n    return 0\n";
-    for ([_][]const u8{ sumSibling ++ entry, plainSibling ++ entry }, [_]bool{ true, false }) |source, strict| {
+    for ([_][]const u8{ sumSibling ++ entry, plainSibling ++ entry, detachedSibling ++ entry }, [_]bool{ true, true, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -720,12 +749,12 @@ test "text dispatch: compatibility keeps the actual gap and only the original re
         .{ .source = "@const HELLO = utf8:\"hello\"\n" ++ sumSibling, .reason = .constants, .event = "text_compat_constants", .at = 0 },
         // Both siblings are legal. Their order determines the first
         // unmet obligation; neither can result in a strict permit.
-        .{ .source = sumSibling ++ plainSibling ++ variable, .reason = .{ .exit_plan = .{
+        .{ .source = sumSibling ++ detachedSibling ++ variable, .reason = .{ .exit_plan = .{
             .site = second,
             .end = 5,
-            .requirement = .{ .kind = .one_param_terminal, .at = 1 },
+            .requirement = .{ .kind = .result_binding, .at = 1 },
         } }, .event = "text_compat_exit_plan", .at = 3 },
-        .{ .source = sumSibling ++ variable ++ plainSibling, .reason = .{ .exit_plan = .{
+        .{ .source = sumSibling ++ variable ++ detachedSibling, .reason = .{ .exit_plan = .{
             .site = second,
             .end = 6,
             .requirement = .{ .kind = .calculation_contract, .at = 0 },
@@ -748,9 +777,9 @@ test "text dispatch: compatibility keeps the actual gap and only the original re
         try std.testing.expect(out.admission == .compatibility and std.meta.eql(case.reason, out.admission.compatibility.reason));
         try std.testing.expect(seen.count == 1 and seen.index == case.at and std.mem.eql(u8, seen.name, case.event));
         if (case.reason == .exit_plan) {
-            const terminal = case.reason.exit_plan.requirement.kind == .one_param_terminal;
+            const terminal = case.reason.exit_plan.requirement.kind == .result_binding;
             try std.testing.expect(seen.obligations == 1 and seen.at == (if (terminal) @as(usize, 4) else 3));
-            try std.testing.expectEqualStrings(if (terminal) "text_plan_one_param_terminal" else "text_plan_calculation_contract", seen.obligation);
+            try std.testing.expectEqualStrings(if (terminal) "text_plan_result_binding" else "text_plan_calculation_contract", seen.obligation);
         } else try std.testing.expectEqual(@as(usize, 0), seen.obligations);
         try out.admission.require(flat.instructions, &out.checked);
         try std.testing.expectError(error.MissingStrictTextPermit, out.admission.requireStrict(flat.instructions, &out.checked));
@@ -779,7 +808,7 @@ test "text dispatch: compatibility classifies abstract labels and requires the s
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const flat = try @import("../flattener.zig").flatten(a, plainSibling);
+    const flat = try @import("../flattener.zig").flatten(a, detachedSibling);
     const input = flat.instructions;
     const lines = try regs.classifyInstructions(a, input, &.{});
     const metadata = try @import("collect_metadata.zig").collectMetadata(a, input, lines, flat.const_decls, null);
@@ -865,8 +894,9 @@ test "text dispatch: a native strict permit belongs to three live slices of one 
     // on compatibility if that body is outside the initial strict domain.
     const sibling = plainSibling;
     for ([_][]const u8{
-        sibling ++ source, source ++ "\n" ++ sibling, sumSibling ++ source, source ++ "\n" ++ sumSibling,
-    }, [_]bool{ false, false, true, true }) |text, strict| {
+        sibling ++ source,         source ++ "\n" ++ sibling,         sumSibling ++ source, source ++ "\n" ++ sumSibling,
+        detachedSibling ++ source, source ++ "\n" ++ detachedSibling,
+    }, [_]bool{ true, true, true, true, false, false }) |text, strict| {
         var mixed = try @import("../flattener.zig").flatten(a, text);
         defer mixed.deinit(a);
         var result = switch (try verify(a, mixed.instructions, mixed.const_decls, .{ .jobs = 2 })) {
@@ -915,8 +945,9 @@ test "text dispatch: direct heap leaves use one real discharge per function" {
     const literal = "@main() -> i32:\n    return 0\n";
     const fee = plainSibling;
     for ([_][]const u8{
-        basic ++ rate ++ literal, rate ++ basic, basic ++ sumSibling, sumSibling ++ rate, basic ++ fee, fee ++ rate, shared ++ exclusive,
-    }, [_]bool{ true, true, true, true, false, false, true }) |source, strict| {
+        basic ++ rate ++ literal, rate ++ basic,           basic ++ sumSibling, sumSibling ++ rate, basic ++ fee, fee ++ rate, shared ++ exclusive,
+        basic ++ detachedSibling, detachedSibling ++ rate,
+    }, [_]bool{ true, true, true, true, true, true, true, false, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         // Local owners can be immutable. Ending a view is still a
@@ -970,7 +1001,7 @@ test "text dispatch: strict assignment selects movable direct owners before chec
         try std.testing.expect((selected == .strict) == !immutable);
     }
 
-    for ([_][]const u8{ parcel, scale, parcel ++ scale, scale ++ parcel, plainSibling ++ parcel }, 0..) |input, i| {
+    for ([_][]const u8{ parcel, scale, parcel ++ scale, scale ++ parcel, plainSibling ++ parcel, detachedSibling ++ parcel }, 0..) |input, i| {
         var flat = try @import("../flattener.zig").flatten(a, input);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -979,7 +1010,7 @@ test "text dispatch: strict assignment selects movable direct owners before chec
                 .trap => return error.TestUnexpectedResult,
             };
             defer out.checked.deinit(a);
-            try std.testing.expectEqual(i != 4, out.admission == .strict);
+            try std.testing.expectEqual(i != 5, out.admission == .strict);
             try out.admission.require(flat.instructions, &out.checked);
         }
     }
@@ -1002,8 +1033,9 @@ test "text dispatch: direct integer locals and a released heap share a strict le
     const quantity = "@export quantity(value: i32) -> i32:\n    count = value\n    return count\n";
     const fee = plainSibling;
     for ([_][]const u8{
-        shipment ++ quantity, quantity ++ shipment, shipment ++ sumSibling, sumSibling ++ shipment, shipment ++ fee, fee ++ shipment,
-    }, [_]bool{ true, true, true, true, false, false }) |source, strict| {
+        shipment ++ quantity,        quantity ++ shipment,        shipment ++ sumSibling, sumSibling ++ shipment, shipment ++ fee, fee ++ shipment,
+        shipment ++ detachedSibling, detachedSibling ++ shipment,
+    }, [_]bool{ true, true, true, true, true, true, false, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -1044,8 +1076,8 @@ test "text dispatch: independently released forward exits in either source order
     for ([_][]const u8{
         head ++ basic ++ express,                    literal ++ head ++ express ++ basic,
         head ++ express ++ basic ++ "\n" ++ literal, sibling ++ head ++ basic ++ express,
-        sumSibling ++ head ++ basic ++ express,
-    }, [_]bool{ true, true, true, false, true }) |source, strict| {
+        sumSibling ++ head ++ basic ++ express,      detachedSibling ++ head ++ basic ++ express,
+    }, [_]bool{ true, true, true, true, true, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -1091,8 +1123,8 @@ test "text dispatch: one verified shared exit in both lexical orders" {
     const literal = "@main() -> i32:\n    return 0\n\n";
     const sibling = plainSibling;
     for ([_][]const u8{
-        normal, reverse, literal ++ normal, reverse ++ "\n" ++ literal, sibling ++ normal, sumSibling ++ normal,
-    }, [_]bool{ true, true, true, true, false, true }) |source, strict| {
+        normal, reverse, literal ++ normal, reverse ++ "\n" ++ literal, sibling ++ normal, sumSibling ++ normal, detachedSibling ++ normal,
+    }, [_]bool{ true, true, true, true, true, true, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -1139,8 +1171,8 @@ test "text dispatch: opposite orders preserve both separately acquired alternati
     const literal = "@main() -> i32:\n    return 0\n\n";
     const sibling = plainSibling;
     for ([_][]const u8{
-        normal, reverse, literal ++ normal, reverse ++ "\n" ++ literal, sibling ++ normal, sumSibling ++ normal,
-    }, [_]bool{ true, true, true, true, false, true }) |source, strict| {
+        normal, reverse, literal ++ normal, reverse ++ "\n" ++ literal, sibling ++ normal, sumSibling ++ normal, detachedSibling ++ normal,
+    }, [_]bool{ true, true, true, true, true, true, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -1181,7 +1213,7 @@ test "text dispatch: strict loop permit requires one confirmed invariant in both
     }) |source| {
         const literal = "@main() -> i32:\n    return 0\n\n";
         const sibling = plainSibling;
-        for ([_][]const u8{ "", literal, sibling, sumSibling }, [_]bool{ true, true, false, true }) |extra, strict| {
+        for ([_][]const u8{ "", literal, sibling, sumSibling, detachedSibling }, [_]bool{ true, true, true, true, false }) |extra, strict| {
             const combined = try std.mem.concat(a, u8, &.{ extra, source });
             defer a.free(combined);
             var flat = try @import("../flattener.zig").flatten(a, combined);
@@ -1220,8 +1252,9 @@ test "text dispatch: strict scalar question requires a checked leaf and both rea
     const interleaved = caller ++ "\n\n" ++ DirectExamples.receive ++ "\n\n" ++
         DirectExamples.sender ++ "\n\n" ++ leaf ++ "\n\n" ++ DirectExamples.leaf ++ "\n\n" ++ DirectExamples.send;
     for ([_][]const u8{
-        leaf ++ "\n\n" ++ caller, caller ++ "\n\n" ++ leaf, leaf, extra ++ leaf ++ "\n\n" ++ caller, sumSibling ++ leaf ++ "\n\n" ++ caller, interleaved,
-    }, [_]bool{ true, true, false, false, true, true }) |source, strict| {
+        leaf ++ "\n\n" ++ caller,                    caller ++ "\n\n" ++ leaf, leaf, extra ++ leaf ++ "\n\n" ++ caller, sumSibling ++ leaf ++ "\n\n" ++ caller, interleaved,
+        detachedSibling ++ leaf ++ "\n\n" ++ caller,
+    }, [_]bool{ true, true, false, true, true, true, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(alloc, source);
         defer flat.deinit(alloc);
         for ([_]usize{ 1, 2 }) |jobs| {

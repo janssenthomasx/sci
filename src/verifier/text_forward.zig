@@ -142,6 +142,9 @@ pub const Blocks = struct {
         // Only a linked private sink or forwarder imports one owner. Other
         // admitted bodies still begin with no incoming duties.
         vb.local_owners.incomplete = false;
+        if (self.exits) |*exits| {
+            if (exits.plan.named_result != null) try self.integers.beginNamed(vb);
+        }
         if (receiving and !self.exits.?.plan.readOnly()) try self.exits.?.openOwner(vb, &vb.instructions[vb.current_function_start]);
     }
 

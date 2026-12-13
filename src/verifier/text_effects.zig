@@ -667,9 +667,14 @@ const IntegerBinding = struct {
         return .{ .domain = state.session, .scope = decl.id, .at = at, .symbol = decl.reg_ids[at], .ty = ty };
     }
 
-    fn formal(state: *const ledger.Ledger, decl: *const sig.FunctionSig, at: u32) ?IntegerBinding {
+    fn formalSymbol(decl: *const sig.FunctionSig, at: u32) ?u32 {
         if (at >= decl.params.len or at >= decl.param_ids.len or at >= decl.reg_ids.len) return null;
         if (decl.param_ids[at] != decl.reg_ids[at] or parameter(decl.params[at]) != .scalar) return null;
+        return decl.param_ids[at];
+    }
+
+    fn formal(state: *const ledger.Ledger, decl: *const sig.FunctionSig, at: u32) ?IntegerBinding {
+        _ = formalSymbol(decl, at) orelse return null;
         return named(state, decl, at, decl.params[at].ty);
     }
 
@@ -928,7 +933,6 @@ pub const ExitPlan = struct {
             calculation_operands,
             result_binding,
             scalar_contract,
-            one_param_terminal,
             local_producer,
             field_pair,
             fresh_binding,
@@ -1086,6 +1090,9 @@ pub const ExitPlan = struct {
     // Only a routing expectation. A fresh typed delta, an exact producer
     // event and its immediately adjacent return must all confirm it.
     calculation: ?Calculation = null,
+    // Symbol of an ordinary straight-line integer result. Its source
+    // may be the input itself or an independently committed local.
+    named_result: ?u32 = null,
     fork: ?Fork = null,
     loop: ?Linear = null,
     leaf: ?struct { target: ledger.Formal, requested: bool = false } = null,
@@ -2041,9 +2048,10 @@ pub const ExitPlan = struct {
                 if (returnedSymbol(metadata, last) != producer.operands[0].reg) return outside(.result_binding, entry.len);
                 break :blk exact;
             } else null;
-            if (try directRequirement(metadata, decl, entry, calculation != null, default_immutable)) |missing|
+            var plan = ExitPlan{ .scope = scope, .calculation = calculation };
+            if (try directRequirement(metadata, &plan, entry, default_immutable)) |missing|
                 return .{ .missing = missing };
-            return .{ .selected = .{ .scope = scope, .calculation = calculation } };
+            return .{ .selected = plan };
         }
 
         if (last.kind == .jmp) {
@@ -2870,7 +2878,7 @@ pub const ExitCoverage = struct {
             if (!pairState(vb, call_site.pair, .returned)) return error.MissingLocalDischarge;
         } else if (self.plan.link() != null) {
             try self.completedPrefix(vb, true);
-        } else if (!integers.localExit(vb, result, self.number)) return error.MissingLocalDischarge;
+        } else if (!integers.localExit(vb, result, self.number, self.plan.named_result)) return error.MissingLocalDischarge;
         if (!self.record(scope, .{ .discharge = drop, .terminal = raw, .result = result }))
             return error.WrongTextTerminal;
         if (self.plan.adjacent != null or self.plan.leaf != null) {
@@ -2983,8 +2991,10 @@ pub const ExitCoverage = struct {
 /// slots. Keep just static producer classes, never a second liveness or
 /// ownership ledger. Only commit and the final local discharge can prove
 /// the order, loan counts, actual consumption and return value.
-fn directRequirement(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, body: []const isa.Instruction, calculated: bool, default_immutable: bool) !?ExitPlan.Requirement {
+fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body: []const isa.Instruction, default_immutable: bool) !?ExitPlan.Requirement {
     const need = ExitPlan.Requirement.need;
+    const decl = plan.scope.decl;
+    const calculated = plan.calculation != null;
     const last = &body[body.len - 1];
     const allocator = metadata.sigs.allocator;
     // Only one declared numeric type, with no conversions or rebinding.
@@ -2995,13 +3005,13 @@ fn directRequirement(metadata: *const regs.CollectResult, decl: *const sig.Funct
         0 => if (!calculated and !ScalarResult.literalDomain(decl, last)) return need(.result_binding, body.len),
         1 => {
             const p = decl.params[0];
-            if (body.len == 1) return need(.one_param_terminal, 1);
-            if (last.kind != .return_ or parameter(p) != .scalar or IntegerBinding.width(p.ty) == null or
+            const initial = IntegerBinding.formalSymbol(decl, 0) orelse return need(.scalar_contract, 0);
+            if (IntegerBinding.width(p.ty) == null or
                 decl.return_fallible or decl.return_nominal != null or (decl.return_cap orelse .by_value) != .by_value or
-                decl.return_ty != p.ty or decl.param_ids.len != 1 or decl.reg_ids.len == 0 or
-                decl.param_ids[0] != decl.reg_ids[0]) return need(.scalar_contract, 0);
-            for (last.operands[1..]) |op| if (op != .none) return need(.result_binding, body.len);
-            try defs.put(allocator, decl.param_ids[0], .integer);
+                decl.return_ty != p.ty or decl.param_ids.len != 1) return need(.scalar_contract, 0);
+            // The parameter is already a definition. A fresh local
+            // is not required, and the producer map forbids rebinding.
+            try defs.put(allocator, initial, .integer);
         },
         else => return need(.scalar_contract, 0),
     }
@@ -3075,12 +3085,9 @@ fn directRequirement(metadata: *const regs.CollectResult, decl: *const sig.Funct
     if (pending != null) return need(.field_pair, store_at);
     if (move_at != null and access_at != null) return need(.disjoint_move, @max(move_at.?, access_at.?));
     if (decl.params.len != 0 or calculated) {
-        const result = switch (last.operands[0]) {
-            .reg => |id| id,
-            .text => |name| metadata.symbols.findId(name) orelse return need(.result_binding, body.len),
-            else => return need(.result_binding, body.len),
-        };
+        const result = ExitPlan.returnedSymbol(metadata, last) orelse return need(.result_binding, body.len);
         if ((defs.get(result) orelse return need(.result_binding, body.len)) != .integer) return need(.result_binding, body.len);
+        if (!calculated) plan.named_result = result;
     }
     return null;
 }
@@ -3091,6 +3098,7 @@ fn directRequirement(metadata: *const regs.CollectResult, decl: *const sig.Funct
 /// These facts are not inherited across labels, calls or reassignments.
 pub const IntegerFacts = struct {
     const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
+    initial: ?IntegerBinding = null,
     locals: std.AutoHashMapUnmanaged(u32, IntegerBinding) = .empty,
 
     pub fn deinit(self: *IntegerFacts, allocator: std.mem.Allocator) void {
@@ -3102,6 +3110,25 @@ pub const IntegerFacts = struct {
         const entry = try self.locals.getOrPut(allocator, value.at);
         if (entry.found_existing) return error.Occupied;
         entry.value_ptr.* = value;
+    }
+
+    /// Called just after the typed parameter initialization, before
+    /// the first body action. Never infer an input at the return site.
+    pub fn beginNamed(self: *IntegerFacts, vb: *const Context) !void {
+        const decl = if (vb.current_sig) |*d| d else return error.WrongTextDeclaration;
+        if (decl.params.len != 1 or self.initial != null or self.locals.count() != 0) return error.WrongTextDeclaration;
+        self.initial = self.source(vb, 0) orelse return error.MissingTextSource;
+    }
+
+    // The return arm has consumed one actual slot. Its original symbol
+    // must agree with the frozen result, the typed entry and the same
+    // producer ledger used for copies and initialized field reads.
+    fn namedExit(self: *const IntegerFacts, state: *const ledger.Ledger, decl: *const sig.FunctionSig, symbol: u32, slot: u32) bool {
+        const origin = self.initial orelse return false;
+        if (decl.params.len != 1 or origin.ty != decl.return_ty or !std.meta.eql(origin, self.lookup(state, decl, 0) orelse return false))
+            return false;
+        const value = self.lookup(state, decl, slot) orelse return false;
+        return value.symbol == symbol and value.ty == origin.ty;
     }
 
     fn lookup(self: *const IntegerFacts, state: *const ledger.Ledger, decl: *const sig.FunctionSig, at: u32) ?IntegerBinding {
@@ -3138,7 +3165,7 @@ pub const IntegerFacts = struct {
 
     /// Called after typed return consumption and before invalidation.
     /// An unreturned integer stays a value; it never needs a fake release.
-    pub fn localExit(self: *const IntegerFacts, vb: *const Context, terminal: ScalarResult, number: ?Calculated) bool {
+    pub fn localExit(self: *const IntegerFacts, vb: *const Context, terminal: ScalarResult, number: ?Calculated, named: ?u32) bool {
         const decl = if (vb.current_sig) |*sig_ptr| sig_ptr else return false;
         const state = &vb.local_owners;
         if (terminal.domain != state.session or terminal.scope != decl.id or terminal.ty != decl.return_ty) return false;
@@ -3146,6 +3173,9 @@ pub const IntegerFacts = struct {
             .decimal => null,
             .binding => |bound| bound.at,
         };
+        if (named) |symbol| {
+            if (number != null or !self.namedExit(state, decl, symbol, returned orelse return false)) return false;
+        } else if (self.initial != null) return false;
         if (number) |issued| {
             if (!issued.matches(state, decl, returned orelse return false) or
                 !std.meta.eql(issued.dest, self.lookup(state, decl, issued.dest.at) orelse return false)) return false;
@@ -3913,6 +3943,28 @@ test "text dispatch: the local exit partition covers exact slots rather than mat
     try expect(facts.partition(&state, &decl, 3));
     try expect(facts.partition(&state, &decl, 0));
     try expect(!facts.partition(&state, &decl, 2));
+    // A valid partition alone cannot vouch for a named return. Only
+    // the typed input of this declaration can seed the source chain.
+    try expect(!facts.namedExit(&state, &decl, source.symbol, source.at));
+    facts.initial = source;
+    for ([_]IntegerBinding{ source, copy, read }) |value| {
+        try expect(facts.namedExit(&state, &decl, value.symbol, value.at));
+        try expect(!facts.namedExit(&state, &decl, value.symbol + 1, value.at));
+    }
+    try expect(!facts.namedExit(&state, &decl, source.symbol, copy.at));
+    var sibling = decl;
+    sibling.id += 1;
+    try expect(!facts.namedExit(&state, &sibling, source.symbol, source.at));
+    sibling = decl;
+    sibling.param_ids = &.{17};
+    try expect(!facts.namedExit(&state, &sibling, copy.symbol, copy.at));
+    sibling = decl;
+    sibling.params = &.{.{ .name = "amount", .ty = .i32, .cap = .borrow }};
+    try expect(!facts.namedExit(&state, &sibling, source.symbol, source.at));
+    var another: ledger.Session = .{};
+    facts.initial.?.domain = &another;
+    try expect(!facts.namedExit(&state, &decl, source.symbol, source.at));
+    facts.initial = source;
     // A missing scalar and a double-classified place keep the same
     // aggregate counts as the proved state. Neither is admissible.
     try expect(facts.locals.remove(3));
