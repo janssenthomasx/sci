@@ -482,6 +482,30 @@ pub const Alternatives = struct {
     }
 };
 
+/// Evidence from a whole straight arm entered with no local bindings.
+/// Capture this BEFORE liveCopy: a settled arm can have an empty live
+/// projection but must never serve as evidence that no slot was bound.
+/// A missing witness is unknown, not an untouched arm.
+pub const DirectArm = struct {
+    session: *const Session,
+    held: ?Ref,
+
+    pub fn inspect(state: *const Ledger) ?DirectArm {
+        if (state.incomplete or state.trial != null) return null;
+        if (state.bindings.count() == 0 and state.resources.count() == 0)
+            return .{ .session = state.session, .held = null };
+        if (state.bindings.count() != 1 or state.resources.count() != 1) return null;
+        const ref = switch (state.exit()) {
+            .owed => |live| live,
+            else => return null,
+        };
+        const root = state.owner(ref) catch return null;
+        if (state.localHeap(ref.place) != root or state.receivedAt(ref.place)) return null;
+        if ((state.directCount(ref) catch return null) != 0) return null;
+        return .{ .session = state.session, .held = ref };
+    }
+};
+
 /// Streaming reduction of explicit predecessors. Equality of the complete
 /// live set is transitive; no edge can silently drop a disputed duty and
 /// the result cannot depend on which predecessor arrived first.
@@ -531,6 +555,26 @@ pub const Incoming = struct {
             count += 1;
         }
         return count == first.resources.count();
+    }
+
+    /// Only an explicit pair of complete typed witnesses can establish
+    /// PartialOwner. Do not rely on the first projected mask or the order
+    /// in which the arms reached this join. Never settle either edge here.
+    pub fn partialOwner(self: *const Incoming, prior: ?DirectArm, edge: *const Ledger, current: ?DirectArm) ?Ref {
+        if (self.expected != 2 or self.seen != 1 or self.trial != null) return null;
+        const first = if (self.common) |*h| h else return null;
+        const a = prior orelse return null;
+        const b = current orelse return null;
+        if ((a.held == null) == (b.held == null)) return null;
+        if (!std.meta.eql(a, DirectArm.inspect(first) orelse return null) or
+            !std.meta.eql(b, DirectArm.inspect(edge) orelse return null)) return null;
+        const ref = a.held orelse b.held.?;
+        const pair = Forward{ .edges = &.{ first, edge } };
+        _ = pair.at(ref.place) catch |err| {
+            if (err == error.PartialOwner) return ref;
+            return null;
+        };
+        return null;
     }
 
     /// Try the second explicit arm. A non-match leaves ordinary exact
@@ -1041,4 +1085,52 @@ test "text ledger: no conditional drop from a missing edge, exact owner, loan or
     var common = pending.take(true, false).?;
     defer common.deinit();
     try testing.expectEqual(left.localHeap(1).?, common.localHeap(1).?);
+}
+
+test "text ledger: partial ownership requires an untouched arm in either order, not lost history" {
+    var session: Session = .{};
+    var empty = session.start(testing.allocator);
+    defer empty.deinit();
+    var held = session.start(testing.allocator);
+    defer held.deinit();
+    const original = try acquire(&held, 3);
+    const id = held.localHeap(3).?;
+    var settled = session.start(testing.allocator);
+    defer settled.deinit();
+    const prior = try acquire(&settled, 3);
+    _ = try settled.apply(.{ .release = prior });
+    var unknown = session.start(testing.allocator);
+    defer unknown.deinit();
+    unknown.restartProjection();
+    try testing.expect(DirectArm.inspect(&settled) == null and DirectArm.inspect(&unknown) == null);
+    var borrowed = try held.fork();
+    defer borrowed.deinit();
+    _ = try readView(&borrowed, original, 4);
+    try testing.expect(DirectArm.inspect(&borrowed) == null);
+    var other = session.start(testing.allocator);
+    defer other.deinit();
+    _ = try acquire(&other, 3);
+    for ([_]bool{ false, true }) |reverse| {
+        for ([_]*const Ledger{ &empty, &settled, &unknown, &borrowed, &other, &held }) |peer| {
+            const first = if (reverse) &held else peer;
+            const second = if (reverse) peer else &held;
+            const a = DirectArm.inspect(first);
+            const b = DirectArm.inspect(second);
+            var pending = Incoming{ .expected = 2 };
+            defer pending.deinit();
+            try testing.expect(pending.partialOwner(a, second, b) == null);
+            try pending.observe(first);
+            try testing.expect(pending.partialOwner(null, second, b) == null);
+            try testing.expect(pending.partialOwner(a, second, null) == null);
+            const result = pending.partialOwner(a, second, b);
+            if (peer == &empty) {
+                try testing.expect(result.?.same(original));
+            } else try testing.expect(result == null);
+            try testing.expectEqual(1, pending.seen);
+            try testing.expectEqual(id, held.localHeap(3).?);
+            try testing.expect(held.exit().owed.same(original));
+            pending.expected = 3;
+            try testing.expect(pending.partialOwner(a, second, b) == null);
+        }
+    }
 }

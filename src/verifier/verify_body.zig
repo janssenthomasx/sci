@@ -836,6 +836,10 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             if (try armNative(vb, item, classified)) |r| return r;
         },
         .jmp => {
+            if (joins.partialOwner(vb, item.operands[1].label)) |ref| {
+                const name = vb.current_scope.?.nameOf(&vb.metadata.symbols, ref.place);
+                return trapReport(.phi_state_conflict, item, vb.current_function_text, false, name, null, null, "PartialOwner: only one incoming arm owns a local resource", "settle the duty on its path or establish ownership on both paths before the join");
+            }
             if (try armJmp(vb, item, classified)) |r| return r;
         },
         .br => {

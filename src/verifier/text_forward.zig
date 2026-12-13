@@ -8,6 +8,7 @@ const ledger = @import("ownership_ledger.zig");
 const regs = @import("reg_state_change.zig");
 const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
 const is_test = @import("builtin").is_test;
+var direct_arms: if (is_test) std.atomic.Value(usize) else void = if (is_test) .init(0) else {};
 var joined_places: if (is_test) std.atomic.Value(usize) else void = if (is_test) .init(0) else {};
 
 pub fn destinations(item: *const isa.Instruction) [2]?u32 {
@@ -49,10 +50,12 @@ const Linear = struct {
     }
 };
 
-/// A single explicit split with distinct targets. Both arms must jump
-/// to the very same join, which contains only a release and value return.
-/// This does not inspect names, allocation sizes or register identities.
-fn releaseJoin(body: []const isa.Instruction) ?u32 {
+const Diamond = struct { join: u32, common_release: bool };
+
+/// Both straight arms start directly at the initial scalar split and
+/// explicitly jump to the same forward label. Only the narrower exit
+/// containing one release can also discharge alternative identities.
+fn diamond(body: []const isa.Instruction) ?Diamond {
     if (body.len < 2 or body[0].kind != .br or body[1].kind != .label) return null;
     const first = body[1].operands[1].label;
     const a = body[0].operands[1].label;
@@ -64,13 +67,16 @@ fn releaseJoin(body: []const isa.Instruction) ?u32 {
     const join = next[0].operands[1].label;
     if (join == a or join == b) return null;
     const suffix = straight(next[2..]);
-    if (suffix.len != 4 or suffix[0].kind != .jmp or suffix[0].operands[1].label != join or
-        suffix[1].kind != .label or suffix[1].operands[1].label != join or
-        suffix[2].kind != .release or suffix[3].kind != .return_) return null;
-    return join;
+    if (suffix.len < 3 or suffix[0].kind != .jmp or suffix[0].operands[1].label != join or
+        suffix[1].kind != .label or suffix[1].operands[1].label != join) return null;
+    const end = straight(suffix[2..]);
+    if (end.len != 1 or end[0].kind != .return_) return null;
+    return .{ .join = join, .common_release = suffix.len == 4 and suffix[2].kind == .release };
 }
 
 pub const Blocks = struct {
+    direct_join: ?u32 = null,
+    first_arm: ?ledger.DirectArm = null,
     release_join: ?u32 = null,
     alternatives: ?ledger.Alternatives = null,
     ready: bool = false,
@@ -128,11 +134,24 @@ pub const Blocks = struct {
         if (self.targets.count() == 3 and !decl.return_fallible and decl.return_nominal == null and
             (decl.return_cap orelse .by_value) == .by_value and @import("../common/signature.zig").isScalarPrimType(decl.return_ty))
         {
-            self.release_join = releaseJoin(body[0..count]);
+            if (diamond(body[0..count])) |pair| {
+                if (!vb.backedge_labels.contains(pair.join)) self.direct_join = pair.join;
+                if (pair.common_release) self.release_join = pair.join;
+            }
         }
         // A fresh scalar-input body starts with no incoming duties, even
         // on a straight-line path with no label between entry and return.
         vb.local_owners.incomplete = false;
+    }
+
+    /// Inspect the second arm while it still has its own state. The
+    /// sparse label belongs to the first predecessor and cannot prove
+    /// whether the other arm initialized the same place.
+    pub fn partialOwner(self: *const Blocks, vb: *const Context, target: u32) ?ledger.Ref {
+        if (self.direct_join != target or vb.defined_labels.contains(target)) return null;
+        const pending = self.targets.getPtr(target) orelse return null;
+        if (pending.seen != 1 or !vb.labels.contains(target)) return null;
+        return pending.partialOwner(self.first_arm, &vb.local_owners, directArm(vb));
     }
 
     /// Typed checks and the local transition have already succeeded.
@@ -175,6 +194,8 @@ pub const Blocks = struct {
                 (self.linear == null or self.linear.?.head != target or item.kind != .jmp)) continue;
             const typed = vb.labels.getPtr(target) orelse continue;
             if (!agrees(vb, &vb.local_owners, typed)) continue;
+            if (target == self.direct_join and item.kind == .jmp and pending.seen == 0)
+                self.first_arm = directArm(vb);
             if (target == self.release_join and item.kind == .jmp and self.alternatives == null) {
                 if (try pending.takeAlternatives(&vb.local_owners)) |paths| {
                     self.alternatives = paths;
@@ -229,6 +250,31 @@ pub const Blocks = struct {
         vb.local_owners = common;
     }
 };
+
+/// Require affirmative agreement between the untouched or single-owner
+/// ledger and the unprojected local registers. An absent sparse entry
+/// or unmodelled action alone is never enough.
+fn directArm(vb: *const Context) ?ledger.DirectArm {
+    const arm = ledger.DirectArm.inspect(&vb.local_owners) orelse return null;
+    const decl = &vb.current_sig.?;
+    if (decl.params.len != decl.param_ids.len or decl.params.len > vb.state.len or
+        decl.reg_ids.len != vb.state.len) return null;
+    for (decl.param_ids, 0..) |id, i| if (id != decl.reg_ids[i]) return null;
+    if (arm.held) |ref| {
+        if (ref.place >= vb.state.len) return null;
+        const binding = @import("clear_borrow_ctx.zig").liveBinding(vb, ref.place);
+        const current = effects.localOwner(&vb.local_owners, decl, binding) orelse return null;
+        if (!current.same(ref)) return null;
+    }
+    for (decl.params.len..vb.state.len) |i| {
+        if (arm.held != null and arm.held.?.place == i) continue;
+        if (vb.state[i] != 0 or vb.flags[i] != 0 or vb.origins[i] != null or vb.locks[i] != 0 or
+            vb.interior_parent[i] != null or vb.interior_first_child[i] != null or vb.interior_root[i] != null or
+            vb.interior_next_sibling[i] != null or vb.interior_offset_known[i] or vb.alloc_size_known[i]) return null;
+    }
+    if (is_test) _ = direct_arms.fetchAdd(1, .monotonic);
+    return arm;
+}
 
 /// Cross-check every live binding with both the typed edge and the
 /// original sparse label. A register mask, name or allocation size alone
@@ -307,6 +353,52 @@ test "text dispatch: a verified explicit diamond carries the same owner and dire
                 releases += 1;
             }
             try std.testing.expectEqual(2, releases);
+        }
+    }
+}
+
+test "text dispatch: explicit arms distinguish no bindings, prior cleanup and two live alternatives" {
+    const a = std.testing.allocator;
+    const first =
+        \\@export route_by_balance(express: u8, weight: u64) -> u64:
+        \\    br express -> L_EXPRESS, L_REGULAR
+        \\L_EXPRESS:
+        \\
+    ;
+    const second =
+        \\    jmp L_READY
+        \\L_REGULAR:
+        \\
+    ;
+    const join =
+        \\    jmp L_READY
+        \\L_READY:
+        \\
+    ;
+    const acquire = "    parcel = alloc 8\n";
+    const release = "    !parcel\n";
+    const settled = acquire ++ release;
+    const untouched = "    fence seq_cst\n";
+    const finish = "    return weight\n";
+    const Case = struct { text: []const u8, direct: usize };
+    for ([_]Case{
+        .{ .text = first ++ settled ++ second ++ settled ++ join ++ finish, .direct = 0 },
+        .{ .text = first ++ settled ++ second ++ untouched ++ join ++ finish, .direct = 1 },
+        .{ .text = first ++ untouched ++ second ++ settled ++ join ++ finish, .direct = 1 },
+        .{ .text = first ++ untouched ++ second ++ untouched ++ join ++ finish, .direct = 2 },
+        .{ .text = first ++ acquire ++ second ++ acquire ++ join ++ release ++ finish, .direct = 2 },
+    }) |case| {
+        var flat = try @import("../flattener.zig").flatten(a, case.text);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            direct_arms.store(0, .monotonic);
+            const result = try @import("free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+            var owned = switch (result) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer owned.deinit(a);
+            try std.testing.expectEqual(case.direct, direct_arms.load(.monotonic));
         }
     }
 }
