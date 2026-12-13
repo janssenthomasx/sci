@@ -93,12 +93,21 @@ pub const Span = struct {
     }
 };
 
-/// Private, borrowed, and meaningful only up to the one-shot native
-/// job's take(). Compatibility has no field in which to carry a proof.
-/// The compiler keeps these allocations live and immutable through take.
+/// Private, borrowed, and meaningful only during this check or up to
+/// the native job's take(). All three slices stay live and immutable
+/// until then. Compatibility has no field in which to carry a proof.
 pub const Admission = union(enum) {
     compatibility,
     strict: Permit,
+
+    // One consumption rule, whether the caller needs only a diagnostic
+    // verdict or is about to use this exact module for native emission.
+    pub fn require(self: Admission, input: []const isa.Instruction, checked: *const regs.VerifyOk) !void {
+        switch (self) {
+            .strict => |permit| try permit.require(input, checked),
+            .compatibility => {}, // Explicitly selected before the body walk.
+        }
+    }
 
     const Permit = struct {
         input: []const isa.Instruction,
@@ -462,6 +471,58 @@ test "text dispatch: the actual scalar exit receipt is required across all chunk
 // qualify. A module never earns admission from just its other bodies.
 const plainSibling = "@export quote(value: i64) -> i64:\n    return value\n\n";
 const sumSibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
+
+test "text dispatch: check consumes the same plan without issuing a native unit" {
+    const Seen = struct {
+        strict: usize = 0,
+        compatible: usize = 0,
+        complete: usize = 0,
+        finished: usize = 0,
+        fn report(context: *anyopaque, stage: []const u8, _: usize, _: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (std.mem.eql(u8, stage, "text_route_strict")) self.strict += 1;
+            if (std.mem.eql(u8, stage, "text_route_compatibility")) self.compatible += 1;
+            if (std.mem.eql(u8, stage, "text_schedule_complete")) self.complete += 1;
+            if (std.mem.eql(u8, stage, "after_finalize")) self.finished += 1;
+        }
+    };
+    const a = std.testing.allocator;
+    const api = @import("free_annotated_slice.zig");
+    const entry = "@main() -> i32:\n    return 0\n";
+    for ([_][]const u8{ sumSibling ++ entry, plainSibling ++ entry }, [_]bool{ true, false }) |source, strict| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var seen = Seen{};
+            const result = try api.verifyForCheck(a, flat.instructions, flat.const_decls, .{
+                .jobs = jobs,
+                .stage_reporter = .{ .context = &seen, .report_fn = Seen.report },
+            });
+            if (@TypeOf(result) != regs.VerifyResult) @compileError("check must not return a native product");
+            var checked = switch (result) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer checked.deinit(a);
+            try std.testing.expectEqual(Seen{
+                .strict = @intFromBool(strict),
+                .compatible = @intFromBool(!strict),
+                .complete = 1,
+                .finished = 1,
+            }, seen);
+            var native = switch (try api.verifyForEmission(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |out| out,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer native.checked.deinit(a);
+            try std.testing.expect((native.admission == .strict) == strict);
+            try native.admission.require(flat.instructions, &native.checked);
+            if (strict) try std.testing.expectError(error.WrongTextAdmission, native.admission.require(flat.instructions, &checked));
+            try std.testing.expectEqual(native.checked.annotated.len, checked.annotated.len);
+            try std.testing.expectEqual(native.checked.function_sigs.len, checked.function_sigs.len);
+        }
+    }
+}
 
 test "text dispatch: a native strict permit belongs to three live slices of one verification" {
     const a = std.testing.allocator;

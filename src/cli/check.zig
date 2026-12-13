@@ -112,12 +112,16 @@ fn checkWithVerifier(allocator: std.mem.Allocator, source_path: []const u8, opti
     // grants or verified annotations. Check the current input even on hit.
     const verdict_hit = !options.skip_verdict_cache and incr_verify.isVerified(content_hash, "check");
 
-    const verified = try verifier.verify(allocator, &flat, .{
+    const verify_options = @import("../referee.zig").VerifyOptions{
         .jobs = options.jobs,
         .package_grants = package_grants,
         .stage_reporter = null,
         .default_immutable = options.default_immutable,
-    });
+    };
+    const verified = switch (verifier) {
+        .text => try @import("../verifier/free_annotated_slice.zig").verifyForCheck(allocator, flat.instructions, flat.const_decls, verify_options),
+        .pristine => try verifier.verify(allocator, &flat, verify_options),
+    };
     const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
     return switch (verified) {
         .ok => |ok| blk: {

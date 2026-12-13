@@ -607,9 +607,37 @@ const NativeResult = union(enum) {
     trap: trap.TrapReport,
 };
 
-/// The text/native job is the only consumer of this additional result.
-/// A check-only invocation cannot issue it, even when it reports coverage.
+/// Both ordinary entry points select once before the typed body walk.
+/// Check consumes the admission immediately: no job, no emit capability,
+/// and no retry through the generic verifier if proof is missing.
+pub fn verifyForCheck(
+    allocator: std.mem.Allocator,
+    instructions: []const inst.Instruction,
+    const_decls: []const const_decl.ConstDecl,
+    options: VerifyOptions,
+) !VerifyResult {
+    switch (try verifyPlanned(allocator, instructions, const_decls, options)) {
+        .trap => |report| return .{ .trap = report },
+        .ok => |current| {
+            var checked = current.checked;
+            errdefer checked.deinit(allocator);
+            try current.admission.require(instructions, &checked);
+            return .{ .ok = checked };
+        },
+    }
+}
+
+/// Only a native job can take an admission past the verifier.
 pub fn verifyForEmission(
+    allocator: std.mem.Allocator,
+    instructions: []const inst.Instruction,
+    const_decls: []const const_decl.ConstDecl,
+    options: VerifyOptions,
+) !NativeResult {
+    return verifyPlanned(allocator, instructions, const_decls, options);
+}
+
+fn verifyPlanned(
     allocator: std.mem.Allocator,
     instructions: []const inst.Instruction,
     const_decls: []const const_decl.ConstDecl,
@@ -627,8 +655,8 @@ fn verifyCore(
     const_decls: []const const_decl.ConstDecl,
     options: VerifyOptions,
     ordinary_text: bool,
-    comptime emit: bool,
-) !if (emit) NativeResult else VerifyResult {
+    comptime planned: bool,
+) !if (planned) NativeResult else VerifyResult {
     if (options.stage_reporter) |reporter| reporter.report("start", 0, instructions.len);
 
     if (instructions.len == 0) {
@@ -646,7 +674,7 @@ fn verifyCore(
                 .has_unbounded_loop = false,
             },
         };
-        if (emit) return .{ .ok = .{ .checked = empty, .admission = .compatibility } };
+        if (planned) return .{ .ok = .{ .checked = empty, .admission = .compatibility } };
         return .{ .ok = empty };
     }
 
@@ -685,11 +713,11 @@ fn verifyCore(
         return .{ .trap = report };
     }
 
-    const selection = if (emit) try schedule.Selection.choose(&metadata, instructions, const_decls.len != 0) else {};
-    defer if (emit) selection.deinit(allocator);
+    const selection = if (planned) try schedule.Selection.choose(&metadata, instructions, const_decls.len != 0) else {};
+    defer if (planned) selection.deinit(allocator);
     // Only request a read proof for a one-to-one edge in the selected
-    // emission plan. No general borrow summary is populated for callers.
-    if (emit and selection == .strict) {
+    // verification plan. No general borrow summary is populated for callers.
+    if (planned and selection == .strict) {
         for (selection.strict.plans) |*plan| {
             if (plan.receive != null and plan.readOnly())
                 try receivers.request(allocator, plan.scope.decl.name);
@@ -700,9 +728,9 @@ fn verifyCore(
         metadata.checked_receivers = &receivers;
     }
 
-    // Plans are authoritative only on this emission pass. Preflighting a
+    // Plans are authoritative only on this planned pass. Preflighting a
     // receiver above is not a substitute for checking its actual body.
-    if (emit and selection == .strict) metadata.exit_plans = selection.strict.plans;
+    if (planned and selection == .strict) metadata.exit_plans = selection.strict.plans;
     const chunks = try buildVerifyChunks(allocator, instructions);
     defer allocator.free(chunks);
     if (options.stage_reporter) |reporter| reporter.report("after_chunks", chunks.len, instructions.len);
@@ -736,11 +764,11 @@ fn verifyCore(
                 .const_decls = const_decls,
                 .gas = body.gas,
             };
-            const admission = if (emit) try selection.finish(body.schedule, &checked) else {};
+            const admission = if (planned) try selection.finish(body.schedule, &checked) else {};
             symbols_moved = true;
             finalized = true;
             if (options.stage_reporter) |reporter| {
-                if (emit) reporter.report(switch (admission) {
+                if (planned) reporter.report(switch (admission) {
                     .strict => "text_route_strict",
                     .compatibility => "text_route_compatibility",
                 }, owned_body.annotated.len, instructions.len);
@@ -755,7 +783,7 @@ fn verifyCore(
                 }
                 reporter.report("after_finalize", owned_body.annotated.len, instructions.len);
             }
-            if (emit) return .{ .ok = .{ .checked = checked, .admission = admission } };
+            if (planned) return .{ .ok = .{ .checked = checked, .admission = admission } };
             return .{ .ok = checked };
         },
     }

@@ -55,10 +55,7 @@ const NativeModule = struct {
     admission: @import("../verifier/text_schedule.zig").Admission,
 
     fn borrow(self: *const NativeModule) !*const CompileOk {
-        switch (self.admission) {
-            .strict => |permit| try permit.require(self.product.flat.instructions, &self.product.verified),
-            .compatibility => {}, // verified by the existing contract; no permit
-        }
+        try self.admission.require(self.product.flat.instructions, &self.product.verified);
         return &self.product;
     }
 };
