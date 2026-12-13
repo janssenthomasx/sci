@@ -3120,17 +3120,6 @@ pub const IntegerFacts = struct {
         self.initial = self.source(vb, 0) orelse return error.MissingTextSource;
     }
 
-    // The return arm has consumed one actual slot. Its original symbol
-    // must agree with the frozen result, the typed entry and the same
-    // producer ledger used for copies and initialized field reads.
-    fn namedExit(self: *const IntegerFacts, state: *const ledger.Ledger, decl: *const sig.FunctionSig, symbol: u32, slot: u32) bool {
-        const origin = self.initial orelse return false;
-        if (decl.params.len != 1 or origin.ty != decl.return_ty or !std.meta.eql(origin, self.lookup(state, decl, 0) orelse return false))
-            return false;
-        const value = self.lookup(state, decl, slot) orelse return false;
-        return value.symbol == symbol and value.ty == origin.ty;
-    }
-
     fn lookup(self: *const IntegerFacts, state: *const ledger.Ledger, decl: *const sig.FunctionSig, at: u32) ?IntegerBinding {
         const value = if (at < decl.params.len)
             IntegerBinding.formal(state, decl, at) orelse return null
@@ -3140,14 +3129,45 @@ pub const IntegerFacts = struct {
         return value;
     }
 
-    // Check every slot against its actual producer. Equal table sizes
-    // cannot distinguish overlapping or stale evidence from a partition.
-    fn partition(self: *const IntegerFacts, state: *const ledger.Ledger, decl: *const sig.FunctionSig, returned: ?u32) bool {
+    const Terminal = struct {
+        returned: ?u32,
+        named: ?u32 = null,
+        number: ?Calculated = null,
+
+        fn expected(self: Terminal, producer: IntegerBinding) ?Expected {
+            if (self.returned != producer.at) return .active;
+            if (self.named) |symbol| if (symbol != producer.symbol) return null;
+            if (self.number) |issued| {
+                if (!std.meta.eql(issued.dest, producer)) return null;
+                return .computed;
+            }
+            return .returned;
+        }
+    };
+
+    const LiveSlots = struct {
+        vb: *const Context,
+
+        fn matches(self: LiveSlots, at: u32, required: Expected) bool {
+            return typed(self.vb, at, required);
+        }
+    };
+
+    // One walk: each scalar has exactly one current producer. Check the
+    // frozen input, result symbol or calculation, and actual typed mask
+    // against that very binding. A spent resource is never a scalar.
+    fn partition(self: *const IntegerFacts, state: *const ledger.Ledger, decl: *const sig.FunctionSig, terminal: Terminal, slots: anytype) bool {
         const first = decl.params.len;
         const limit = decl.reg_ids.len;
         if (!state.resourcesReleased(first, limit)) return false;
-        if (returned) |slot| {
+        if (terminal.returned) |slot| {
             if (slot >= limit or state.bindings.contains(slot)) return false;
+        }
+        if (terminal.named != null) {
+            if (first != 1 or self.initial == null or terminal.returned == null or terminal.number != null) return false;
+        } else if (self.initial != null) return false;
+        if (terminal.number) |issued| {
+            if (!issued.matches(state, decl, terminal.returned orelse return false)) return false;
         }
         var locals: usize = 0;
         for (0..limit) |slot| {
@@ -3158,6 +3178,8 @@ pub const IntegerFacts = struct {
             }
             const value = self.lookup(state, decl, at) orelse return false;
             if (value.ty != decl.return_ty) return false;
+            if (at == 0 and self.initial != null and !std.meta.eql(value, self.initial.?)) return false;
+            if (!slots.matches(at, terminal.expected(value) orelse return false)) return false;
             if (slot >= first) locals += 1;
         }
         return locals == self.locals.count() and state.bindings.count() == limit - first - locals;
@@ -3173,21 +3195,7 @@ pub const IntegerFacts = struct {
             .decimal => null,
             .binding => |bound| bound.at,
         };
-        if (named) |symbol| {
-            if (number != null or !self.namedExit(state, decl, symbol, returned orelse return false)) return false;
-        } else if (self.initial != null) return false;
-        if (number) |issued| {
-            if (!issued.matches(state, decl, returned orelse return false) or
-                !std.meta.eql(issued.dest, self.lookup(state, decl, issued.dest.at) orelse return false)) return false;
-        }
-        if (!self.partition(state, decl, returned)) return false;
-        for (0..decl.reg_ids.len) |slot| {
-            const at: u32 = @intCast(slot);
-            if (state.bindings.contains(at)) continue;
-            const expected: Expected = if (returned != at) .active else if (number != null) .computed else .returned;
-            if (!typed(vb, at, expected)) return false;
-        }
-        return true;
+        return self.partition(state, decl, .{ .returned = returned, .number = number, .named = named }, LiveSlots{ .vb = vb });
     }
 
     const Expected = enum { fresh, active, returned, computed, condition, returned_condition, fallible };
@@ -3915,6 +3923,26 @@ test "text dispatch: integer copies need a named source and a fresh typed destin
 
 test "text dispatch: the local exit partition covers exact slots rather than matching totals" {
     const expect = testing.expect;
+    const Rows = struct {
+        consumed: u32,
+        visits: [4]u8 = @splat(0),
+
+        fn matches(self: *@This(), at: u32, required: IntegerFacts.Expected) bool {
+            self.visits[at] += 1;
+            return IntegerFacts.accepts(.{
+                .reg = at,
+                .state = if (self.consumed == at) maskOf(.consumed) else maskOf(.active),
+                .flags = regs.regFlagEphemeralScalar,
+                .locks = 0,
+            }, required);
+        }
+
+        fn check(table: *const IntegerFacts, book: *const ledger.Ledger, signature: *const sig.FunctionSig, at: u32, name: ?u32) bool {
+            var rows = @This(){ .consumed = at };
+            return table.partition(book, signature, .{ .returned = at, .named = name }, &rows);
+        }
+    };
+    const check = Rows.check;
     var session: ledger.Session = .{};
     var state = session.start(testing.allocator);
     defer state.deinit();
@@ -3938,46 +3966,52 @@ test "text dispatch: the local exit partition covers exact slots rather than mat
     const read = IntegerBinding.named(&state, &decl, 3, source.ty).?;
     try facts.remember(testing.allocator, copy);
     try facts.remember(testing.allocator, read);
-    try expect(!facts.partition(&state, &decl, 3));
+    try expect(!check(&facts, &state, &decl, 3, null));
     _ = try state.apply(.{ .release = owner });
-    try expect(facts.partition(&state, &decl, 3));
-    try expect(facts.partition(&state, &decl, 0));
-    try expect(!facts.partition(&state, &decl, 2));
+    try expect(check(&facts, &state, &decl, 3, null));
+    try expect(check(&facts, &state, &decl, 0, null));
+    try expect(!check(&facts, &state, &decl, 2, null));
     // A valid partition alone cannot vouch for a named return. Only
     // the typed input of this declaration can seed the source chain.
-    try expect(!facts.namedExit(&state, &decl, source.symbol, source.at));
+    try expect(!check(&facts, &state, &decl, source.at, source.symbol));
     facts.initial = source;
     for ([_]IntegerBinding{ source, copy, read }) |value| {
-        try expect(facts.namedExit(&state, &decl, value.symbol, value.at));
-        try expect(!facts.namedExit(&state, &decl, value.symbol + 1, value.at));
+        const terminal = IntegerFacts.Terminal{ .returned = value.at, .named = value.symbol };
+        var rows = Rows{ .consumed = value.at };
+        try expect(facts.partition(&state, &decl, terminal, &rows));
+        try testing.expectEqual([_]u8{ 1, 1, 0, 1 }, rows.visits);
+        var other = Rows{ .consumed = if (value.at == 0) 1 else 0 };
+        try expect(!facts.partition(&state, &decl, terminal, &other));
+        try expect(!check(&facts, &state, &decl, value.at, value.symbol + 1));
     }
-    try expect(!facts.namedExit(&state, &decl, source.symbol, copy.at));
+    try expect(!check(&facts, &state, &decl, copy.at, source.symbol));
+    try expect(!check(&facts, &state, &decl, copy.at, null));
     var sibling = decl;
     sibling.id += 1;
-    try expect(!facts.namedExit(&state, &sibling, source.symbol, source.at));
+    try expect(!check(&facts, &state, &sibling, source.at, source.symbol));
     sibling = decl;
     sibling.param_ids = &.{17};
-    try expect(!facts.namedExit(&state, &sibling, copy.symbol, copy.at));
+    try expect(!check(&facts, &state, &sibling, copy.at, copy.symbol));
     sibling = decl;
     sibling.params = &.{.{ .name = "amount", .ty = .i32, .cap = .borrow }};
-    try expect(!facts.namedExit(&state, &sibling, source.symbol, source.at));
+    try expect(!check(&facts, &state, &sibling, source.at, source.symbol));
     var another: ledger.Session = .{};
     facts.initial.?.domain = &another;
-    try expect(!facts.namedExit(&state, &decl, source.symbol, source.at));
+    try expect(!check(&facts, &state, &decl, source.at, source.symbol));
     facts.initial = source;
     // A missing scalar and a double-classified place keep the same
     // aggregate counts as the proved state. Neither is admissible.
     try expect(facts.locals.remove(3));
-    try expect(!facts.partition(&state, &decl, 1));
+    try expect(!check(&facts, &state, &decl, copy.at, copy.symbol));
     try facts.remember(testing.allocator, IntegerBinding.named(&state, &decl, 2, source.ty).?);
-    try expect(!facts.partition(&state, &decl, 1));
+    try expect(!check(&facts, &state, &decl, copy.at, copy.symbol));
     try expect(facts.locals.remove(2));
     try facts.remember(testing.allocator, read);
     decl.return_ty = .u32;
-    try expect(!facts.partition(&state, &decl, 3));
+    try expect(!check(&facts, &state, &decl, read.at, read.symbol));
     decl.return_ty = .i32;
     decl.reg_ids = &.{ 16, 17, 18, 20 };
-    try expect(!facts.partition(&state, &decl, 3));
+    try expect(!check(&facts, &state, &decl, read.at, read.symbol));
     var scalar = regs.LabelStateChange{ .reg = 1, .state = maskOf(.active), .flags = regs.regFlagEphemeralScalar, .locks = 0 };
     try expect(!IntegerFacts.accepts(scalar, .returned));
     scalar.state = maskOf(.consumed);
@@ -5905,6 +5939,9 @@ test "text dispatch: terminal computation needs the same committed producer and 
     try expect(!missing.advance(scope, step, null, .{ .number = issued }));
     var foreign = issued;
     foreign.dest.domain = &other;
+    const computed = IntegerFacts.Terminal{ .returned = issued.dest.at, .number = issued };
+    try expect(computed.expected(issued.dest) == .computed);
+    try expect(computed.expected(foreign.dest) == null);
     for ([_]?Calculated{ null, alternate, foreign }) |value| {
         var copy = row;
         copy.result.source.binding.calculated = value;
