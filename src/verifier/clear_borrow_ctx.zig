@@ -426,7 +426,8 @@ pub fn localValueExit(vb: *const VerifyBodyCtx, id: u32, kind: ExitKind) @import
     if (!plainValueExit(kind, &vb.current_sig.?) or id >= vb.state.len) return .unverified;
     if (vb.local_owners.current(id) != null or vb.origins[id] != null or vb.locks[id] != 0) return .unverified;
     if (vb.interior_parent[id] != null or vb.interior_root[id] != null or vb.interior_first_child[id] != null) return .unverified;
-    if (vb.flags[id] & ~regFlagBranchCondition != regFlagEphemeralScalar or vb.state[id] != maskOf(.active)) return .unverified;
+    const mask = if (kind == .early) maskOf(.fallible) else maskOf(.active);
+    if (vb.flags[id] & ~regFlagBranchCondition != regFlagEphemeralScalar or vb.state[id] != mask) return .unverified;
     return vb.local_owners.exit();
 }
 

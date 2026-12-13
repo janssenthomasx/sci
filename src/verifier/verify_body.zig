@@ -471,6 +471,8 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     var item = raw_item;
     // Single-use adjacency evidence, even across skipped or non-body
     // instructions. No stale store can follow a label or declaration.
+    const question = joins.next_question;
+    joins.next_question = null;
     const previous_store = vb.checked_store;
     vb.checked_store = null;
     const classified = vb.classified_lines[inst_idx];
@@ -758,7 +760,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         .origins = vb.origins,
         .locks = vb.locks,
     };
-    const plan = if (vb.isOrdinaryTextBody())
+    var plan = if (vb.isOrdinaryTextBody())
         text_effects.planLocal(&vb.local_owners, &item, vb.state, vb.flags, evidence) catch
             return trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "cannot resolve the local ownership action", null)
     else
@@ -841,10 +843,13 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             if (try armBrNull(vb, item, classified)) |r| return r;
         },
         .call, .call_indirect, .panic, .panic_msg => {
-            if (try armCall(vb, item, classified)) |r| return r;
+            const next = if (plan != null and inst_idx + 1 < vb.instructions.len) &vb.instructions[inst_idx + 1] else null;
+            if (try armCall(vb, item, classified, next, &joins.next_question)) |r| return r;
+            if (joins.next_question) |pair| plan = .{ .scalar_call = pair };
         },
         .try_, .early_return => {
-            if (try armTry(vb, item, classified)) |r| return r;
+            if (try armTry(vb, item, classified, question)) |r| return r;
+            if (question) |pair| plan = .{ .scalar_unwrap = pair };
         },
         .return_ => {
             if (armReturn(vb, item, operand)) |r| return r;

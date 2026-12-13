@@ -44,7 +44,30 @@ fn ownedArgument(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed
     return effects.ArgumentSite.capture(&vb.local_owners, &vb.current_sig.?, @import("clear_borrow_ctx.zig").liveBinding(vb, argument), checked, decl, destination);
 }
 
-pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
+/// Bound the exception to a normal direct call, the verified source
+/// declaration and the *immediately following* unwrapping instruction.
+fn scalarPair(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed: *const @import("../referee/call.zig").ParsedCall, resolved: ?*const sig.FunctionSig, destination: ?u32, next: *const inst.Instruction) ?effects.ScalarPair {
+    if (vb.local_owners.incomplete or !vb.isOrdinaryTextBody() or item.kind != .call or effects.rule(next.kind) != .success_or_early_exit) return null;
+    if (parsed.is_indirect or parsed.args.len != 1 or parsed.args[0].prefix != .by_value) return null;
+    if (std.mem.startsWith(u8, parsed.callee, "sys_") or builtinArgSpec(parsed.callee) != null) return null;
+    const receivers = vb.metadata.checked_receivers orelse return null;
+    const scope = if (vb.current_scope) |*s| s else return null;
+    if (!isIdentLike(parsed.args[0].text)) return null;
+    const input = resolveScopedRegId(scope, &vb.metadata.symbols, parsed.args[0].text) orelse return null;
+    if (vb.state[input] != maskOf(.active) or vb.flags[input] != regFlagEphemeralScalar) return null;
+    if (next.operands[1] != .reg or next.operands[0] != .reg) return null;
+    const source = destination orelse return null;
+    if (scope.slotOf(next.operands[1].reg) != source) return null;
+    const payload = scope.slotOf(next.operands[0].reg) orelse return null;
+    for ([_]u32{ input, source, payload }) |id| {
+        if (vb.local_owners.current(id) != null or vb.origins[id] != null or vb.locks[id] != 0) return null;
+        if (vb.interior_parent[id] != null or vb.interior_root[id] != null or vb.interior_first_child[id] != null) return null;
+        if (id != input and (vb.state[id] != 0 or vb.flags[id] != 0)) return null;
+    }
+    return effects.ScalarPair.capture(&vb.current_sig.?, input, receivers, resolved orelse return null, source, payload);
+}
+
+pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, next: ?*const inst.Instruction, checked: *?effects.ScalarPair) !?VerifyBodyResult {
     _ = classified;
     var parsed = parseInstructionCallForLocalizedVerifier(vb.allocator, &vb.metadata.symbols, if (vb.current_scope) |*scope| scope else null, item) catch {
         return trapReport(.forbidden_syntax, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "invalid call syntax", null);
@@ -191,6 +214,9 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
         }
     }
 
+    // A pair can refine a call boundary only after its actual argument
+    // passed the typed checks, and only for two proved fresh destinations.
+    if (next) |following| checked.* = scalarPair(vb, &item, &parsed, sig_match, destination, following);
     if (parsed.dest) |dest| {
         if (isIdentLike(dest)) {
             if (vb.current_scope) |scope| {
@@ -272,7 +298,9 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
     return null;
 }
 
-pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
+var counted_early: if (is_test) std.atomic.Value(usize) else void = if (is_test) .init(0) else {};
+
+pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, pair: ?effects.ScalarPair) !?VerifyBodyResult {
     const src_id = item.operands[1].reg;
     const dst_id = item.operands[0].reg;
     const src_idx: usize = @intCast(src_id);
@@ -280,6 +308,23 @@ pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier
     if ((src_mask & maskOf(.fallible)) == 0) {
         const src_name = vb.current_scope.?.nameOf(&vb.metadata.symbols, src_id) orelse vb.metadata.symbols.lookupName(vb.current_scope.?.globalId(src_id)) orelse "";
         return trapReport(.fallible_contract_mismatch, item, vb.current_function_text, vb.current_is_ffi_wrapper, src_name, maskOf(.fallible), src_mask, "? can only be applied to fallible return values", null);
+    }
+
+    if (pair) |checked| {
+        if (effects.rule(item.kind) != .success_or_early_exit or checked.source != src_id or checked.payload != dst_id or checked.scope != vb.current_sig.?.id)
+            return trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "scalar question differs from the checked call", null);
+        // Observe the failure successor now, before assigning the payload.
+        // The success successor retains the ledger, not a settled copy.
+        switch (localValueExit(vb, src_id, .early)) {
+            .owed => |ref| {
+                const name = vb.current_scope.?.nameOf(&vb.metadata.symbols, ref.place);
+                return trapReport(.early_return_leak, item, vb.current_function_text, false, name, null, vb.state[ref.place], "local ownership remains at a scalar early return", null);
+            },
+            .unverified => return trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "missing checked scalar exit evidence", null),
+            .settled => if (is_test) {
+                _ = counted_early.fetchAdd(1, .monotonic);
+            },
+        }
     }
 
     for (0..vb.state.len) |idx| {
@@ -458,5 +503,41 @@ test "text dispatch: scalar returns account for straight-line and both explicit 
         };
         defer owned.deinit(a);
         try std.testing.expectEqual(3, counted_values.load(.monotonic));
+    }
+}
+
+test "text dispatch: a checked fallible scalar leaf preserves both independent exits" {
+    const a = std.testing.allocator;
+    const leaf =
+        \\@subtotal(cents: u64) -> u64!:
+        \\    return cents
+    ;
+    const caller =
+        \\@export route_by_due(cents: u64) -> u64!:
+        \\    parcel = alloc 8
+        \\    !parcel
+        \\    price = call @subtotal(cents)
+        \\    amount = ?price
+        \\    stamp = alloc 8
+        \\    !stamp
+        \\    return amount
+    ;
+    for ([_][]const u8{ leaf ++ "\n\n" ++ caller, caller ++ "\n\n" ++ leaf }) |source| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            counted_early.store(0, .monotonic);
+            counted_values.store(0, .monotonic);
+            const result = try @import("free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+            var owned = switch (result) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer owned.deinit(a);
+            try std.testing.expectEqual(1, counted_early.load(.monotonic));
+            // One prechecked leaf plus two ordinary scalar returns,
+            // including the caller after it settles its own new local.
+            try std.testing.expectEqual(3, counted_values.load(.monotonic));
+        }
     }
 }

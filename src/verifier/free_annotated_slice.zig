@@ -543,19 +543,29 @@ fn checkReceivers(
             proof.* = null; // Ambiguous declarations cannot certify a target.
             continue;
         }
-        const target = Receivers.formal(decl) orelse continue;
-        if (i != target.declaration or i >= starts.len) continue;
+        const target: Receivers.Proof = if (Receivers.formal(decl)) |f|
+            .{ .owned = f }
+        else if (Receivers.scalar(decl)) |f|
+            .{ .scalar = f }
+        else
+            continue;
+        if (i != decl.id or i >= starts.len) continue;
         const start = starts[i];
         const end = if (i + 1 < starts.len) starts[i + 1] else instructions.len;
         const body = instructions[start..end];
+        if (target == .scalar and body.len != 2) continue;
         if (!Receivers.leaf(body)) continue;
         const result = try verifyBody(allocator, body, classified[start..end], const_decls, metadata, i, true, options.package_grants, null, options.default_immutable);
         switch (result) {
             .trap => continue, // No proof. The ordinary pass orders reports.
             .ok => |checked| {
                 defer freeAnnotatedSlice(allocator, checked.annotated);
-                if (checked.annotated.len == body.len and Receivers.settled(decl, checked.annotated))
-                    proof.* = target;
+                if (checked.annotated.len != body.len) continue;
+                const established = switch (target) {
+                    .owned => Receivers.settled(decl, checked.annotated),
+                    .scalar => Receivers.scalarResult(checked.annotated),
+                };
+                if (established) proof.* = target;
             },
         }
     }

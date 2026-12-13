@@ -247,7 +247,8 @@ pub fn localOwner(state: *const ledger.Ledger, decl: *const sig.FunctionSig, own
 /// declaration ID and sole formal symbol match a checked body. Never infer
 /// a receiving capability from the spelling, a prefix or a return type.
 pub const Receivers = struct {
-    entries: std.StringHashMapUnmanaged(?ledger.Formal) = .empty,
+    pub const Proof = union(enum) { owned: ledger.Formal, scalar: ledger.Formal };
+    entries: std.StringHashMapUnmanaged(?Proof) = .empty,
 
     pub fn request(self: *Receivers, allocator: std.mem.Allocator, name: []const u8) !void {
         if (self.entries.contains(name)) return;
@@ -268,6 +269,23 @@ pub const Receivers = struct {
         const p = decl.params[0];
         if (p.cap != .move or p.ty != .ptr or p.nominal != null or decl.param_ids[0] != decl.reg_ids[0]) return null;
         return .{ .declaration = decl.id, .symbol = decl.param_ids[0] };
+    }
+
+    /// A checked scalar leaf cannot alias, receive or create a resource.
+    /// A declaration alone, even of this exact type, is not the proof.
+    pub fn scalar(decl: *const sig.FunctionSig) ?ledger.Formal {
+        if (decl.kind != .normal or decl.is_ffi_wrapper or decl.is_variadic or decl.ignored or !decl.return_fallible) return null;
+        if (decl.params.len != 1 or decl.param_ids.len != 1 or decl.reg_ids.len == 0) return null;
+        const p = decl.params[0];
+        if (parameter(p) != .scalar or decl.param_ids[0] != decl.reg_ids[0]) return null;
+        if ((decl.return_cap orelse .by_value) != .by_value or decl.return_nominal != null or decl.return_ty != p.ty) return null;
+        return .{ .declaration = decl.id, .symbol = decl.param_ids[0] };
+    }
+
+    pub fn scalarResult(body: []const regs.AnnotatedInstruction) bool {
+        if (body.len != 2 or body[0].base.kind != .func_decl or body[1].base.kind != .return_) return false;
+        const delta = body[1].delta.changes;
+        return delta.len == 1 and delta[0].reg == 0 and delta[0].before == maskOf(.active) and delta[0].after == maskOf(.consumed);
     }
 
     /// No call graph or speculative forward-summary assumption here.
@@ -299,6 +317,35 @@ pub const Receivers = struct {
     }
 };
 
+/// A single-use witness for one adjacent call and question. No resource
+/// identity or general summary travels across a call. The two destinations
+/// are fresh, distinct and local to the checked scalar-input declaration.
+pub const ScalarPair = struct {
+    scope: u32,
+    source: u32,
+    payload: u32,
+
+    pub fn capture(caller: *const sig.FunctionSig, input: u32, checked: *const Receivers, callee: *const sig.FunctionSig, source: u32, payload: u32) ?ScalarPair {
+        if (caller.id == callee.id or !caller.return_fallible or source == payload) return null;
+        if ((caller.return_cap orelse .by_value) != .by_value or caller.return_nominal != null or caller.return_ty != callee.return_ty) return null;
+        if (input >= caller.params.len or input >= caller.param_ids.len or input >= caller.reg_ids.len) return null;
+        if (caller.param_ids[input] != caller.reg_ids[input] or parameter(caller.params[input]) != .scalar or caller.params[input].ty != callee.return_ty) return null;
+        for ([_]u32{ source, payload }) |id| if (id < caller.params.len or id >= caller.reg_ids.len) return null;
+        const proof = (checked.entries.get(callee.name) orelse return null) orelse return null;
+        if (proof != .scalar or !std.meta.eql(proof.scalar, Receivers.scalar(callee) orelse return null)) return null;
+        return .{ .scope = caller.id, .source = source, .payload = payload };
+    }
+
+    fn confirm(self: ScalarPair, unwrap: bool, scope: ?u32, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
+        if (self.scope != scope or state.incomplete) return error.MissingProof;
+        if (self.source == self.payload or self.source >= after.len or self.payload >= after.len) return error.MissingPlace;
+        if (state.current(self.source) != null or state.current(self.payload) != null) return error.Occupied;
+        const dest = if (unwrap) self.payload else self.source;
+        if (after[self.source] != maskOf(.fallible) or after[self.payload] != (if (unwrap) maskOf(.active) else @as(u16, 0))) return error.MissingDestination;
+        if (changes.len != 1 or changes[0].reg != dest or changes[0].before != 0 or changes[0].after != after[dest]) return error.UnexpectedChange;
+    }
+};
+
 pub const ArgumentSite = struct {
     scope: u32,
     from: ledger.Ref,
@@ -307,9 +354,9 @@ pub const ArgumentSite = struct {
     pub fn capture(state: *const ledger.Ledger, caller: *const sig.FunctionSig, owner: regs.LabelStateChange, receivers: *const Receivers, callee: *const sig.FunctionSig, dest: ?u32) ?ArgumentSite {
         if (caller.id == callee.id or dest == owner.reg) return null;
         const checked = (receivers.entries.get(callee.name) orelse return null) orelse return null;
-        if (!std.meta.eql(checked, Receivers.formal(callee) orelse return null)) return null;
+        if (checked != .owned or !std.meta.eql(checked.owned, Receivers.formal(callee) orelse return null)) return null;
         const ref = localOwner(state, caller, owner) orelse return null;
-        return .{ .scope = caller.id, .from = ref, .target = checked };
+        return .{ .scope = caller.id, .from = ref, .target = checked.owned };
     }
 };
 
@@ -409,6 +456,8 @@ pub const LocalEvidence = struct {
 pub const LocalPlan = union(enum) {
     no_resource,
     action: ledger.Action,
+    scalar_call: ScalarPair,
+    scalar_unwrap: ScalarPair,
     // Not projected here. Preserve the reason; this is not a no-op.
     needs: Rule,
     boundary: Rule,
@@ -428,6 +477,8 @@ pub const LocalPlan = union(enum) {
     pub fn commit(self: LocalPlan, evidence: LocalEvidence, state: *ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
         switch (self) {
             .no_resource => if (changes.len != 0) return error.UnexpectedChange,
+            .scalar_call => |pair| try pair.confirm(false, evidence.scope, state, after, changes),
+            .scalar_unwrap => |pair| try pair.confirm(true, evidence.scope, state, after, changes),
             .action => |a| {
                 switch (a) {
                     .acquire => |op| try expectOwner(after, op.at),
@@ -938,7 +989,7 @@ test "text dispatch: a requested single formal is not a receiver proof" {
     try receivers.request(testing.allocator, target.name);
     try testing.expect(ArgumentSite.capture(&state, &caller, owner, &receivers, &target, 2) == null);
     const checked = Receivers.formal(&target).?;
-    receivers.entries.getPtr(target.name).?.* = checked;
+    receivers.entries.getPtr(target.name).?.* = .{ .owned = checked };
     var other = target;
     other.kind = .external;
     try testing.expect(Receivers.formal(&other) == null);
@@ -975,4 +1026,58 @@ test "text dispatch: a requested single formal is not a receiver proof" {
     try testing.expect(boundary == .boundary);
     try boundary.commit(.{}, &state, &after, &.{});
     try testing.expectError(error.MissingEvidence, state.checkExit());
+}
+
+test "text ledger: a scalar failure exit sees the original obligation, not a later settlement" {
+    const param = sig.ParamSpec{ .name = "cents", .ty = .u64, .cap = .by_value };
+    const leaf = sig.FunctionSig{
+        .id = 4,
+        .name = "subtotal",
+        .params = &.{param},
+        .reg_ids = &.{31},
+        .param_ids = &.{31},
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .u64,
+        .return_cap = null,
+        .return_fallible = true,
+    };
+    var caller = leaf;
+    caller.id = 17;
+    caller.reg_ids = &.{ 31, 32, 33, 34 };
+    var checked = Receivers{};
+    defer checked.deinit(testing.allocator);
+    try checked.request(testing.allocator, leaf.name);
+    try testing.expect(ScalarPair.capture(&caller, 0, &checked, &leaf, 1, 2) == null);
+    const formal = Receivers.scalar(&leaf).?;
+    checked.entries.getPtr(leaf.name).?.* = .{ .owned = formal };
+    try testing.expect(ScalarPair.capture(&caller, 0, &checked, &leaf, 1, 2) == null);
+    checked.entries.getPtr(leaf.name).?.* = .{ .scalar = formal };
+    try testing.expect(ScalarPair.capture(&caller, 0, &checked, &leaf, 1, 1) == null);
+    var changed = leaf;
+    changed.id += 1;
+    try testing.expect(ScalarPair.capture(&caller, 0, &checked, &changed, 1, 2) == null);
+    changed = leaf;
+    changed.return_cap = .borrow;
+    try testing.expect(ScalarPair.capture(&caller, 0, &checked, &changed, 1, 2) == null);
+
+    const pair = ScalarPair.capture(&caller, 0, &checked, &leaf, 1, 2).?;
+    const active = maskOf(.active);
+    const maybe = maskOf(.fallible);
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const owner = (try state.apply(.{ .acquire = .{ .at = 3, .origin = .heap } })).?;
+    const call = LocalPlan{ .scalar_call = pair };
+    const ev = LocalEvidence{ .scope = caller.id };
+    try call.commit(ev, &state, &.{ active, maybe, 0, active }, &.{.{ .reg = 1, .before = 0, .after = maybe }});
+    const early = state.exit();
+    try testing.expect(early.owed.same(owner));
+    _ = try state.apply(.{ .release = owner });
+    try testing.expect(state.exit() == .settled);
+    try testing.expect(early.owed.same(owner));
+    const success = LocalPlan{ .scalar_unwrap = pair };
+    try testing.expectError(error.UnexpectedChange, success.commit(ev, &state, &.{ active, maybe, active, 0 }, &.{}));
+    try testing.expectError(error.MissingProof, success.commit(.{}, &state, &.{ active, maybe, active, 0 }, &.{}));
 }

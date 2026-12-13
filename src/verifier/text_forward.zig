@@ -20,6 +20,7 @@ pub fn destinations(item: *const isa.Instruction) [2]?u32 {
 
 pub const Blocks = struct {
     targets: std.AutoHashMapUnmanaged(u32, ledger.Incoming) = .empty,
+    next_question: ?effects.ScalarPair = null,
 
     pub fn deinit(self: *Blocks, allocator: std.mem.Allocator) void {
         var it = self.targets.valueIterator();
@@ -35,10 +36,17 @@ pub const Blocks = struct {
         self.deinit(vb.allocator);
         if (!vb.isOrdinaryTextBody() or !vb.check_exit_leaks) return;
         const decl = &vb.current_sig.?;
-        if (decl.is_variadic or decl.ignored or decl.return_fallible) return;
+        if (decl.is_variadic or decl.ignored) return;
+        if (decl.return_fallible and ((decl.return_cap orelse .by_value) != .by_value or decl.return_nominal != null or
+            !@import("../common/signature.zig").isScalarPrimType(decl.return_ty))) return;
         for (decl.params) |p| if (effects.parameter(p) != .scalar) return;
         for (body) |*item| {
             if (effects.site(item.kind) == .declaration) break;
+            // Only a straight-line fallible declaration is in scope.
+            if (decl.return_fallible) switch (effects.rule(item.kind)) {
+                .join, .branch, .jump => return,
+                else => {},
+            };
             for (destinations(item)) |slot| {
                 const target = slot orelse continue;
                 const entry = try self.targets.getOrPut(vb.allocator, target);
@@ -61,7 +69,7 @@ pub const Blocks = struct {
                 .acquire, .move, .release, .lend, .end => return,
                 .handoff => return invalidate(vb),
             },
-            .no_resource => return,
+            .no_resource, .scalar_call, .scalar_unwrap => return,
             .boundary => return invalidate(vb),
             .needs => |why| switch (why) {
                 .jump => {},
