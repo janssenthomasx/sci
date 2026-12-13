@@ -26,11 +26,13 @@ pub fn route(kind: isa.InstKind, plan: effects.LocalPlan) Route {
         .copy_or_move => if (plan == .scalar_access and plan.scalar_access.op == .copy) .integer else if (plan == .no_resource or
             (plan == .action and plan.action == .move)) .local else .needs,
         .operation => if (plan == .scalar_access and plan.scalar_access.op == .calculation) .integer else .needs,
-        .read => if (kind == .load and plan == .scalar_access and plan.scalar_access.op == .read) .integer else .needs,
+        .read => if (kind == .load and plan == .inspect and plan.inspect.field == null) .local else if (kind == .load and
+            plan == .scalar_access and plan.scalar_access.op == .read) .integer else .needs,
         .write => if (kind == .store and plan == .scalar_access and plan.scalar_access.op == .write) .integer else .needs,
         .no_resource => if (plan == .no_resource) .local else .needs,
         .jump, .branch => if (plan == .needs and plan.needs == rule) .successors else .needs,
         .call => switch (plan) {
+            .inspect => |visit| if (visit.field != null) .local else .needs,
             .delivered => .local,
             .scalar_call, .returned_input => .forget_integers,
             .boundary => .boundary,
@@ -801,6 +803,48 @@ test "text dispatch: one actual handoff to one releasing receiver forms a strict
     for ([_][]const u8{
         receive ++ "\n\n" ++ send, send ++ "\n\n" ++ receive,
         receive,                   receive ++ "\n\n" ++ send ++ "\n\n" ++ extra,
+    }, [_]bool{ true, true, false, false }) |source, strict| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try std.testing.expectEqual(strict, out.admission == .strict);
+            if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
+}
+
+test "text dispatch: a single read borrows one initialized field and returns a number" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const leaf =
+        \\@inspect_fee(&tag: ptr) -> u64:
+        \\    fee = load tag+0 as u64
+        \\    return fee
+    ;
+    const sender =
+        \\@export price_fee(value: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    store parcel+0, value as u64
+        \\    quoted = call @inspect_fee(&parcel)
+        \\    !parcel
+        \\    return quoted
+    ;
+    const another =
+        \\@export price_tax(tax: u64) -> u64:
+        \\    invoice = alloc 8
+        \\    store invoice+0, tax as u64
+        \\    charge = call @inspect_fee(&invoice)
+        \\    !invoice
+        \\    return charge
+    ;
+    for ([_][]const u8{
+        leaf ++ "\n\n" ++ sender, sender ++ "\n\n" ++ leaf,
+        leaf,                     leaf ++ "\n\n" ++ sender ++ "\n\n" ++ another,
     }, [_]bool{ true, true, false, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);

@@ -375,6 +375,13 @@ fn formalViewProof(decl: *const sig.FunctionSig, view: LabelStateChange) ?bool {
     return CallerBorrow.classify(true, decl, view.reg, mask, origin, view.locks orelse 0, view.interior_first_child) == .original;
 }
 
+pub fn originalReadView(vb: *const VerifyBodyCtx, at: u32) bool {
+    if (!vb.isOrdinaryTextBody() or at >= vb.state.len or vb.flags[at] != 0 or
+        vb.interior_parent[at] != null or vb.interior_root[at] != null or vb.interior_next_sibling[at] != null or
+        vb.interior_offset_known[at] or vb.alloc_size_known[at]) return false;
+    return formalViewProof(&vb.current_sig.?, liveBinding(vb, at)) == true;
+}
+
 fn formalViewConflict(decl: *const sig.FunctionSig, saved: LabelStateChange, incoming: LabelStateChange) bool {
     if (saved.reg != incoming.reg) return false;
     const first = formalViewProof(decl, saved) orelse return false;

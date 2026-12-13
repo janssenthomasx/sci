@@ -142,7 +142,7 @@ pub const Blocks = struct {
         // Only a linked private sink may import one owner. Other
         // admitted bodies still begin with no incoming duties.
         vb.local_owners.incomplete = false;
-        if (receiving) try self.exits.?.openOwner(vb, &vb.instructions[vb.current_function_start]);
+        if (receiving and !self.exits.?.plan.readOnly()) try self.exits.?.openOwner(vb, &vb.instructions[vb.current_function_start]);
     }
 
     /// Inspect the second arm while it still has its own state. The
@@ -184,7 +184,9 @@ pub const Blocks = struct {
         switch (route) {
             .local => {
                 if (self.exits) |*exits| {
-                    if (exits.plan.send != null and item.kind == .alloc) {
+                    if (exits.plan.readOnly()) {
+                        try exits.readStep(vb, raw, plan);
+                    } else if (exits.plan.send != null and item.kind == .alloc) {
                         try exits.openOwner(vb, raw);
                     } else if (exits.plan.send != null or exits.plan.receive != null) {
                         try exits.closeOwner(vb, raw, plan);

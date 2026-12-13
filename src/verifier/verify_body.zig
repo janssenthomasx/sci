@@ -765,6 +765,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     // A literal and a binding must both settle this exact path.
     const account = text_effects.ScalarResult.observe(vb, &item, operand, previous_number);
     var evidence = text_effects.LocalEvidence{
+        .visit = if (joins.exits) |*gate| try gate.visit(vb, &item, &joins.integers, previous_field, .before) else null,
         .one_way = if (joins.exits) |*gate| gate.one_way else null,
         .previous_field = previous_field,
         .scalar_access = if ((item.kind == .load or item.kind == .store or item.kind == .assign or item.kind == .op) and vb.isOrdinaryTextBody() and
@@ -879,7 +880,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         .call, .call_indirect, .panic, .panic_msg => {
             const next = if (plan != null and inst_idx + 1 < vb.instructions.len) &vb.instructions[inst_idx + 1] else null;
             var returned: ?text_effects.ReturnedInput = null;
-            if (try armCall(vb, item, classified, next, &joins.next_question, &returned)) |r| return r;
+            if (try armCall(vb, item, classified, next, &joins.next_question, &returned, evidence.visit)) |r| return r;
             if (joins.next_question) |pair| plan = .{ .scalar_call = pair };
             if (returned) |direct| plan = .{ .returned_input = direct };
         },
@@ -918,6 +919,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     if (plan) |step| {
         // Only a selected access must re-prove its typed bindings. A
         // mismatch here fails at commit; it cannot become an unknown.
+        if (step == .inspect) evidence.visit = try joins.exits.?.visit(vb, &item, &joins.integers, previous_field, .after);
         if (step == .scalar_access) evidence.scalar_access = text_effects.ScalarAccess.capture(vb, &joins.integers, &item, stored, .after);
         step.commit(evidence, &vb.local_owners, vb.state, delta.changes) catch |err| {
             if (err == error.OutOfMemory) return err;

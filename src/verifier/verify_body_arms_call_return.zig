@@ -65,7 +65,7 @@ fn scalarPair(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed: *
     return effects.ScalarPair.capture(&vb.current_sig.?, input, receivers, resolved orelse return null, source, payload);
 }
 
-pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, next: ?*const inst.Instruction, checked: *?effects.ScalarPair, returned: *?effects.ReturnedInput) !?VerifyBodyResult {
+pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, next: ?*const inst.Instruction, checked: *?effects.ScalarPair, returned: *?effects.ReturnedInput, visit: ?effects.ReadVisit) !?VerifyBodyResult {
     _ = classified;
     var parsed = parseInstructionCallForLocalizedVerifier(vb.allocator, &vb.metadata.symbols, if (vb.current_scope) |*scope| scope else null, item) catch {
         return trapReport(.forbidden_syntax, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "invalid call syntax", null);
@@ -145,6 +145,7 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
         break :slot resolveScopedRegId(scope, &vb.metadata.symbols, name);
     } else null;
 
+    var read_argument: ?u32 = null;
     for (parsed.args, 0..) |arg, arg_idx| {
         if (isIdentLike(arg.text)) {
             if (vb.current_scope) |scope| {
@@ -163,7 +164,10 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
                         }
                     }
                     switch (arg.prefix) {
-                        .borrow => if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr,
+                        .borrow => {
+                            if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
+                            read_argument = arg_id;
+                        },
                         .by_value => if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr,
                         .raw => if (panicMsgAllowsRawArg(parsed.callee, parsed.args.len, arg_idx)) {
                             if (readCheckAllowRaw(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
@@ -216,6 +220,9 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
             }
         }
     }
+
+    if (visit) |read| if (!read.matchesCall(&parsed, sig_match, read_argument, destination))
+        return error.WrongTextReceiver;
 
     // A pair can refine a call boundary only after its actual argument
     // passed the typed checks, and only for two proved fresh destinations.

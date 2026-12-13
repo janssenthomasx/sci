@@ -554,12 +554,13 @@ fn checkReceivers(
         }
         const owner = Receivers.formal(decl);
         const scalar = if (owner == null) Receivers.scalar(decl) else null;
-        if (owner == null and scalar == null) continue;
+        const read = owner == null and scalar == null and decl.params.len == 1 and decl.params[0].cap == .borrow;
+        if (owner == null and scalar == null and !read) continue;
         if (i != decl.id or i >= starts.len) continue;
         const start = starts[i];
         const end = if (i + 1 < starts.len) starts[i + 1] else instructions.len;
         const body = instructions[start..end];
-        if (scalar != null and body.len != 2) continue;
+        if ((scalar != null and body.len != 2) or (read and (body.len != 3 or body[1].kind != .load))) continue;
         if (!Receivers.leaf(body)) continue;
         const result = try verifyBody(allocator, body, classified[start..end], const_decls, metadata, i, true, options.package_grants, null, options.default_immutable);
         switch (result) {
@@ -569,6 +570,8 @@ fn checkReceivers(
                 if (checked.annotated.len != body.len) continue;
                 if (owner) |target| {
                     proof.* = Receivers.ownedProof(decl, target, checked.annotated);
+                } else if (read) {
+                    proof.* = Receivers.readProof(decl, checked.annotated);
                 } else if (Receivers.scalarResult(checked.annotated)) {
                     proof.* = .{ .scalar = scalar.? };
                 }
@@ -684,6 +687,14 @@ fn verifyCore(
 
     const selection = if (emit) try schedule.Selection.choose(&metadata, instructions, const_decls.len != 0) else {};
     defer if (emit) selection.deinit(allocator);
+    // Only request a read proof for a one-to-one edge in the selected
+    // emission plan. No general borrow summary is populated for callers.
+    if (emit and selection == .strict) {
+        for (selection.strict.plans) |*plan| {
+            if (plan.receive != null and plan.readOnly())
+                try receivers.request(allocator, plan.scope.decl.name);
+        }
+    }
     if (receivers.entries.count() != 0) {
         try checkReceivers(allocator, instructions, classified_lines, const_decls, &metadata, options, &receivers);
         metadata.checked_receivers = &receivers;
