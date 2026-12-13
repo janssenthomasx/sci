@@ -12,63 +12,9 @@ const LabelSnapshot = @import("reg_state_change.zig").LabelSnapshot;
 const SaxValidationContext = @import("reg_state_change.zig").SaxValidationContext;
 const VerifierBufferPool = @import("clear_borrow_ctx.zig").VerifierBufferPool;
 
-// Only a positive proof for the current straight-line region. Indices
-// are local to this verifier invocation, never persisted or handed to a
-// backend. A slot locates the fact; the successful alloc step names it.
-// A label starts a new region: even the same alloc in a loop is NOT
-// evidence that the previous iteration's value is the current one.
-const LocalHeapSites = struct {
-    by_slot: std.ArrayList(usize) = .empty,
-    boundary: usize = 0,
-
-    pub fn get(self: *const LocalHeapSites, slot: usize) ?usize {
-        if (slot >= self.by_slot.items.len) return null;
-        const site = self.by_slot.items[slot];
-        return if (site > self.boundary) site else null;
-    }
-
-    pub fn record(self: *LocalHeapSites, allocator: std.mem.Allocator, count: usize, dst: u32, site: usize) !void {
-        const old = self.by_slot.items.len;
-        if (old < count) {
-            try self.by_slot.resize(allocator, count);
-            @memset(self.by_slot.items[old..], 0);
-        }
-        self.by_slot.items[dst] = site;
-    }
-
-    // Follow a verified local move, never a copy. The source retirement
-    // below cannot erase the destination's copy of the definition point.
-    pub fn transfer(self: *LocalHeapSites, dst: u32, src: u32) void {
-        if (dst == src) return;
-        const site = self.get(src) orelse return;
-        self.by_slot.items[dst] = site;
-        self.by_slot.items[src] = 0;
-    }
-
-    pub fn retire(self: *LocalHeapSites, slot: u32) void {
-        if (slot < self.by_slot.items.len) self.by_slot.items[slot] = 0;
-    }
-};
-
-test "text exit: allocation identities follow a local handoff, not a reused slot" {
-    const expect = std.testing.expect;
-    var sites = LocalHeapSites{};
-    defer sites.by_slot.deinit(std.testing.allocator);
-    try sites.record(std.testing.allocator, 4, 1, 2);
-    sites.transfer(2, 1);
-    try expect(sites.get(2) == 2 and sites.get(1) == null);
-    try sites.record(std.testing.allocator, 4, 1, 6);
-    try expect(sites.get(1) == 6 and sites.get(2) == 2);
-    sites.retire(2);
-    try expect(sites.get(2) == null and sites.get(1) == 6);
-    sites.boundary = 8;
-    try expect(sites.get(1) == null);
-    try sites.record(std.testing.allocator, 5, 3, 9);
-    try expect(sites.get(3) == 9 and sites.get(1) == null and sites.get(4) == null);
-}
-
 pub const VerifyBodyCtx = struct {
-    heap_sites: LocalHeapSites = .{},
+    // Only the currently verified region, never a whole-body approval.
+    local_owners: @import("ownership_ledger.zig").Ledger,
     snapshot_scratch: []u16,
     sig_index: usize,
     state: []u16,

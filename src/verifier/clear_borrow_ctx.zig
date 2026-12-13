@@ -419,9 +419,9 @@ fn plainValueExit(exit: ExitKind, decl: *const sig.FunctionSig) bool {
 }
 
 // An allocation that is still owned here must be accounted for on
-// this path (R4/R20). No site proof means unknown, never consumed.
-fn currentLocalOwner(exit: ExitKind, decl: *const sig.FunctionSig, site: ?usize, owner: LabelStateChange) bool {
-    if (site == null or !plainValueExit(exit, decl)) return false;
+// this path (R4/R20). No exact identity means unknown, never consumed.
+fn currentLocalOwner(exit: ExitKind, decl: *const sig.FunctionSig, resource: ?@import("ownership_ledger.zig").ResourceId, owner: LabelStateChange) bool {
+    if (resource == null or !plainValueExit(exit, decl)) return false;
     if (owner.reg < decl.params.len or owner.reg >= decl.reg_ids.len) return false;
     if (owner.flags != 0 or owner.locks != 0 or owner.origins != null) return false;
     if (owner.interior_parent != null or owner.interior_root != null or owner.interior_first_child != null) return false;
@@ -492,9 +492,8 @@ pub fn exitRegisterSettled(vb: *const VerifyBodyCtx, idx: usize, exit: ExitKind)
     // Only narrow the legacy fallback. A settled or exempt register
     // above must never acquire an obligation from function history.
     if (!vb.isOrdinaryTextBody()) return true;
-    if (vb.heap_sites.get(idx)) |site| {
-        if (currentLocalOwner(exit, &vb.current_sig.?, site, liveBinding(vb, @intCast(idx)))) return false;
-    }
+    const resource = vb.local_owners.localHeap(@intCast(idx));
+    if (currentLocalOwner(exit, &vb.current_sig.?, resource, liveBinding(vb, @intCast(idx)))) return false;
     if ((mask & maskOf(.borrow_view)) != 0) {
         if (vb.origins[idx]) |origin| {
             if (origin < vb.state.len and currentOwnerLoan(exit, &vb.current_sig.?, liveBinding(vb, @intCast(idx)), liveBinding(vb, origin))) return false;
@@ -558,13 +557,19 @@ test "text exit: current owner loan needs two agreeing live bindings" {
         .reg_ids = &.{ 11, 14, 19 },
     };
     var local = LabelStateChange{ .reg = 2, .state = maskOf(.active), .flags = 0, .locks = 0 };
-    try expect(currentLocalOwner(.ordinary, &decl, 2, local));
+    const ledger = @import("ownership_ledger.zig");
+    var session: ledger.Session = .{};
+    var state = session.start(std.testing.allocator);
+    defer state.deinit();
+    _ = try state.apply(.{ .acquire = .{ .at = local.reg, .origin = .heap } });
+    const id = state.localHeap(local.reg);
+    try expect(currentLocalOwner(.ordinary, &decl, id, local));
     try expect(!currentLocalOwner(.ordinary, &decl, null, local));
-    try expect(!currentLocalOwner(.other_block_end, &decl, 2, local));
+    try expect(!currentLocalOwner(.other_block_end, &decl, id, local));
     local.state = maskOf(.active) | maskOf(.immutable);
-    try expect(currentLocalOwner(.early, &decl, 2, local));
+    try expect(currentLocalOwner(.early, &decl, id, local));
     local.state = maskOf(.consumed);
-    try expect(!currentLocalOwner(.ordinary, &decl, 2, local));
+    try expect(!currentLocalOwner(.ordinary, &decl, id, local));
 
     const view = LabelStateChange{ .reg = 1, .state = maskOf(.active) | maskOf(.borrow_view), .flags = 0, .origins = 0, .locks = 0 };
     var owner = LabelStateChange{ .reg = 0, .state = maskOf(.locked_read), .flags = 0, .locks = 1 };

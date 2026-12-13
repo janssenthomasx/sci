@@ -82,7 +82,9 @@ pub fn verifyBody(
     // of snapshot_diff, ~5.9us per 40B alloc @100k serial). Grown on
     // demand; the delta diffState computes is unchanged, so the
     // annotated stream and all output bytes are identical.
+    var session: @import("ownership_ledger.zig").Session = .{};
     var vb: VerifyBodyCtx = .{
+        .local_owners = session.start(allocator),
         .snapshot_scratch = &.{},
         .sig_index = sig_index_start,
         .state = &.{},
@@ -145,7 +147,7 @@ pub fn verifyBody(
         .default_immutable = default_immutable,
     };
     defer vb.allocator.free(vb.snapshot_scratch);
-    defer vb.heap_sites.by_slot.deinit(vb.allocator);
+    defer vb.local_owners.deinit();
     std.debug.assert(vb.classified_lines.len == vb.instructions.len);
     defer vb.buffers.deinit();
     defer {
@@ -500,7 +502,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
         vb.current_function_text = item.raw_text;
         vb.current_is_ffi_wrapper = item.kind == .ffi_wrapper_decl;
         vb.current_function_start = inst_idx;
-        vb.heap_sites.boundary = inst_idx;
+        vb.local_owners.restartProjection();
         vb.last_seen_label = null;
         vb.terminated = false;
         vb.fatal_terminated = false;
@@ -682,7 +684,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
 
     if (label) {
         vb.last_seen_label = item.operands[1].label;
-        vb.heap_sites.boundary = inst_idx;
+        vb.local_owners.restartProjection();
         if (vb.defined_labels.contains(item.operands[1].label)) {
             return trapReport(.duplicate_label, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "label is already defined", "rename the label or merge the blocks");
         }
@@ -731,6 +733,12 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
     }
     const snapshot_before = vb.snapshot_scratch[0..vb.state.len];
     @memcpy(snapshot_before, vb.state);
+
+    const plan = if (vb.isOrdinaryTextBody())
+        text_effects.planLocal(&vb.local_owners, &item, vb.state, vb.flags) catch
+            return trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "cannot resolve the local ownership action", null)
+    else
+        null;
 
     switch (item.kind) {
         .alloc => {
@@ -839,28 +847,18 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
         .label => {},
     }
 
-    const delta = try diffState(vb.allocator, snapshot_before, vb.state);
-    errdefer {
-        var owned = delta;
-        owned.deinit(vb.allocator);
-    }
-    // Learn only from completed transitions. Never reuse an old site's
-    // proof across an opaque result (including an in-place call result
-    // whose before and after masks can be identical).
-    if (vb.isOrdinaryTextBody()) {
-        const sites = &vb.heap_sites;
-        switch (item.kind) {
-            .alloc => try sites.record(vb.allocator, vb.state.len, item.operands[0].reg, inst_idx),
-            .assign => if (item.operands[1] == .reg) {
-                const src = item.operands[1].reg;
-                if (vb.state[src] == maskOf(.consumed)) sites.transfer(item.operands[0].reg, src);
-            },
-            .native, .call, .call_indirect, .assume_safe, .assume_borrow => sites.boundary = inst_idx,
-            else => {},
-        }
-        for (delta.changes) |change| {
-            if (change.after == 0 or change.after == maskOf(.consumed) or change.after == maskOf(.untracked)) sites.retire(change.reg);
-        }
+    var delta = try diffState(vb.allocator, snapshot_before, vb.state);
+    errdefer delta.deinit(vb.allocator);
+    if (plan) |step| {
+        step.commit(&vb.local_owners, vb.state, delta.changes) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            delta.deinit(vb.allocator);
+            return switch (err) {
+                error.Occupied => trapReport(.register_redefinition, item, vb.current_function_text, false, null, null, null, "destination still holds a local owner", null),
+                error.BorrowConflict => trapReport(.borrow_conflict, item, vb.current_function_text, false, null, null, null, "local owner is still borrowed", null),
+                else => trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "local ownership transition lacks matching evidence", null),
+            };
+        };
     }
     try vb.annotated.append(.{
         .base = item,

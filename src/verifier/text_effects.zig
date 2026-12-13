@@ -1,7 +1,7 @@
 //! Internal inventory for ordinary text. One rule per flattened instruction;
 //! a rule can require additional proof. Classification is not a verdict.
-//! Ordinary text uses the dispatch partition below. The ledger projection
-//! still requires further proofs and is not a generator input.
+//! Local heap transitions require a checked plan before annotation. This
+//! projection is neither a whole-body proof nor a generator input.
 const std = @import("std");
 const isa = @import("../common/instruction.zig");
 const sig = @import("../common/signature.zig");
@@ -208,6 +208,128 @@ pub fn localAction(
         .jump, .branch, .join, .normal_exit, .success_or_early_exit => return error.NeedsSuccessors,
         .abnormal_exit, .foreign_declaration, .other_declaration, .unsupported_boundary => return error.UnsupportedBoundary,
     }
+}
+
+const regs = @import("reg_state_change.zig");
+const maskOf = regs.maskOf;
+
+/// A plan selects a contract *before* the typed arm runs. The typed arm
+/// still checks its own access, type and shape preconditions, but cannot
+/// turn a failed ownership transition into a successful annotation.
+pub const LocalPlan = union(enum) {
+    no_resource,
+    action: ledger.Action,
+    // Not projected here. Preserve the reason; this is not a no-op.
+    needs: Rule,
+    boundary: Rule,
+
+    fn expectOwner(after: []const u16, at: u32) !void {
+        if (at >= after.len or (after[at] != maskOf(.active) and after[at] != regs.allocDefaultMask(true)))
+            return error.MissingDestination;
+    }
+
+    fn expectConsumed(after: []const u16, at: u32) !void {
+        if (at >= after.len or after[at] != maskOf(.consumed)) return error.MissingConsumption;
+    }
+
+    /// Commit a local transition only if the completed, typed register
+    /// update agrees at both ends. On disagreement there is no annotation,
+    /// ledger fallback, or continuation to another instruction.
+    pub fn commit(self: LocalPlan, state: *ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
+        switch (self) {
+            .no_resource => if (changes.len != 0) return error.UnexpectedChange,
+            .action => |a| {
+                switch (a) {
+                    .acquire => |op| try expectOwner(after, op.at),
+                    .move => |op| {
+                        try expectConsumed(after, op.from.place);
+                        try expectOwner(after, op.to);
+                    },
+                    .release => |ref| try expectConsumed(after, ref.place),
+                    .lend, .end, .handoff => return error.MissingProof,
+                }
+                _ = try state.apply(a);
+            },
+            .boundary => state.restartProjection(),
+            .needs => {
+                // An externally checked transition can end a local
+                // binding without proving that somebody acquired it.
+                for (changes) |change| {
+                    if (change.after != 0 and change.after != maskOf(.consumed) and change.after != maskOf(.untracked)) continue;
+                    const current = state.current(change.reg) orelse continue;
+                    try state.awaitProof(current.ref);
+                }
+            },
+        }
+    }
+};
+
+pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, before: []const u16, flags: []const u8) !LocalPlan {
+    const why = rule(item.kind);
+    switch (why) {
+        .no_resource, .acquire => {},
+        .copy_or_move, .end_or_release => {
+            // Select only direct, known local heap owners. Do not infer
+            // an owner from a register spelling, a mask or a missing token.
+            const op = item.operands[if (why == .copy_or_move) @as(usize, 1) else 0];
+            if (op != .reg or state.localHeap(op.reg) == null) return .{ .needs = why };
+            if (op.reg >= before.len or op.reg >= flags.len) return error.MissingPlace;
+            if (flags[op.reg] & (regs.regFlagRawPointer | regs.regFlagEphemeralScalar) != 0) return .{ .needs = why };
+            // The existing immutable assignment is a copy, not a move.
+            if (why == .copy_or_move and regs.isImmutableConst(before, flags, op.reg)) return .{ .needs = why };
+        },
+        .call, .indirect_call => return .{ .boundary = why },
+        .unsupported_boundary => switch (item.kind) {
+            .native, .assume_safe, .assume_borrow => return .{ .boundary = why },
+            else => return .{ .needs = why },
+        },
+        else => return .{ .needs = why },
+    }
+    const action = try localAction(state, item, null);
+    if (action) |a| return .{ .action = a };
+    if (why != .no_resource) return error.MissingProof;
+    return .no_resource;
+}
+
+test "text dispatch: local plans bind both sides before committing, with no fallback" {
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const active = maskOf(.active);
+    const consumed = maskOf(.consumed);
+    const flags = [_]u8{ 0, 0 };
+    const acquire = LocalPlan{ .action = .{ .acquire = .{ .at = 0, .origin = .heap } } };
+    try acquire.commit(&state, &.{ active, 0 }, &.{});
+    const first = state.localHeap(0).?;
+    const old = state.current(0).?.ref;
+    const move = LocalPlan{ .action = .{ .move = .{ .from = old, .to = 1 } } };
+    try testing.expectError(error.MissingConsumption, move.commit(&state, &.{ active, active }, &.{}));
+    try testing.expectError(error.MissingDestination, move.commit(&state, &.{ consumed, 0 }, &.{}));
+    try testing.expectEqual(first, state.localHeap(0).?);
+    try testing.expect(state.current(1) == null);
+    try move.commit(&state, &.{ consumed, active }, &.{});
+    try testing.expectEqual(first, state.localHeap(1).?);
+    try testing.expect(state.current(0) == null);
+    try acquire.commit(&state, &.{ active, active }, &.{});
+    const next = state.localHeap(0).?;
+    try testing.expect(first != next);
+    try testing.expectError(error.StaleBinding, move.commit(&state, &.{ consumed, active }, &.{}));
+    try testing.expectEqual(first, state.localHeap(1).?);
+    try testing.expectEqual(next, state.localHeap(0).?);
+
+    var fence = isa.makeInstruction(.fence, 1, 1, null, "fence seq_cst");
+    fence.atomic_ordering = .seq_cst;
+    const plan = try planLocal(&state, &fence, &.{ active, active }, &flags);
+    try testing.expect(plan == .no_resource);
+    try plan.commit(&state, &.{ active, active }, &.{});
+    try testing.expectError(error.UnexpectedChange, plan.commit(&state, &.{ active, active }, &.{.{ .reg = 1, .before = 0, .after = active }}));
+    const released = LocalPlan{ .action = .{ .release = state.current(1).?.ref } };
+    try released.commit(&state, &.{ active, consumed }, &.{});
+    try testing.expectEqual(1, state.outstanding());
+    const unknown = LocalPlan{ .needs = .handoff };
+    try unknown.commit(&state, &.{ consumed, consumed }, &.{.{ .reg = 0, .before = active, .after = consumed }});
+    try testing.expect(state.current(0) == null);
+    try testing.expectError(error.UnsettledDuty, state.checkExit());
 }
 
 const testing = std.testing;

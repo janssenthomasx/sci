@@ -1,6 +1,6 @@
-//! Phase 1 of the ordinary-text ownership gate. Pure verifier state, not a
-//! backend annotation, cache record or fallback verdict. Event operands are
-//! already resolved. No text route is switched to this ledger in phase 1.
+//! Pure state shared by the ordinary-text verifier and abstract checks.
+//! Operands are already resolved. Not a backend annotation, cache record
+//! or fallback verdict.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -41,6 +41,9 @@ pub const Ref = struct {
 
 pub const Duty = union(enum) {
     local: Ref,
+    // A local projection ended without a receiver proof. This is an
+    // outstanding obligation, not a release or a verified handoff.
+    pending: Ref,
     handed: Recipient,
     released,
 };
@@ -89,6 +92,7 @@ pub const Ledger = struct {
     allocator: Allocator,
     bindings: std.AutoHashMapUnmanaged(Place, Cell) = .empty,
     resources: std.AutoHashMapUnmanaged(ResourceId, Resource) = .empty,
+    incomplete: bool = false,
 
     pub fn deinit(self: *Ledger) void {
         self.bindings.deinit(self.allocator);
@@ -101,6 +105,7 @@ pub const Ledger = struct {
     pub fn fork(self: *const Ledger) !Ledger {
         var result = self.session.start(self.allocator);
         errdefer result.deinit();
+        result.incomplete = self.incomplete;
         result.bindings = try self.bindings.clone(self.allocator);
         result.resources = try self.resources.clone(self.allocator);
         return result;
@@ -114,6 +119,34 @@ pub const Ledger = struct {
         const cell = self.bindings.get(at) orelse return null;
         if (cell != .live) return null;
         return .{ .ref = cell.live.ref, .is_loan = cell.live.loan != null };
+    }
+
+    /// Positive identity evidence, never permission to dispose. In
+    /// particular a locked owner still exists while its views are live.
+    pub fn localHeap(self: *const Ledger, at: Place) ?ResourceId {
+        const cell = self.bindings.get(at) orelse return null;
+        if (cell != .live or cell.live.loan != null) return null;
+        const b = cell.live;
+        const r = self.resources.get(b.root) orelse return null;
+        if (r.origin != .heap or r.duty != .local or !r.duty.local.same(b.ref)) return null;
+        return b.root;
+    }
+
+    /// Forget only the local binding on an edge outside the projected
+    /// contract. Retain the duty and rule out a complete join/exit proof.
+    pub fn awaitProof(self: *Ledger, ref: Ref) !void {
+        const id = try self.owner(ref);
+        self.resources.getPtr(id).?.duty = .{ .pending = ref };
+        self.bindings.getPtr(ref.place).?.* = .spent;
+        self.incomplete = true;
+    }
+
+    /// Start a separate straight-line projection. No proof crosses this
+    /// boundary. In particular, the old projection is NOT checked off.
+    pub fn restartProjection(self: *Ledger) void {
+        if (self.bindings.count() != 0) self.bindings.clearRetainingCapacity();
+        if (self.resources.count() != 0) self.resources.clearRetainingCapacity();
+        self.incomplete = true;
     }
 
     fn binding(self: *const Ledger, ref: Ref) !Binding {
@@ -215,13 +248,14 @@ pub const Ledger = struct {
         var it = self.resources.valueIterator();
         var count: usize = 0;
         while (it.next()) |r| {
-            if (r.duty == .local) count += 1;
+            if (r.duty == .local or r.duty == .pending) count += 1;
         }
         return count;
     }
 
     pub fn checkExit(self: *const Ledger) !void {
         if (self.outstanding() != 0) return error.UnsettledDuty;
+        if (self.incomplete) return error.MissingEvidence;
     }
 };
 
@@ -253,7 +287,7 @@ pub const Forward = struct {
         var viewed = false;
         for (self.edges) |edge| {
             const state = edge orelse return error.MissingEvidence;
-            if (state.session != first.session) return error.MissingEvidence;
+            if (state.session != first.session or state.incomplete) return error.MissingEvidence;
             const cell = state.bindings.get(place) orelse {
                 absent = true;
                 continue;
@@ -296,7 +330,7 @@ pub const Forward = struct {
 /// loan evidence in both directions. Local resources acquired and settled
 /// within an iteration do not contribute. No fixed point or address guess.
 pub fn checkBackedge(head: *const Ledger, tail: *const Ledger) !void {
-    if (head.session != tail.session) return error.UnprovedLoop;
+    if (head.session != tail.session or head.incomplete or tail.incomplete) return error.UnprovedLoop;
     const states = [_]?*const Ledger{ head, tail };
     const view = Forward{ .edges = &states };
     for ([_]*const Ledger{ head, tail }) |state| {
@@ -482,4 +516,33 @@ test "text ledger: U5 only an exact loop invariant carries rights and per-iterat
     try testing.expectError(error.UnprovedLoop, checkBackedge(&head, &tail));
     _ = try tail.apply(.{ .release = next });
     _ = try head.apply(.{ .release = carried });
+}
+
+test "text ledger: an unproved recipient cannot settle a reusable place" {
+    var session: Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const original = try acquire(&state, 1);
+    const first = state.localHeap(1).?;
+    const other = try acquire(&state, 2);
+    const keep = state.localHeap(2).?;
+    try state.awaitProof(original);
+    try testing.expect(state.localHeap(1) == null);
+    try testing.expectEqual(keep, state.localHeap(2).?);
+    const again = try acquire(&state, 1);
+    try testing.expect(first != state.localHeap(1).?);
+    _ = try state.apply(.{ .release = again });
+    _ = try state.apply(.{ .release = other });
+    try testing.expectEqual(1, state.outstanding());
+    try testing.expectError(error.UnsettledDuty, state.checkExit());
+    var branch = try state.fork();
+    defer branch.deinit();
+    try expectJoin(error.MissingEvidence, .{ &state, &branch, &state });
+    try testing.expectError(error.UnprovedLoop, checkBackedge(&state, &branch));
+    state.restartProjection();
+    try testing.expectError(error.MissingEvidence, state.checkExit());
+    _ = try acquire(&state, 1);
+    try testing.expect(first != state.localHeap(1).?);
+    try testing.expectError(error.StaleBinding, state.owner(original));
+    try testing.expectError(error.UnsettledDuty, branch.checkExit());
 }
