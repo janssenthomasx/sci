@@ -382,6 +382,21 @@ fn formalViewConflict(decl: *const sig.FunctionSig, saved: LabelStateChange, inc
     return first != other;
 }
 
+// Compare the actual local binding both at a join and at an exit.
+// Never infer identity from a name or the recorded allocation size.
+fn liveBinding(vb: *const VerifyBodyCtx, id: u32) LabelStateChange {
+    return .{
+        .reg = id,
+        .state = vb.state[id],
+        .origins = vb.origins[id],
+        .locks = vb.locks[id],
+        .flags = vb.flags[id],
+        .interior_parent = vb.interior_parent[id],
+        .interior_first_child = vb.interior_first_child[id],
+        .interior_root = vb.interior_root[id],
+    };
+}
+
 /// Called only after the usual label-state compatibility check succeeds.
 /// Do not mutate the saved snapshot or choose a proof by predecessor order.
 pub fn checkCallerBorrowJoin(vb: *const VerifyBodyCtx, item: inst.Instruction, entry: *const LabelSnapshot) ?VerifyBodyResult {
@@ -391,19 +406,35 @@ pub fn checkCallerBorrowJoin(vb: *const VerifyBodyCtx, item: inst.Instruction, e
     for (entry.changes) |change| {
         const idx = change.reg;
         if (idx >= decl.params.len or idx >= vb.state.len or decl.params[idx].cap != .borrow) continue;
-        if (formalViewConflict(decl, change, .{
-            .reg = idx,
-            .state = vb.state[idx],
-            .origins = vb.origins[idx],
-            .locks = vb.locks[idx],
-            .flags = vb.flags[idx],
-            .interior_first_child = vb.interior_first_child[idx],
-        })) return trapReport(.phi_state_conflict, item, vb.current_function_text, false, decl.params[idx].name, null, null, "incoming paths disagree on the original caller borrow", "keep the same caller view and end any extra borrows before joining");
+        if (formalViewConflict(decl, change, liveBinding(vb, idx))) return trapReport(.phi_state_conflict, item, vb.current_function_text, false, decl.params[idx].name, null, null, "incoming paths disagree on the original caller borrow", "keep the same caller view and end any extra borrows before joining");
     }
     return null;
 }
 
-pub const ExitKind = enum { ordinary, early };
+pub const ExitKind = enum { ordinary, early, other_block_end };
+
+// R4/R5/R18: a scalar return cannot carry either side of a current
+// local loan. A function-wide consumption bit says nothing about when
+// this view was bound. Require evidence from BOTH live slots; the
+// declaration alone does not establish that this is the entry value.
+fn currentOwnerLoan(exit: ExitKind, decl: *const sig.FunctionSig, view: LabelStateChange, owner: LabelStateChange) bool {
+    if (exit == .other_block_end or (exit == .early and !decl.return_fallible)) return false;
+    if ((decl.return_cap orelse .by_value) != .by_value or decl.return_nominal != null or !sig.isScalarPrimType(decl.return_ty)) return false;
+    if (decl.params.len != decl.param_ids.len or owner.reg >= decl.params.len or owner.reg >= decl.reg_ids.len) return false;
+    if (view.reg < decl.params.len or view.reg >= decl.reg_ids.len or view.origins != owner.reg) return false;
+    if (decl.param_ids[owner.reg] != decl.reg_ids[owner.reg] or decl.reg_ids[view.reg] == decl.reg_ids[owner.reg]) return false;
+    const param = decl.params[owner.reg];
+    if (param.cap != .move or param.ty != .ptr or param.nominal != null) return false;
+    // Only a plain local view of a singly locked, direct owner.
+    // Nested views, raw/stack values, and derived addresses keep their
+    // separate existing rules; do not infer a proof across aliases.
+    for ([_]LabelStateChange{ view, owner }) |binding| {
+        if (binding.flags != 0 or binding.interior_parent != null or binding.interior_root != null or binding.interior_first_child != null) return false;
+    }
+    if (view.state != (maskOf(.active) | maskOf(.borrow_view)) or view.locks != 0) return false;
+    if (owner.origins != null or owner.locks != 1) return false;
+    return owner.state == maskOf(.locked_read) or owner.state == maskOf(.locked_mut);
+}
 
 /// Use the same live register, declaration, lock count and child links
 /// at both exits. Keep the existing path-specific exceptions explicit.
@@ -436,14 +467,22 @@ pub fn exitRegisterSettled(vb: *const VerifyBodyCtx, idx: usize, exit: ExitKind)
         );
         switch (proof) {
             .outstanding => return false,
-            .original => if (exit == .ordinary or flags == 0) return true,
-            .legacy => if (exit == .ordinary) return true,
+            .original => if (exit != .early or flags == 0) return true,
+            .legacy => if (exit != .early) return true,
             .unrelated => {},
         }
     }
-    if (exit == .ordinary and (flags & regFlagBranchCondition) != 0) return true;
+    if (exit != .early and (flags & regFlagBranchCondition) != 0) return true;
     if (isStackAllocated(vb.flags, vb.origins, vb.state, @intCast(idx))) return true;
-    return idx < vb.consumed_in_function.len and vb.consumed_in_function[idx];
+    if (idx >= vb.consumed_in_function.len or !vb.consumed_in_function[idx]) return false;
+    // Only narrow the legacy fallback. A settled or exempt register
+    // above must never acquire an obligation from function history.
+    if ((mask & maskOf(.borrow_view)) != 0 and vb.isOrdinaryTextBody()) {
+        if (vb.origins[idx]) |origin| {
+            if (origin < vb.state.len and currentOwnerLoan(exit, &vb.current_sig.?, liveBinding(vb, @intCast(idx)), liveBinding(vb, origin))) return false;
+        }
+    }
+    return true;
 }
 
 /// Scan one finished function's exit state for live owned registers.
@@ -457,8 +496,10 @@ pub fn exitRegisterSettled(vb: *const VerifyBodyCtx, idx: usize, exit: ExitKind)
 /// checked. Returns the trap result on the first live register, or
 /// null when the function exits clean.
 pub fn checkExitLeaks(vb: *const VerifyBodyCtx, location: inst.Instruction) ?VerifyBodyResult {
+    // A trailing jump/loop boundary is not an actual scalar return.
+    const exit: ExitKind = if (location.kind == .return_) .ordinary else .other_block_end;
     for (vb.state, 0..) |mask, idx| {
-        if (exitRegisterSettled(vb, idx, .ordinary)) continue;
+        if (exitRegisterSettled(vb, idx, exit)) continue;
         const scope = &vb.current_scope.?;
         const metadata = vb.metadata;
         const function_text = vb.current_function_text;
@@ -480,6 +521,63 @@ pub fn checkExitLeaks(vb: *const VerifyBodyCtx, location: inst.Instruction) ?Ver
 /// reports, so the trap kind alone classifies it.
 pub fn isExitLeakReport(report: trap.TrapReport) bool {
     return report.trap == .memory_leak or report.trap == .sax_state_leak;
+}
+
+test "text exit: current owner loan needs two agreeing live bindings" {
+    const expect = std.testing.expect;
+    var params = [_]sig.ParamSpec{.{ .name = "parcel", .ty = .ptr, .cap = .move }};
+    var decl: sig.FunctionSig = .{
+        .id = 0,
+        .name = "quote",
+        .kind = .normal,
+        .params = &params,
+        .return_cap = null,
+        .return_ty = .u64,
+        .return_fallible = true,
+        .entry_inst_idx = 0,
+        .is_ffi_wrapper = false,
+        .param_ids = &.{11},
+        .reg_ids = &.{ 11, 14, 19 },
+    };
+    const view = LabelStateChange{ .reg = 1, .state = maskOf(.active) | maskOf(.borrow_view), .flags = 0, .origins = 0, .locks = 0 };
+    var owner = LabelStateChange{ .reg = 0, .state = maskOf(.locked_read), .flags = 0, .locks = 1 };
+    for ([_]ExitKind{ .ordinary, .early }) |exit| {
+        try expect(currentOwnerLoan(exit, &decl, view, owner));
+        var other = view;
+        other.origins = 2;
+        try expect(!currentOwnerLoan(exit, &decl, other, owner));
+        other = view;
+        other.state = 0;
+        try expect(!currentOwnerLoan(exit, &decl, other, owner));
+        var released = owner;
+        released.locks = 0;
+        try expect(!currentOwnerLoan(exit, &decl, view, released));
+        released = owner;
+        released.state = maskOf(.active);
+        try expect(!currentOwnerLoan(exit, &decl, view, released));
+    }
+    owner.state = maskOf(.locked_mut);
+    try expect(currentOwnerLoan(.ordinary, &decl, view, owner));
+    try expect(!currentOwnerLoan(.other_block_end, &decl, view, owner));
+    for ([_]u8{ regFlagRawPointer, regFlagEphemeralScalar, regFlagImmutable, regFlagBranchCondition, @import("reg_state_change.zig").regFlagStackAlloc }) |flag| {
+        owner.flags = flag;
+        try expect(!currentOwnerLoan(.ordinary, &decl, view, owner));
+    }
+    owner.flags = 0;
+    owner.interior_root = 2;
+    try expect(!currentOwnerLoan(.ordinary, &decl, view, owner));
+    owner.interior_root = null;
+    decl.return_fallible = false;
+    try expect(!currentOwnerLoan(.early, &decl, view, owner));
+    params[0].cap = .borrow;
+    try expect(!currentOwnerLoan(.ordinary, &decl, view, owner));
+    params[0].cap = .move;
+    decl.param_ids = &.{19};
+    try expect(!currentOwnerLoan(.ordinary, &decl, view, owner));
+    decl.param_ids = &.{11};
+    decl.return_cap = .move;
+    decl.return_ty = .ptr;
+    try expect(!currentOwnerLoan(.ordinary, &decl, view, owner));
 }
 
 test "text try: only the declared caller borrow in its entry state qualifies" {
