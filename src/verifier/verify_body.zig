@@ -749,9 +749,9 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     const stored = if (item.kind == .store) @import("verify_body_arms_alloc_borrow.zig").storeValue(vb, &item) else null;
     var evidence = text_effects.LocalEvidence{
         .previous_field = previous_field,
-        .scalar_access = if ((item.kind == .load or item.kind == .store) and vb.isOrdinaryTextBody() and
+        .scalar_access = if ((item.kind == .load or item.kind == .store or item.kind == .assign) and vb.isOrdinaryTextBody() and
             joins.targets.count() == 0 and vb.defined_labels.count() == 0)
-            text_effects.ScalarAccess.capture(vb, &item, stored, .before)
+            text_effects.ScalarAccess.capture(vb, &joins.integers, &item, stored, .before)
         else
             null,
         .loop_decl = if (vb.local_owners.trial != null) &vb.current_sig.? else null,
@@ -898,7 +898,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     if (plan) |step| {
         // Only a selected access must re-prove its typed bindings. A
         // mismatch here fails at commit; it cannot become an unknown.
-        if (step == .scalar_access) evidence.scalar_access = text_effects.ScalarAccess.capture(vb, &item, stored, .after);
+        if (step == .scalar_access) evidence.scalar_access = text_effects.ScalarAccess.capture(vb, &joins.integers, &item, stored, .after);
         step.commit(evidence, &vb.local_owners, vb.state, delta.changes) catch |err| {
             if (err == error.OutOfMemory) return err;
             delta.deinit(vb.allocator);

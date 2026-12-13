@@ -490,31 +490,125 @@ pub const IntegerField = struct {
     }
 };
 
-/// A store from an exactly matching by-value integer formal leaves all
-/// registers intact. An adjacent load into a fresh scalar changes only
-/// that scalar. Neither is a generic resource-free instruction.
+/// Not a resource ID: this names a checked, by-value integer in one
+/// declaration and verifier domain. Neither an ephemeral flag nor an
+/// untracked temporary can mint a binding. Only loop controls admit i1.
+const IntegerBinding = struct {
+    domain: *const ledger.Session,
+    scope: u32,
+    at: u32,
+    symbol: u32,
+    ty: sig.PrimType,
+
+    fn width(ty: sig.PrimType) ?u32 {
+        return switch (ty) {
+            .i8, .u8, .i16, .u16, .i32, .u32, .i64, .u64 => sig.primTypeBytes(ty),
+            else => null,
+        };
+    }
+
+    fn named(state: *const ledger.Ledger, decl: *const sig.FunctionSig, at: u32, ty: sig.PrimType) ?IntegerBinding {
+        if (at >= decl.reg_ids.len or (ty != .i1 and width(ty) == null)) return null;
+        return .{ .domain = state.session, .scope = decl.id, .at = at, .symbol = decl.reg_ids[at], .ty = ty };
+    }
+
+    fn formal(state: *const ledger.Ledger, decl: *const sig.FunctionSig, at: u32) ?IntegerBinding {
+        if (at >= decl.params.len or at >= decl.param_ids.len or at >= decl.reg_ids.len) return null;
+        if (decl.param_ids[at] != decl.reg_ids[at] or parameter(decl.params[at]) != .scalar) return null;
+        return named(state, decl, at, decl.params[at].ty);
+    }
+
+    // Only used for a fresh straight-line projection. Even a spent
+    // resource/view binding precludes treating that slot as single-use.
+    fn current(self: IntegerBinding, state: *const ledger.Ledger, scope: ?u32) bool {
+        return self.domain == state.session and self.scope == scope and width(self.ty) != null and
+            !state.incomplete and state.trial == null and !state.bindings.contains(self.at);
+    }
+};
+
+const AccessPhase = enum { before, after };
+
+/// One sparse table per declaration, outside the resource/loan namespace.
+/// Only completed typed copies and initialized loads introduce locals.
+/// These facts are not inherited across labels, calls or reassignments.
+pub const IntegerFacts = struct {
+    const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
+    locals: std.AutoHashMapUnmanaged(u32, IntegerBinding) = .empty,
+
+    pub fn deinit(self: *IntegerFacts, allocator: std.mem.Allocator) void {
+        self.locals.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub fn remember(self: *IntegerFacts, allocator: std.mem.Allocator, value: IntegerBinding) !void {
+        const entry = try self.locals.getOrPut(allocator, value.at);
+        if (entry.found_existing) return error.Occupied;
+        entry.value_ptr.* = value;
+    }
+
+    fn lookup(self: *const IntegerFacts, state: *const ledger.Ledger, decl: *const sig.FunctionSig, at: u32) ?IntegerBinding {
+        const value = if (at < decl.params.len)
+            IntegerBinding.formal(state, decl, at) orelse return null
+        else
+            self.locals.get(at) orelse return null;
+        if (!value.current(state, decl.id) or value.at != at or at >= decl.reg_ids.len or decl.reg_ids[at] != value.symbol) return null;
+        return value;
+    }
+
+    fn accepts(slot: regs.LabelStateChange, fresh: bool) bool {
+        if (slot.locks != 0 or slot.origins != null or slot.interior_parent != null or
+            slot.interior_root != null or slot.interior_first_child != null) return false;
+        if (fresh) return slot.state == 0 and slot.flags == 0;
+        return slot.state == maskOf(.active) and slot.flags == regs.regFlagEphemeralScalar;
+    }
+
+    fn typed(vb: *const Context, at: u32, fresh: bool) bool {
+        if (at >= vb.state.len or vb.interior_next_sibling[at] != null or
+            vb.interior_offset_known[at] or vb.alloc_size_known[at]) return false;
+        return accepts(@import("clear_borrow_ctx.zig").liveBinding(vb, at), fresh);
+    }
+
+    fn source(self: *const IntegerFacts, vb: *const Context, at: u32) ?IntegerBinding {
+        if (!typed(vb, at, false)) return null;
+        return self.lookup(&vb.local_owners, &vb.current_sig.?, at);
+    }
+
+    fn result(self: *const IntegerFacts, vb: *const Context, at: u32, ty: sig.PrimType, phase: AccessPhase) ?IntegerBinding {
+        const decl = &vb.current_sig.?;
+        if (at < decl.params.len or self.locals.contains(at) or !typed(vb, at, phase == .before)) return null;
+        const value = IntegerBinding.named(&vb.local_owners, decl, at, ty) orelse return null;
+        return if (value.current(&vb.local_owners, decl.id)) value else null;
+    }
+};
+
+/// The scalar is the result of a copy or a read, or the source of a
+/// write. A copy and a read each introduce exactly one fresh integer.
+/// None of the three can create or discharge a resource obligation.
 pub const ScalarAccess = struct {
-    field: IntegerField,
-    scalar: u32,
-    kind: enum { read, write },
+    scalar: IntegerBinding,
+    op: union(enum) { copy: IntegerBinding, read: IntegerField, write: IntegerField },
 
     fn initialized(self: ScalarAccess, previous: ?IntegerField) bool {
-        return self.kind == .write or (previous != null and self.field.same(previous.?));
+        return self.op != .read or (previous != null and self.op.read.same(previous.?));
     }
 
     pub fn capture(
         vb: *const @import("verify_body_ctx.zig").VerifyBodyCtx,
+        facts: *const IntegerFacts,
         item: *const isa.Instruction,
         stored: ?u32,
-        phase: enum { before, after },
+        phase: AccessPhase,
     ) ?ScalarAccess {
         const ops = item.operands;
+        if (item.kind == .assign) {
+            if (ops[0] != .reg or ops[1] != .reg or ops[0].reg == ops[1].reg) return null;
+            const source = facts.source(vb, ops[1].reg) orelse return null;
+            const dest = facts.result(vb, ops[0].reg, source.ty, phase) orelse return null;
+            return .{ .scalar = dest, .op = .{ .copy = source } };
+        }
         if ((item.kind != .load and item.kind != .store) or ops[3] != .ty) return null;
         const ty = sig.primTypeFromTag(ops[3].ty) orelse return null;
-        const width = switch (ty) {
-            .i8, .u8, .i16, .u16, .i32, .u32, .i64, .u64 => sig.primTypeBytes(ty),
-            else => return null,
-        };
+        const width = IntegerBinding.width(ty) orelse return null;
         const read = item.kind == .load;
         const base: usize = @intFromBool(read);
         if (ops[base] != .reg or ops[base + 1] != .imm_u64) return null;
@@ -537,36 +631,35 @@ pub const ScalarAccess = struct {
             .ty = ty,
         };
         if (!field.current(state)) return null;
-        const value = if (read) place(ops[0]) catch return null else stored orelse return null;
-        if (value >= vb.state.len or value >= decl.reg_ids.len or state.current(value) != null) return null;
-        const slot = live(vb, value);
-        if (slot.locks != 0 or slot.origins != null or slot.interior_parent != null or slot.interior_root != null or
-            slot.interior_first_child != null or vb.interior_next_sibling[value] != null or
-            vb.interior_offset_known[value] or vb.alloc_size_known[value]) return null;
         if (read) {
-            if (value < decl.params.len) return null;
-        } else {
-            if (value >= decl.params.len or value >= decl.param_ids.len or decl.param_ids[value] != decl.reg_ids[value]) return null;
-            if (parameter(decl.params[value]) != .scalar or decl.params[value].ty != ty) return null;
+            const dest = facts.result(vb, place(ops[0]) catch return null, ty, phase) orelse return null;
+            return .{ .scalar = dest, .op = .{ .read = field } };
         }
-        if (read and phase == .before) {
-            if (slot.state != 0 or slot.flags != 0) return null;
-        } else if (slot.state != maskOf(.active) or slot.flags != regs.regFlagEphemeralScalar) return null;
-        return .{ .field = field, .scalar = value, .kind = if (read) .read else .write };
+        const value = facts.source(vb, stored orelse return null) orelse return null;
+        if (value.ty != ty) return null;
+        return .{ .scalar = value, .op = .{ .write = field } };
     }
 
     fn confirm(self: ScalarAccess, evidence: LocalEvidence, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
         const checked = evidence.scalar_access orelse return error.MissingProof;
-        if (self.field.scope != evidence.scope or !self.initialized(evidence.previous_field)) return error.MissingProof;
-        if (!self.field.same(checked.field) or !self.field.current(state)) return error.StaleBinding;
-        if (self.kind != checked.kind or self.scalar != checked.scalar or state.current(self.scalar) != null) return error.UnexpectedChange;
-        try evidence.checkRoot(after, self.field.owner.place, 0, null);
-        if (self.scalar >= after.len or after[self.scalar] != maskOf(.active)) return error.MissingEvidence;
-        switch (self.kind) {
-            .write => if (changes.len != 0) return error.UnexpectedChange,
-            .read => if (changes.len != 1 or changes[0].reg != self.scalar or changes[0].before != 0 or
-                changes[0].after != maskOf(.active)) return error.UnexpectedChange,
+        if (!self.initialized(evidence.previous_field)) return error.MissingProof;
+        if (!std.meta.eql(self, checked) or !self.scalar.current(state, evidence.scope)) return error.StaleBinding;
+        const at = self.scalar.at;
+        if (at >= after.len or after[at] != maskOf(.active)) return error.MissingEvidence;
+        switch (self.op) {
+            .copy => |src| {
+                if (!src.current(state, evidence.scope) or src.at == at or src.ty != self.scalar.ty) return error.StaleBinding;
+                if (src.at >= after.len or after[src.at] != maskOf(.active)) return error.MissingEvidence;
+            },
+            .read, .write => |field| {
+                if (field.scope != evidence.scope or field.ty != self.scalar.ty or !field.current(state)) return error.StaleBinding;
+                try evidence.checkRoot(after, field.owner.place, 0, null);
+            },
         }
+        if (self.op == .write) {
+            if (changes.len != 0) return error.UnexpectedChange;
+        } else if (changes.len != 1 or changes[0].reg != at or changes[0].before != 0 or
+            changes[0].after != maskOf(.active)) return error.UnexpectedChange;
     }
 };
 
@@ -590,15 +683,12 @@ pub const LocalEvidence = struct {
     // actual by-value integer parameters, never an arbitrary unbound slot.
     fn controlType(self: LocalEvidence, state: *const ledger.Ledger, masks: []const u16, flags: []const u8, at: u32) ?sig.PrimType {
         const decl = self.loop_decl orelse return null;
-        if (self.scope != decl.id or at >= decl.params.len or at >= decl.param_ids.len or at >= decl.reg_ids.len) return null;
-        if (decl.param_ids[at] != decl.reg_ids[at] or parameter(decl.params[at]) != .scalar) return null;
+        const formal = IntegerBinding.formal(state, decl, at) orelse return null;
+        if (self.scope != formal.scope) return null;
         if (at >= masks.len or at >= flags.len or at >= self.origins.len or at >= self.locks.len) return null;
         if (state.current(at) != null or masks[at] != maskOf(.active) or self.origins[at] != null or self.locks[at] != 0) return null;
         if (flags[at] & ~regs.regFlagBranchCondition != regs.regFlagEphemeralScalar) return null;
-        return switch (decl.params[at].ty) {
-            .i1, .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64 => decl.params[at].ty,
-            else => null,
-        };
+        return formal.ty;
     }
 
     fn scalarControl(self: LocalEvidence, state: *const ledger.Ledger, item: *const isa.Instruction, masks: []const u16, flags: []const u8) bool {
@@ -775,7 +865,8 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
     switch (why) {
         .read, .write => {
             const access = evidence.scalar_access orelse return .{ .needs = why };
-            if (item.kind != (if (access.kind == .read) isa.InstKind.load else isa.InstKind.store)) return error.NeedsAccessProof;
+            if (!((access.op == .read and item.kind == .load) or
+                (access.op == .write and item.kind == .store))) return error.NeedsAccessProof;
             if (!access.initialized(evidence.previous_field)) return .{ .needs = why };
             return .{ .scalar_access = access };
         },
@@ -822,6 +913,12 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
         .copy_or_move => {
             // The typed assignment must also leave the state delta empty.
             if (state.trial != null and evidence.scalarControl(state, item, before, flags)) return .no_resource;
+            if (evidence.scalar_access) |access| {
+                if (access.op != .copy or item.operands[0] != .reg or item.operands[1] != .reg or
+                    item.operands[0].reg != access.scalar.at or item.operands[1].reg != access.op.copy.at)
+                    return error.NeedsValueProof;
+                return .{ .scalar_access = access };
+            }
             // Select only direct, known local heap owners. Do not infer
             // an owner from a register spelling, a mask or a missing token.
             const op = item.operands[1];
@@ -855,6 +952,69 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
     return .no_resource;
 }
 
+test "text dispatch: integer copies need a named source and a fresh typed destination" {
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    var facts: IntegerFacts = .{};
+    defer facts.deinit(testing.allocator);
+    const holder = (try state.apply(.{ .acquire = .{ .at = 2, .origin = .heap } })).?;
+    const token = state.localHeap(2).?;
+    const decl = sig.FunctionSig{
+        .id = 35,
+        .name = "measure",
+        .params = &.{.{ .name = "amount", .ty = .i32, .cap = .by_value }},
+        .param_ids = &.{16},
+        .reg_ids = &.{ 16, 17, 18 },
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .i32,
+        .return_cap = null,
+    };
+    var slot = regs.LabelStateChange{ .reg = 1, .state = maskOf(.untracked), .flags = regs.regFlagEphemeralScalar, .locks = 0 };
+    try testing.expect(!IntegerFacts.accepts(slot, false));
+    slot.state = maskOf(.active);
+    try testing.expect(IntegerFacts.accepts(slot, false) and !IntegerFacts.accepts(slot, true));
+    // Even that valid scalar shape is not a type or a definition.
+    try testing.expect(facts.lookup(&state, &decl, slot.reg) == null);
+    const src = facts.lookup(&state, &decl, 0).?;
+    const dst = IntegerBinding.named(&state, &decl, 1, src.ty).?;
+    const copy = LocalPlan{ .scalar_access = .{ .scalar = dst, .op = .{ .copy = src } } };
+    const active = maskOf(.active);
+    const after = [_]u16{ active, active, active };
+    const change = [_]regs.RegStateChange{.{ .reg = 1, .before = 0, .after = active }};
+    const evidence = LocalEvidence{ .scope = decl.id, .scalar_access = copy.scalar_access };
+    var changed = evidence;
+    changed.scalar_access.?.op.copy.ty = .u32;
+    try testing.expectError(error.StaleBinding, copy.commit(changed, &state, &after, &change));
+    try testing.expectError(error.UnexpectedChange, copy.commit(evidence, &state, &after, &.{}));
+    try testing.expect(facts.lookup(&state, &decl, 1) == null);
+    try copy.commit(evidence, &state, &after, &change);
+    try facts.remember(testing.allocator, copy.scalar_access.scalar);
+    try testing.expectEqual(dst, facts.lookup(&state, &decl, 1).?);
+    try testing.expectError(error.Occupied, facts.remember(testing.allocator, dst));
+    var other = decl;
+    other.reg_ids = &.{ 16, 19, 18 };
+    try testing.expect(facts.lookup(&state, &other, 1) == null);
+    other = decl;
+    other.id += 1;
+    try testing.expect(facts.lookup(&state, &other, 1) == null);
+    var next_session: ledger.Session = .{};
+    var next = next_session.start(testing.allocator);
+    defer next.deinit();
+    try testing.expect(facts.lookup(&next, &decl, 1) == null);
+    try testing.expectEqual(token, state.localHeap(2).?);
+    try testing.expectEqual(1, state.outstanding());
+    // Reuse for a real ledger binding permanently retires the scalar proof.
+    const view = (try state.apply(.{ .lend = .{ .from = holder, .to = 1, .scope = decl.id, .access = .shared } })).?;
+    try testing.expect(facts.lookup(&state, &decl, 1) == null);
+    _ = try state.apply(.{ .end = view });
+    try testing.expect(facts.lookup(&state, &decl, 1) == null);
+    _ = try state.apply(.{ .release = holder });
+    try state.checkExit();
+}
+
 test "text dispatch: integer fields retain the actual owner only with matching typed evidence" {
     var session: ledger.Session = .{};
     var state = session.start(testing.allocator);
@@ -862,8 +1022,10 @@ test "text dispatch: integer fields retain the actual owner only with matching t
     const root = (try state.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
     const token = state.localHeap(1).?;
     const field = IntegerField{ .scope = 11, .owner = root, .token = token, .offset = 4, .extent = 8, .ty = .i32 };
-    const writer = LocalPlan{ .scalar_access = .{ .field = field, .scalar = 0, .kind = .write } };
-    const reader = LocalPlan{ .scalar_access = .{ .field = field, .scalar = 2, .kind = .read } };
+    const input = IntegerBinding{ .domain = &session, .scope = 11, .at = 0, .symbol = 13, .ty = .i32 };
+    const output = IntegerBinding{ .domain = &session, .scope = 11, .at = 2, .symbol = 15, .ty = .i32 };
+    const writer = LocalPlan{ .scalar_access = .{ .op = .{ .write = field }, .scalar = input } };
+    const reader = LocalPlan{ .scalar_access = .{ .op = .{ .read = field }, .scalar = output } };
     const active = maskOf(.active);
     const loaded = [_]u16{ active, active, active };
     const delta = [_]regs.RegStateChange{.{ .reg = 2, .before = 0, .after = active }};

@@ -82,6 +82,7 @@ pub const Blocks = struct {
     ready: bool = false,
     linear: ?Linear = null,
     targets: std.AutoHashMapUnmanaged(u32, ledger.Incoming) = .empty,
+    integers: effects.IntegerFacts = .{},
     next_field: ?effects.IntegerField = null,
     next_question: ?effects.ScalarPair = null,
 
@@ -91,6 +92,7 @@ pub const Blocks = struct {
     }
 
     pub fn deinit(self: *Blocks, allocator: std.mem.Allocator) void {
+        self.integers.deinit(allocator);
         if (self.alternatives) |*paths| paths.deinit();
         var it = self.targets.valueIterator();
         while (it.next()) |pending| pending.deinit();
@@ -167,10 +169,19 @@ pub const Blocks = struct {
                 .handoff => return invalidate(vb),
             },
             .scalar_access => |access| {
-                if (access.kind == .write) self.next_field = access.field;
+                // Publish a new scalar only after the typed delta and
+                // the source's single-definition proof both matched.
+                switch (access.op) {
+                    .write => |field| self.next_field = field,
+                    .read, .copy => try self.integers.remember(vb.allocator, access.scalar),
+                }
                 return;
             },
-            .no_resource, .returned_input, .scalar_call, .scalar_unwrap, .conditional_release => return,
+            .returned_input, .scalar_call, .scalar_unwrap => {
+                self.integers.deinit(vb.allocator);
+                return;
+            },
+            .no_resource, .conditional_release => return,
             .boundary => return invalidate(vb),
             .needs => |why| switch (why) {
                 .jump => {},

@@ -508,6 +508,66 @@ test "text dispatch: a checked direct return preserves the actual and another in
     }
 }
 
+test "text dispatch: typed integer copies and local store sources keep an independent duty" {
+    const a = std.testing.allocator;
+    const source =
+        \\@export route_by_copy(weight: u64) -> u64:
+        \\    copy = weight
+        \\    parcel = alloc 8
+        \\    store parcel+0, copy as u64
+        \\    quote = load parcel+0 as u64
+        \\    total = quote
+        \\    !parcel
+        \\    return total
+        \\
+        \\@export route_by_post(weight: i32) -> i32:
+        \\    source = alloc 8
+        \\    result = alloc 8
+        \\    copy = weight
+        \\    store source+4, copy as i32
+        \\    amount = load source+4 as i32
+        \\    !source
+        \\    store result+0, amount as i32
+        \\    total = load result+0 as i32
+        \\    !result
+        \\    return total
+    ;
+    var flat = try @import("../flattener.zig").flatten(a, source);
+    defer flat.deinit(a);
+    for ([_]usize{ 1, 2 }) |jobs| {
+        counted_values.store(0, .monotonic);
+        const result = try @import("free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+        var owned = switch (result) {
+            .ok => |ok| ok,
+            .trap => return error.TestUnexpectedResult,
+        };
+        defer owned.deinit(a);
+        var counts = [4]usize{ 0, 0, 0, 0 };
+        for (owned.annotated) |step| switch (step.base.kind) {
+            .assign, .load => {
+                const delta = step.delta.changes;
+                try std.testing.expectEqual(1, delta.len);
+                try std.testing.expectEqual(step.base.operands[0].reg, delta[0].reg);
+                try std.testing.expectEqual(0, delta[0].before);
+                try std.testing.expectEqual(maskOf(.active), delta[0].after);
+                counts[@intFromBool(step.base.kind == .load)] += 1;
+            },
+            .store => {
+                try std.testing.expectEqual(0, step.delta.changes.len);
+                counts[2] += 1;
+            },
+            .release => {
+                try std.testing.expectEqual(1, step.delta.changes.len);
+                try std.testing.expectEqual(maskOf(.consumed), step.delta.changes[0].after);
+                counts[3] += 1;
+            },
+            else => {},
+        };
+        try std.testing.expectEqual([_]usize{ 3, 3, 3, 3 }, counts);
+        try std.testing.expectEqual(2, counted_values.load(.monotonic));
+    }
+}
+
 test "text dispatch: adjacent initialized integer accesses keep the local exit proof" {
     const a = std.testing.allocator;
     const source =
