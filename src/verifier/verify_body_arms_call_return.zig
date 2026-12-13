@@ -620,3 +620,54 @@ test "text dispatch: both loop branch orders carry one owner through a complete 
         }
     }
 }
+
+test "text dispatch: the two explicit arms discharge separate duties at one checked release" {
+    const a = std.testing.allocator;
+    const header =
+        \\@export route_by_case(express: u8, weight: u64) -> u64:
+        \\    br express -> L_EXPRESS, L_REGULAR
+        \\
+    ;
+    const express =
+        \\L_EXPRESS:
+        \\    parcel = alloc 8
+        \\    jmp L_READY
+        \\
+    ;
+    const regular =
+        \\L_REGULAR:
+        \\    fence seq_cst
+        \\    parcel = alloc 8
+        \\    jmp L_READY
+        \\
+    ;
+    const done =
+        \\L_READY:
+        \\    !parcel
+        \\    return weight
+    ;
+    for ([_][]const u8{ express ++ regular, regular ++ express }) |arms| {
+        const source = try std.mem.concat(a, u8, &.{ header, arms, done });
+        defer a.free(source);
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            counted_values.store(0, .monotonic);
+            const result = try @import("free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+            var owned = switch (result) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer owned.deinit(a);
+            var drops: usize = 0;
+            for (owned.annotated) |step| {
+                if (step.base.kind != .release) continue;
+                try std.testing.expectEqual(1, step.delta.changes.len);
+                try std.testing.expectEqual(maskOf(.consumed), step.delta.changes[0].after);
+                drops += 1;
+            }
+            try std.testing.expectEqual(1, drops);
+            try std.testing.expectEqual(1, counted_values.load(.monotonic));
+        }
+    }
+}

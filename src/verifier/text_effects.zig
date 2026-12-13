@@ -474,6 +474,7 @@ pub const CheckedStore = struct {
 pub const LocalEvidence = struct {
     previous_store: ?CheckedStore = null,
     loop_decl: ?*const sig.FunctionSig = null,
+    alternatives: ?*ledger.Alternatives = null,
     result: ?ResultSite = null,
     argument: ?ArgumentSite = null,
     scope: ?u32 = null,
@@ -539,6 +540,7 @@ pub const LocalEvidence = struct {
 pub const LocalPlan = union(enum) {
     no_resource,
     action: ledger.Action,
+    conditional_release: struct { scope: u32, before: u16, drops: [2]ledger.Alternatives.Drop },
     returned_input: ReturnedInput,
     scalar_call: ScalarPair,
     scalar_unwrap: ScalarPair,
@@ -591,6 +593,14 @@ pub const LocalPlan = union(enum) {
     pub fn commit(self: LocalPlan, evidence: LocalEvidence, state: *ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
         switch (self) {
             .no_resource => if (changes.len != 0) return error.UnexpectedChange,
+            .conditional_release => |p| {
+                const paths = evidence.alternatives orelse return error.MissingProof;
+                if (p.scope != evidence.scope) return error.MissingScope;
+                if (changes.len != 1 or changes[0].reg != paths.at or changes[0].before != p.before or
+                    changes[0].after != maskOf(.consumed)) return error.UnexpectedChange;
+                try expectConsumed(after, paths.at);
+                try paths.confirm(p.drops, state);
+            },
             .returned_input => |input| try input.confirm(evidence.scope, state, after, changes),
             .scalar_call => |pair| try pair.confirm(false, evidence.scope, state, after, changes),
             .scalar_unwrap => |pair| try pair.confirm(true, evidence.scope, state, after, changes),
@@ -675,6 +685,16 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
         },
         .end_or_release => {
             const src = try place(item.operands[0]);
+            if (evidence.alternatives) |paths| {
+                if (src != paths.at) return .{ .needs = why };
+                if (src >= flags.len or flags[src] != 0) return error.MissingProof;
+                try evidence.checkRoot(before, src, 0, null);
+                return .{ .conditional_release = .{
+                    .scope = evidence.scope orelse return error.MissingScope,
+                    .before = before[src],
+                    .drops = try paths.plan(),
+                } };
+            }
             const value = state.current(src) orelse return .{ .needs = why };
             if (value.is_loan) {
                 const parent = try state.directParent(value.ref, evidence.scope);

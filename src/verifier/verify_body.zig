@@ -746,6 +746,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     const operand: returns.ReturnOperand = if (item.kind == .return_) returns.resolveReturn(vb, &item) else .literal;
     const evidence = text_effects.LocalEvidence{
         .loop_decl = if (vb.local_owners.trial != null) &vb.current_sig.? else null,
+        .alternatives = joins.forRelease(),
         .previous_store = previous_store,
         .result = if (operand == .binding and vb.isOrdinaryTextBody())
             text_effects.ResultSite.capture(

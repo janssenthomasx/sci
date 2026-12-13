@@ -209,7 +209,11 @@ pub const Ledger = struct {
     }
 
     fn settle(self: *Ledger, ref: Ref, duty: Duty) !void {
-        const id = try self.owner(ref);
+        self.settleChecked(try self.owner(ref), ref, duty);
+    }
+
+    // No allocation or second decision after all owner checks pass.
+    fn settleChecked(self: *Ledger, id: ResourceId, ref: Ref, duty: Duty) void {
         self.resources.getPtr(id).?.duty = duty;
         self.bindings.getPtr(ref.place).?.* = .spent;
     }
@@ -434,6 +438,50 @@ fn liveCopy(from: *const Ledger) !Ledger {
     return result;
 }
 
+/// Two mutually exclusive ledgers, never one binding for both objects.
+/// This evidence is usable for a common release only, not for an
+/// arbitrary access, move, new loan, result or other successor.
+pub const Alternatives = struct {
+    at: Place,
+    sides: [2]Ledger,
+
+    pub const Drop = struct { ref: Ref, root: ResourceId };
+
+    pub fn deinit(self: *Alternatives) void {
+        for (&self.sides) |*edge| edge.deinit();
+    }
+
+    pub fn plan(self: *const Alternatives) ![2]Drop {
+        const pair = Forward{ .edges = &.{ &self.sides[0], &self.sides[1] } };
+        if (try pair.at(self.at) != .per_path) return error.MissingEvidence;
+        var drops: [2]Drop = undefined;
+        for (&self.sides, &drops) |*edge, *drop| {
+            // These are compact live projections. Neither arm may have
+            // another resource, a loan, a child receipt or a pending duty.
+            if (edge.bindings.count() != 1 or edge.resources.count() != 1) return error.MissingEvidence;
+            const live = edge.current(self.at) orelse return error.MissingBinding;
+            const root = try edge.owner(live.ref);
+            if (edge.localHeap(self.at) != root or edge.receivedAt(self.at) or
+                try edge.directCount(live.ref) != 0) return error.MissingEvidence;
+            drop.* = .{ .ref = live.ref, .root = root };
+        }
+        return drops;
+    }
+
+    pub fn confirm(self: *Alternatives, drops: [2]Drop, projection: *Ledger) !void {
+        // The ordinary projection must still be unknown and empty. It
+        // acquires no token: only the outgoing proof of zero live duties.
+        if (!projection.incomplete or projection.trial != null or projection.session != self.sides[0].session or
+            projection.bindings.count() != 0 or projection.resources.count() != 0) return error.MissingEvidence;
+        const checked = try self.plan();
+        for (checked, drops) |expected, supplied| {
+            if (!expected.ref.same(supplied.ref) or expected.root != supplied.root) return error.StaleBinding;
+        }
+        for (&self.sides, checked) |*edge, drop| edge.settleChecked(drop.root, drop.ref, .released);
+        projection.incomplete = false;
+    }
+};
+
 /// Streaming reduction of explicit predecessors. Equality of the complete
 /// live set is transitive; no edge can silently drop a disputed duty and
 /// the result cannot depend on which predecessor arrived first.
@@ -483,6 +531,32 @@ pub const Incoming = struct {
             count += 1;
         }
         return count == first.resources.count();
+    }
+
+    /// Try the second explicit arm. A non-match leaves ordinary exact
+    /// reduction untouched; a successful move consumes the first snapshot.
+    pub fn takeAlternatives(self: *Incoming, edge: *const Ledger) !?Alternatives {
+        if (self.expected != 2 or self.seen != 1 or self.trial != null) return null;
+        const first = if (self.common) |*h| h else return null;
+        if (first.bindings.count() != 1 or first.resources.count() != 1) return null;
+        const at = switch (first.exit()) {
+            .owed => |ref| ref.place,
+            else => return null,
+        };
+        const pair = Forward{ .edges = &.{ first, edge } };
+        if ((pair.at(at) catch return null) != .per_path) return null;
+        var second = liveCopy(edge) catch |err| switch (err) {
+            error.MissingEvidence => return null,
+            else => return err,
+        };
+        const result = Alternatives{ .at = at, .sides = .{ first.*, second } };
+        _ = result.plan() catch {
+            second.deinit();
+            return null;
+        };
+        self.common = null;
+        self.seen += 1;
+        return result;
     }
 
     /// A single preheader and exactly one backedge. Keep the preheader
@@ -901,4 +975,70 @@ test "text ledger: linear backedges confirm only a complete original projection 
         } else try testing.expect(trial.exit() == .unverified);
         try testing.expect(initial.exit().owed.same(owner));
     }
+}
+
+test "text ledger: alternatives preserve both original roots and settle atomically in either order" {
+    var session: Session = .{};
+    var left = session.start(testing.allocator);
+    defer left.deinit();
+    var right = session.start(testing.allocator);
+    defer right.deinit();
+    _ = try acquire(&left, 7);
+    _ = try acquire(&right, 7);
+    for ([_]bool{ false, true }) |reverse| {
+        const first = if (reverse) &right else &left;
+        const second = if (reverse) &left else &right;
+        var pending = Incoming{ .expected = 2 };
+        defer pending.deinit();
+        try pending.observe(first);
+        var paths = (try pending.takeAlternatives(second)).?;
+        defer paths.deinit();
+        try testing.expect(pending.take(true, false) == null);
+        const drops = try paths.plan();
+        try testing.expect(drops[0].root != drops[1].root);
+        try testing.expectEqual(first.localHeap(7).?, drops[0].root);
+        try testing.expectEqual(second.localHeap(7).?, drops[1].root);
+        var out = session.start(testing.allocator);
+        defer out.deinit();
+        out.restartProjection();
+        try testing.expectError(error.StaleBinding, paths.confirm(.{ drops[0], drops[0] }, &out));
+        try testing.expect(out.exit() == .unverified and out.current(7) == null);
+        for (&paths.sides, drops) |*side, drop| try testing.expect(side.exit().owed.same(drop.ref));
+        try paths.confirm(drops, &out);
+        try out.checkExit();
+        try testing.expect(out.localHeap(7) == null);
+        for (&paths.sides, drops) |*side, drop| {
+            try side.checkExit();
+            try testing.expect(side.resources.get(drop.root).?.duty == .released);
+        }
+        try testing.expectError(error.MissingEvidence, paths.confirm(drops, &out));
+        try testing.expect(first.outstanding() == 1 and second.outstanding() == 1);
+    }
+}
+
+test "text ledger: no conditional drop from a missing edge, exact owner, loan or extra obligation" {
+    var session: Session = .{};
+    var left = session.start(testing.allocator);
+    defer left.deinit();
+    var right = session.start(testing.allocator);
+    defer right.deinit();
+    _ = try acquire(&left, 1);
+    var pending = Incoming{ .expected = 2 };
+    defer pending.deinit();
+    try testing.expect(try pending.takeAlternatives(&left) == null);
+    try pending.observe(&left);
+    try testing.expect(try pending.takeAlternatives(&right) == null);
+    try testing.expect(try pending.takeAlternatives(&left) == null);
+    const owner = try acquire(&right, 1);
+    const loan = try readView(&right, owner, 2);
+    try testing.expect(try pending.takeAlternatives(&right) == null);
+    _ = try right.apply(.{ .end = loan });
+    _ = try acquire(&right, 3);
+    try testing.expect(try pending.takeAlternatives(&right) == null);
+    try testing.expectEqual(2, right.outstanding());
+    // Unsuccessful classification cannot consume or replace the first edge.
+    try pending.observe(&left);
+    var common = pending.take(true, false).?;
+    defer common.deinit();
+    try testing.expectEqual(left.localHeap(1).?, common.localHeap(1).?);
 }

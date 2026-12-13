@@ -49,12 +49,42 @@ const Linear = struct {
     }
 };
 
+/// A single explicit split with distinct targets. Both arms must jump
+/// to the very same join, which contains only a release and value return.
+/// This does not inspect names, allocation sizes or register identities.
+fn releaseJoin(body: []const isa.Instruction) ?u32 {
+    if (body.len < 2 or body[0].kind != .br or body[1].kind != .label) return null;
+    const first = body[1].operands[1].label;
+    const a = body[0].operands[1].label;
+    const b = body[0].operands[3].label;
+    if (a == b or (first != a and first != b)) return null;
+    const next = straight(body[2..]);
+    if (next.len < 2 or next[0].kind != .jmp or next[1].kind != .label) return null;
+    if (next[1].operands[1].label != (if (first == a) b else a)) return null;
+    const join = next[0].operands[1].label;
+    if (join == a or join == b) return null;
+    const suffix = straight(next[2..]);
+    if (suffix.len != 4 or suffix[0].kind != .jmp or suffix[0].operands[1].label != join or
+        suffix[1].kind != .label or suffix[1].operands[1].label != join or
+        suffix[2].kind != .release or suffix[3].kind != .return_) return null;
+    return join;
+}
+
 pub const Blocks = struct {
+    release_join: ?u32 = null,
+    alternatives: ?ledger.Alternatives = null,
+    ready: bool = false,
     linear: ?Linear = null,
     targets: std.AutoHashMapUnmanaged(u32, ledger.Incoming) = .empty,
     next_question: ?effects.ScalarPair = null,
 
+    pub fn forRelease(self: *Blocks) ?*ledger.Alternatives {
+        if (!self.ready) return null;
+        return &self.alternatives.?;
+    }
+
     pub fn deinit(self: *Blocks, allocator: std.mem.Allocator) void {
+        if (self.alternatives) |*paths| paths.deinit();
         var it = self.targets.valueIterator();
         while (it.next()) |pending| pending.deinit();
         self.targets.deinit(allocator);
@@ -95,6 +125,11 @@ pub const Blocks = struct {
                     self.linear = loop;
             }
         }
+        if (self.targets.count() == 3 and !decl.return_fallible and decl.return_nominal == null and
+            (decl.return_cap orelse .by_value) == .by_value and @import("../common/signature.zig").isScalarPrimType(decl.return_ty))
+        {
+            self.release_join = releaseJoin(body[0..count]);
+        }
         // A fresh scalar-input body starts with no incoming duties, even
         // on a straight-line path with no label between entry and return.
         vb.local_owners.incomplete = false;
@@ -104,13 +139,14 @@ pub const Blocks = struct {
     /// Preserve straight-line checking even when another proof is needed;
     /// the projection can then prove neither a join nor a complete exit.
     pub fn step(self: *Blocks, vb: *Context, item: *const isa.Instruction, plan: effects.LocalPlan) !void {
+        self.ready = false;
         if (vb.local_owners.incomplete) return;
         switch (plan) {
             .action => |a| switch (a) {
                 .acquire, .move, .release, .lend, .end => return,
                 .handoff => return invalidate(vb),
             },
-            .no_resource, .returned_input, .scalar_call, .scalar_unwrap => return,
+            .no_resource, .returned_input, .scalar_call, .scalar_unwrap, .conditional_release => return,
             .boundary => return invalidate(vb),
             .needs => |why| switch (why) {
                 .jump => {},
@@ -138,7 +174,14 @@ pub const Blocks = struct {
             if (vb.backedge_labels.contains(target) and
                 (self.linear == null or self.linear.?.head != target or item.kind != .jmp)) continue;
             const typed = vb.labels.getPtr(target) orelse continue;
-            if (agrees(vb, &vb.local_owners, typed)) try pending.observe(&vb.local_owners);
+            if (!agrees(vb, &vb.local_owners, typed)) continue;
+            if (target == self.release_join and item.kind == .jmp and self.alternatives == null) {
+                if (try pending.takeAlternatives(&vb.local_owners)) |paths| {
+                    self.alternatives = paths;
+                    continue;
+                }
+            }
+            try pending.observe(&vb.local_owners);
         }
     }
 
@@ -166,6 +209,16 @@ pub const Blocks = struct {
         const removed = self.targets.fetchRemove(target) orelse return;
         var pending = removed.value;
         defer pending.deinit();
+        if (target == self.release_join) {
+            if (self.alternatives) |*paths| {
+                if (!terminated or vb.backedge_labels.contains(target) or pending.seen != 2 or pending.expected != 2) return;
+                for (&paths.sides) |*edge| if (!agrees(vb, edge, typed)) return;
+                // The local projection stays empty and incomplete until
+                // the next typed release has discharged both alternatives.
+                self.ready = true;
+                return;
+            }
+        }
         var common = pending.take(terminated, vb.backedge_labels.contains(target)) orelse return;
         if (!agrees(vb, &common, typed)) {
             common.deinit();
