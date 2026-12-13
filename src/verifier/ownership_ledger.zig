@@ -1,0 +1,475 @@
+//! Phase 1 of the ordinary-text ownership gate. Pure verifier state, not a
+//! backend annotation, cache record or fallback verdict. Event operands are
+//! already resolved. No text route is switched to this ledger in phase 1.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const Place = u32; // Resolved local place, not an object identity.
+pub const ResourceId = enum(u64) { _ };
+const Generation = enum(u64) { _ };
+const LoanId = enum(u64) { _ };
+pub const Origin = enum { heap, owned_parameter };
+pub const Recipient = enum { caller, callee, container };
+pub const Access = enum { shared, exclusive };
+
+/// One stable issuer per verification domain, shared by every fork, never
+/// rolled back with a branch. Tokens are comparable only in that domain.
+/// The issuer pointer guards the namespace; it is NOT an allocation address.
+pub const Session = struct {
+    serial: u64 = 0,
+
+    fn issue(self: *Session, comptime T: type) !T {
+        self.serial = std.math.add(u64, self.serial, 1) catch return error.IdentityExhausted;
+        return @fromBackingInt(@intCast(self.serial));
+    }
+
+    pub fn start(self: *Session, allocator: Allocator) Ledger {
+        return .{ .session = self, .allocator = allocator };
+    }
+};
+
+/// Resolved references expire on reassignment, even to the original slot.
+pub const Ref = struct {
+    domain: *const Session,
+    place: Place,
+    generation: Generation,
+
+    fn same(self: Ref, rhs: Ref) bool {
+        return self.domain == rhs.domain and self.place == rhs.place and self.generation == rhs.generation;
+    }
+};
+
+pub const Duty = union(enum) {
+    local: Ref,
+    handed: Recipient,
+    released,
+};
+
+const Resource = struct {
+    origin: Origin,
+    duty: Duty,
+    loans: u32 = 0,
+    exclusive: bool = false,
+    // Distinguish two equally sized sets of outstanding loans conservatively.
+    // Zero loans is canonical irrespective of completed local borrows.
+    revision: ?LoanId = null,
+};
+
+const Loan = struct {
+    id: LoanId,
+    parent: Ref,
+    access: Access,
+    scope: u32,
+};
+
+const Binding = struct {
+    ref: Ref,
+    root: ResourceId,
+    loan: ?Loan = null,
+    children: u32 = 0,
+};
+
+const Cell = union(enum) { spent, live: Binding };
+
+/// The only state-changing actions. A handoff needs a verified recipient;
+/// an owner release and a loan end have different preconditions and effects.
+/// Unknown proof is not an untracked value. Caller-only aliases cannot mint
+/// new resources here: they need a verified origin contract at the boundary.
+pub const Action = union(enum) {
+    acquire: struct { at: Place, origin: ?Origin },
+    move: struct { from: Ref, to: Place },
+    handoff: struct { from: Ref, recipient: ?Recipient },
+    release: Ref,
+    lend: struct { from: Ref, to: Place, access: Access, scope: ?u32 },
+    end: Ref,
+};
+
+pub const Ledger = struct {
+    session: *Session,
+    allocator: Allocator,
+    bindings: std.AutoHashMapUnmanaged(Place, Cell) = .empty,
+    resources: std.AutoHashMapUnmanaged(ResourceId, Resource) = .empty,
+
+    pub fn deinit(self: *Ledger) void {
+        self.bindings.deinit(self.allocator);
+        self.resources.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Fork only the facts, not the token supply. This state operation does
+    /// not prescribe how the sparse text verifier stores its edge deltas.
+    pub fn fork(self: *const Ledger) !Ledger {
+        var result = self.session.start(self.allocator);
+        errdefer result.deinit();
+        result.bindings = try self.bindings.clone(self.allocator);
+        result.resources = try self.resources.clone(self.allocator);
+        return result;
+    }
+
+    fn binding(self: *const Ledger, ref: Ref) !Binding {
+        const cell = self.bindings.get(ref.place) orelse return error.MissingBinding;
+        if (cell != .live or !cell.live.ref.same(ref)) return error.StaleBinding;
+        return cell.live;
+    }
+
+    fn owner(self: *const Ledger, ref: Ref) !ResourceId {
+        const b = try self.binding(ref);
+        if (b.loan != null) return error.NotOwner;
+        const r = self.resources.get(b.root) orelse return error.MissingOrigin;
+        if (r.duty != .local or !r.duty.local.same(ref)) return error.NotOwner;
+        if (r.loans != 0) return error.BorrowConflict;
+        return b.root;
+    }
+
+    fn reserve(self: *Ledger, at: Place) !Ref {
+        if (self.bindings.get(at)) |cell| {
+            if (cell == .live) return error.Occupied;
+        } else try self.bindings.ensureUnusedCapacity(self.allocator, 1);
+        return .{ .domain = self.session, .place = at, .generation = try self.session.issue(Generation) };
+    }
+
+    fn settle(self: *Ledger, ref: Ref, duty: Duty) !void {
+        const id = try self.owner(ref);
+        self.resources.getPtr(id).?.duty = duty;
+        self.bindings.getPtr(ref.place).?.* = .spent;
+    }
+
+    /// Validate both ends and reserve capacity before changing any facts.
+    /// Token serials can have gaps; no token is recycled on a refusal.
+    pub fn apply(self: *Ledger, action: Action) !?Ref {
+        switch (action) {
+            .acquire => |a| {
+                const origin = a.origin orelse return error.MissingOrigin;
+                const ref = try self.reserve(a.at);
+                try self.resources.ensureUnusedCapacity(self.allocator, 1);
+                const id = try self.session.issue(ResourceId);
+                self.resources.putAssumeCapacityNoClobber(id, .{ .origin = origin, .duty = .{ .local = ref } });
+                self.bindings.putAssumeCapacity(a.at, .{ .live = .{ .ref = ref, .root = id } });
+                return ref;
+            },
+            .move => |m| {
+                const id = try self.owner(m.from);
+                const ref = try self.reserve(m.to);
+                self.bindings.putAssumeCapacity(m.to, .{ .live = .{ .ref = ref, .root = id } });
+                self.resources.getPtr(id).?.duty = .{ .local = ref };
+                self.bindings.getPtr(m.from.place).?.* = .spent;
+                return ref;
+            },
+            .handoff => |h| {
+                const to = h.recipient orelse return error.MissingRecipient;
+                try self.settle(h.from, .{ .handed = to });
+            },
+            .release => |ref| try self.settle(ref, .released),
+            .lend => |l| {
+                const scope = l.scope orelse return error.MissingScope;
+                const src = try self.binding(l.from);
+                const r = self.resources.getPtr(src.root) orelse return error.MissingOrigin;
+                if (r.duty != .local) return error.MissingOrigin;
+                if (r.exclusive or (r.loans != 0 and l.access == .exclusive)) return error.BorrowConflict;
+                if (src.loan) |parent| {
+                    // Only the known same-scope shared reborrow is justified here.
+                    if (parent.scope != scope) return error.MissingScope;
+                    if (parent.access != .shared or l.access != .shared) return error.BorrowConflict;
+                } else if (!r.duty.local.same(l.from)) return error.NotOwner;
+                const count = std.math.add(u32, r.loans, 1) catch return error.LoanLimit;
+                const ref = try self.reserve(l.to);
+                const id = try self.session.issue(LoanId);
+                const loan = Loan{ .id = id, .parent = l.from, .access = l.access, .scope = scope };
+                self.bindings.putAssumeCapacity(l.to, .{ .live = .{ .ref = ref, .root = src.root, .loan = loan } });
+                self.bindings.getPtr(l.from.place).?.live.children += 1;
+                r.loans = count;
+                r.exclusive = l.access == .exclusive;
+                r.revision = id;
+                return ref;
+            },
+            .end => |ref| {
+                const b = try self.binding(ref);
+                const loan = b.loan orelse return error.NotLoan;
+                if (b.children != 0) return error.BorrowConflict;
+                const parent = try self.binding(loan.parent);
+                const r = self.resources.getPtr(b.root) orelse return error.MissingOrigin;
+                if (parent.root != b.root or parent.children == 0 or r.loans == 0) return error.MissingOrigin;
+                const revision = if (r.loans == 1) null else try self.session.issue(LoanId);
+                self.bindings.getPtr(loan.parent.place).?.live.children -= 1;
+                self.bindings.getPtr(ref.place).?.* = .spent;
+                r.loans -= 1;
+                r.revision = revision;
+                r.exclusive = false;
+            },
+        }
+        return null;
+    }
+
+    /// Count the duties, not bindings. A loan is never an extra release.
+    pub fn outstanding(self: *const Ledger) usize {
+        var it = self.resources.valueIterator();
+        var count: usize = 0;
+        while (it.next()) |r| {
+            if (r.duty == .local) count += 1;
+        }
+        return count;
+    }
+
+    pub fn checkExit(self: *const Ledger) !void {
+        if (self.outstanding() != 0) return error.UnsettledDuty;
+    }
+};
+
+/// This is a view over *all* incoming ledgers, not the first snapshot with
+/// masks intersected. Null entries mean a predecessor has not been proved.
+/// Each predecessor retains its own outstanding duties, even on refusal.
+pub const Forward = struct {
+    edges: []const ?*const Ledger,
+
+    pub const Result = union(enum) {
+        no_rights,
+        exact: Ref, // identical binding, origin and live loan evidence
+        per_path, // exactly one unlocked owner per edge; no common token
+    };
+    pub const Failure = error{ PartialOwner, PhiConflict, MissingEvidence };
+
+    pub fn at(self: Forward, place: Place) Failure!Result {
+        if (self.edges.len == 0) return error.MissingEvidence;
+        const first = self.edges[0] orelse return error.MissingEvidence;
+        var example: ?Binding = null;
+        var revision: ?LoanId = null;
+        var origin: ?Origin = null;
+        var identical = true;
+        var different_roots = false;
+        var locked = false;
+        var absent = false;
+        var spent = false;
+        var held = false;
+        var viewed = false;
+        for (self.edges) |edge| {
+            const state = edge orelse return error.MissingEvidence;
+            if (state.session != first.session) return error.MissingEvidence;
+            const cell = state.bindings.get(place) orelse {
+                absent = true;
+                continue;
+            };
+            if (cell == .spent) {
+                spent = true;
+                continue;
+            }
+            const b = cell.live;
+            const r = state.resources.get(b.root) orelse return error.MissingEvidence;
+            if (r.duty != .local) return error.MissingEvidence;
+            if (b.loan != null) viewed = true else held = true;
+            locked = locked or r.loans != 0;
+            if (example) |e| {
+                // A declaration, the number of loans, or even the resource
+                // alone cannot prove the same current binding and loan set.
+                const loan_id = if (b.loan) |l| l.id else null;
+                const prior_id = if (e.loan) |l| l.id else null;
+                identical = identical and e.root == b.root and origin == r.origin and
+                    e.ref.same(b.ref) and loan_id == prior_id and r.revision == revision;
+                different_roots = different_roots or b.root != e.root;
+            } else {
+                example = b;
+                revision = r.revision;
+                origin = r.origin;
+            }
+        }
+        // Reduce only after visiting every edge, with fixed precedence.
+        if (held and (spent or viewed)) return error.PhiConflict;
+        if (held and absent) return error.PartialOwner;
+        if (viewed and (absent or spent)) return error.MissingEvidence;
+        const binding = example orelse return .no_rights;
+        if (identical) return .{ .exact = binding.ref };
+        if (held and different_roots and !locked) return .per_path;
+        return error.MissingEvidence;
+    }
+};
+
+/// Linear invariant: a carried value must have the same binding and live
+/// loan evidence in both directions. Local resources acquired and settled
+/// within an iteration do not contribute. No fixed point or address guess.
+pub fn checkBackedge(head: *const Ledger, tail: *const Ledger) !void {
+    if (head.session != tail.session) return error.UnprovedLoop;
+    const states = [_]?*const Ledger{ head, tail };
+    const view = Forward{ .edges = &states };
+    for ([_]*const Ledger{ head, tail }) |state| {
+        var it = state.bindings.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* != .live) continue;
+            const proof = view.at(entry.key_ptr.*) catch return error.UnprovedLoop;
+            if (proof != .exact) return error.UnprovedLoop;
+        }
+    }
+}
+
+const testing = std.testing;
+
+fn acquire(state: *Ledger, at: Place) !Ref {
+    return (try state.apply(.{ .acquire = .{ .at = at, .origin = .heap } })).?;
+}
+
+fn readView(state: *Ledger, source: Ref, at: Place) !Ref {
+    return (try state.apply(.{ .lend = .{ .from = source, .to = at, .access = .shared, .scope = 1 } })).?;
+}
+
+test "text ledger: U1 fresh acquisition and local handoff do not identify a resource by place" {
+    var session: Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    try testing.expectError(error.MissingOrigin, state.apply(.{ .acquire = .{ .at = 0, .origin = null } }));
+    const first = try acquire(&state, 0);
+    const resource = try state.owner(first);
+    const moved = (try state.apply(.{ .move = .{ .from = first, .to = 1 } })).?;
+    const second = try acquire(&state, 0);
+    try testing.expectEqual(resource, try state.owner(moved));
+    try testing.expect(resource != try state.owner(second));
+    try testing.expectError(error.StaleBinding, state.owner(first));
+    try testing.expectEqual(2, state.outstanding());
+    _ = try state.apply(.{ .release = moved });
+    try testing.expectError(error.UnsettledDuty, state.checkExit());
+    _ = try state.apply(.{ .release = second });
+    try state.checkExit();
+}
+
+test "text ledger: U2 receiver proof precedes a whole move and handoff is not release" {
+    var session: Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const a = (try state.apply(.{ .acquire = .{ .at = 2, .origin = .owned_parameter } })).?;
+    const b = try acquire(&state, 7);
+    const id = try state.owner(a);
+    try testing.expectError(error.Occupied, state.apply(.{ .move = .{ .from = a, .to = 7 } }));
+    try testing.expectError(error.MissingRecipient, state.apply(.{ .handoff = .{ .from = a, .recipient = null } }));
+    try testing.expectEqual(2, state.outstanding());
+    try testing.expectEqual(id, try state.owner(a));
+    _ = try state.apply(.{ .release = b });
+    const next = (try state.apply(.{ .move = .{ .from = a, .to = 7 } })).?;
+    _ = try state.apply(.{ .handoff = .{ .from = next, .recipient = .caller } });
+    const r = state.resources.get(id).?;
+    try testing.expectEqual(Origin.owned_parameter, r.origin);
+    try testing.expectEqual(Recipient.caller, r.duty.handed);
+    try state.checkExit();
+}
+
+test "text ledger: U3 sibling and nested loans preserve one owner's duty" {
+    var session: Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const item = try acquire(&state, 0);
+    const id = try state.owner(item);
+    const a = try readView(&state, item, 1);
+    const b = try readView(&state, item, 2);
+    const child = try readView(&state, a, 3);
+    try testing.expectEqual(id, (try state.binding(child)).root);
+    try testing.expectEqual(1, state.outstanding());
+    try testing.expectError(error.BorrowConflict, state.apply(.{ .end = a }));
+    try testing.expectError(error.NotOwner, state.owner(child));
+    try testing.expectError(error.BorrowConflict, state.owner(item));
+    _ = try state.apply(.{ .end = child });
+    _ = try state.apply(.{ .end = a });
+    try testing.expectError(error.BorrowConflict, state.owner(item));
+    _ = try state.apply(.{ .end = b });
+    try testing.expectEqual(id, try state.owner(item));
+    _ = try state.apply(.{ .release = item });
+    try state.checkExit();
+}
+
+test "text ledger: U3 exclusive access and scope require separate evidence" {
+    var session: Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const item = try acquire(&state, 0);
+    const exclusive = Action{ .lend = .{ .from = item, .to = 2, .access = .exclusive, .scope = 1 } };
+    try testing.expectError(error.MissingScope, state.apply(.{ .lend = .{ .from = item, .to = 1, .access = .shared, .scope = null } }));
+    const view = try readView(&state, item, 1);
+    try testing.expectError(error.BorrowConflict, state.apply(exclusive));
+    _ = try state.apply(.{ .end = view });
+    const write = (try state.apply(exclusive)).?;
+    try testing.expectError(error.BorrowConflict, readView(&state, item, 1));
+    _ = try state.apply(.{ .end = write });
+    _ = try state.apply(.{ .release = item });
+    try state.checkExit();
+}
+
+fn expectJoin(expected: Forward.Failure!Forward.Result, inputs: [3]?*const Ledger) !void {
+    for ([_][3]u8{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } }) |order| {
+        const edges = [_]?*const Ledger{ inputs[order[0]], inputs[order[1]], inputs[order[2]] };
+        const result = (Forward{ .edges = &edges }).at(0);
+        if (expected) |wanted| {
+            const proof = try result;
+            try testing.expectEqual(std.meta.activeTag(wanted), std.meta.activeTag(proof));
+            if (wanted == .exact) try testing.expect(wanted.exact.same(proof.exact));
+        } else |failure| try testing.expectError(failure, result);
+    }
+}
+
+test "text ledger: U4 meet is order-independent and never fabricates a joint owner" {
+    var session: Session = .{};
+    var empty = session.start(testing.allocator);
+    defer empty.deinit();
+    var a = try empty.fork();
+    defer a.deinit();
+    var b = try empty.fork();
+    defer b.deinit();
+    const first = try acquire(&a, 0);
+    const second = try acquire(&b, 0);
+    var held = try a.fork();
+    defer held.deinit();
+    try expectJoin(.{ .exact = first }, .{ &a, &held, &a });
+    try expectJoin(.per_path, .{ &a, &b, &held });
+    try testing.expect(try a.owner(first) != try b.owner(second));
+    try expectJoin(error.PartialOwner, .{ &a, &empty, &b });
+    try expectJoin(error.MissingEvidence, .{ &a, &held, null });
+    _ = try a.apply(.{ .release = first });
+    try expectJoin(error.PhiConflict, .{ &a, &empty, &held });
+    try testing.expectError(error.UnsettledDuty, held.checkExit());
+    _ = try b.apply(.{ .handoff = .{ .from = second, .recipient = .callee } });
+    try expectJoin(.no_rights, .{ &a, &b, &empty });
+    _ = try held.apply(.{ .release = first });
+    try held.checkExit();
+}
+
+test "text ledger: U4 identical counts alone do not prove matching live loans or domains" {
+    var session: Session = .{};
+    var a = session.start(testing.allocator);
+    defer a.deinit();
+    const item = try acquire(&a, 0);
+    var b = try a.fork();
+    defer b.deinit();
+    const left = try readView(&a, item, 1);
+    const right = try readView(&b, item, 1);
+    try expectJoin(error.MissingEvidence, .{ &a, &b, &a });
+    _ = try a.apply(.{ .end = left });
+    _ = try b.apply(.{ .end = right });
+    try expectJoin(.{ .exact = item }, .{ &a, &b, &a });
+    var other: Session = .{};
+    var c = other.start(testing.allocator);
+    defer c.deinit();
+    const third = try acquire(&c, 0);
+    try expectJoin(error.MissingEvidence, .{ &a, &b, &c });
+    try testing.expectError(error.StaleBinding, c.owner(item));
+    _ = try c.apply(.{ .release = third });
+    _ = try a.apply(.{ .release = item });
+    _ = try b.apply(.{ .release = item });
+}
+
+test "text ledger: U5 only an exact loop invariant carries rights and per-iteration duties must settle" {
+    var session: Session = .{};
+    var head = session.start(testing.allocator);
+    defer head.deinit();
+    const carried = try acquire(&head, 0);
+    var tail = try head.fork();
+    defer tail.deinit();
+    const local = try acquire(&tail, 1);
+    try testing.expectError(error.UnprovedLoop, checkBackedge(&head, &tail));
+    const view = try readView(&tail, local, 2);
+    _ = try tail.apply(.{ .end = view });
+    _ = try tail.apply(.{ .release = local });
+    try checkBackedge(&head, &tail);
+    var taken = try tail.fork();
+    defer taken.deinit();
+    _ = try taken.apply(.{ .handoff = .{ .from = carried, .recipient = .caller } });
+    try taken.checkExit();
+    _ = try tail.apply(.{ .release = carried });
+    const next = try acquire(&tail, 0);
+    try testing.expectError(error.UnprovedLoop, checkBackedge(&head, &tail));
+    _ = try tail.apply(.{ .release = next });
+    _ = try head.apply(.{ .release = carried });
+}

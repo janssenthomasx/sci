@@ -166,3 +166,7 @@ test "text release: ending local views, retiring owners and leaving scalars alon
         try std.testing.expectEqual(expected.len, seen);
     }
 }
+
+test {
+    _ = @import("verifier/ownership_ledger.zig");
+}
