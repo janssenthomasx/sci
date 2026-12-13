@@ -20,6 +20,7 @@ const ConstVTable = @import("reg_state_change.zig").ConstVTable;
 const FunctionRegScope = @import("reg_state_change.zig").FunctionRegScope;
 const InteriorContext = @import("reg_state_change.zig").InteriorContext;
 const LabelSnapshot = @import("reg_state_change.zig").LabelSnapshot;
+const LabelStateChange = @import("reg_state_change.zig").LabelStateChange;
 const RegStateChange = @import("reg_state_change.zig").RegStateChange;
 const RegStateDelta = @import("reg_state_change.zig").RegStateDelta;
 const SaxValidationContext = @import("reg_state_change.zig").SaxValidationContext;
@@ -353,6 +354,54 @@ const CallerBorrow = enum {
     }
 };
 
+// A snapshot records more than the state mask: taking a read borrow
+// of a caller's view updates the lock count without changing that mask.
+// Compare only a known, live formal view against another such view.
+// Locals, ended views, scalar formals and unknown origins retain the
+// existing join rules. No incoming edge contributes proof to another.
+fn formalViewProof(decl: *const sig.FunctionSig, view: LabelStateChange) ?bool {
+    if (decl.kind != .normal or decl.is_ffi_wrapper) return null;
+    if (decl.params.len != decl.param_ids.len) return null;
+    const live = maskOf(.active) | maskOf(.borrow_view);
+    const mask = view.state orelse return null;
+    if ((mask & live) != live or ((view.flags orelse 0) & ~regFlagBranchCondition) != 0) return null;
+    const origin = view.origins orelse return null;
+    for ([_]u32{ view.reg, origin }) |slot| {
+        if (slot >= decl.params.len or slot >= decl.reg_ids.len or decl.param_ids[slot] != decl.reg_ids[slot]) return null;
+        const param = decl.params[slot];
+        if (param.cap != .borrow or (param.nominal == null and sig.isScalarPrimType(param.ty))) return null;
+    }
+    return CallerBorrow.classify(true, decl, view.reg, mask, origin, view.locks orelse 0, view.interior_first_child) == .original;
+}
+
+fn formalViewConflict(decl: *const sig.FunctionSig, saved: LabelStateChange, incoming: LabelStateChange) bool {
+    if (saved.reg != incoming.reg) return false;
+    const first = formalViewProof(decl, saved) orelse return false;
+    const other = formalViewProof(decl, incoming) orelse return false;
+    return first != other;
+}
+
+/// Called only after the usual label-state compatibility check succeeds.
+/// Do not mutate the saved snapshot or choose a proof by predecessor order.
+pub fn checkCallerBorrowJoin(vb: *const VerifyBodyCtx, item: inst.Instruction, entry: *const LabelSnapshot) ?VerifyBodyResult {
+    if (!vb.metadata.text_borrow_params or vb.current_is_ffi_wrapper) return null;
+    const decl = if (vb.current_sig) |*d| d else return null;
+    if (decl.kind != .normal or decl.params.len == 0) return null;
+    for (entry.changes) |change| {
+        const idx = change.reg;
+        if (idx >= decl.params.len or idx >= vb.state.len or decl.params[idx].cap != .borrow) continue;
+        if (formalViewConflict(decl, change, .{
+            .reg = idx,
+            .state = vb.state[idx],
+            .origins = vb.origins[idx],
+            .locks = vb.locks[idx],
+            .flags = vb.flags[idx],
+            .interior_first_child = vb.interior_first_child[idx],
+        })) return trapReport(.phi_state_conflict, item, vb.current_function_text, false, decl.params[idx].name, null, null, "incoming paths disagree on the original caller borrow", "keep the same caller view and end any extra borrows before joining");
+    }
+    return null;
+}
+
 pub const ExitKind = enum { ordinary, early };
 
 /// Use the same live register, declaration, lock count and child links
@@ -465,4 +514,61 @@ test "text try: only the declared caller borrow in its entry state qualifies" {
     try expect(check(true, &decl, 0, seeded, 0, 1, null) == .outstanding);
     params[0].cap = .by_value;
     try expect(check(true, &decl, 0, seeded, 0, 1, null) == .outstanding);
+}
+
+test "text try: both incoming known formal views must agree on original status" {
+    const expect = std.testing.expect;
+    const catalog = sig.ParamSpec{ .name = "catalog", .ty = .i32, .nominal = "Catalog", .cap = .borrow };
+    var params = [_]sig.ParamSpec{ catalog, catalog };
+    params[1].name = "second";
+    var decl: sig.FunctionSig = .{
+        .id = 0,
+        .name = "quote",
+        .kind = .normal,
+        .params = &params,
+        .return_cap = null,
+        .return_ty = .i64,
+        .entry_inst_idx = 0,
+        .is_ffi_wrapper = false,
+        .param_ids = &.{ 11, 12 },
+        .reg_ids = &.{ 11, 12, 25 },
+    };
+    const original = LabelStateChange{
+        .reg = 0,
+        .state = maskOf(.active) | maskOf(.locked_read) | maskOf(.borrow_view),
+        .origins = 0,
+        .locks = 1,
+    };
+    var second = original;
+    second.origins = 1;
+    var nested = original;
+    nested.locks = 2;
+    var child = original;
+    child.interior_first_child = 2;
+    for ([_]LabelStateChange{ second, nested, child }) |other| {
+        try expect(formalViewConflict(&decl, original, other));
+        try expect(formalViewConflict(&decl, other, original));
+        try expect(!formalViewConflict(&decl, other, other));
+    }
+    try expect(!formalViewConflict(&decl, original, original));
+    var branch = original;
+    branch.flags = regFlagBranchCondition;
+    try expect(!formalViewConflict(&decl, branch, original));
+    // This predicate does not decide the generic join.
+    var local = original;
+    local.origins = 2;
+    try expect(formalViewProof(&decl, local) == null);
+    local.origins = null;
+    try expect(formalViewProof(&decl, local) == null);
+    local.reg = 2;
+    local.origins = 0;
+    try expect(formalViewProof(&decl, local) == null);
+    var ended = original;
+    ended.state = maskOf(.consumed);
+    try expect(formalViewProof(&decl, ended) == null);
+    params[0].nominal = null;
+    try expect(formalViewProof(&decl, original) == null);
+    params[0] = catalog;
+    decl.param_ids = &.{ 12, 11 };
+    try expect(formalViewProof(&decl, original) == null);
 }

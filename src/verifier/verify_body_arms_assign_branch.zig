@@ -4,6 +4,7 @@ const classifier = @import("../flattener/line_classifier.zig");
 const VerifyBodyResult = @import("reg_state_change.zig").VerifyBodyResult;
 const assignValue = @import("collect_metadata.zig").assignValue;
 const captureLabelSnapshot = @import("const_trap.zig").captureLabelSnapshot;
+const checkCallerBorrowJoin = @import("clear_borrow_ctx.zig").checkCallerBorrowJoin;
 const clearBorrow = @import("clear_borrow_ctx.zig").clearBorrow;
 const clearInteriorNode = @import("snapshot_merge_state_in_scope.zig").clearInteriorNode;
 const constTrap = @import("const_trap.zig").constTrap;
@@ -200,6 +201,7 @@ pub fn armJmp(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier
                 return phiStateConflictReport(item, vb.current_function_text, vb.current_is_ffi_wrapper, target, vb.last_seen_label, mismatch, &vb.metadata.symbols);
             }
         }
+        if (checkCallerBorrowJoin(vb, item, entry)) |tr| return tr;
     } else {
         var snapshot = captureLabelSnapshot(vb.allocator, vb.state, vb.origins, vb.locks, vb.flags, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, vb.interior_root, vb.interior_offset, vb.interior_offset_known, vb.alloc_size, vb.alloc_size_known) catch {
             return trapReport(.arena_oom, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "unable to record label state", null);
@@ -235,6 +237,7 @@ pub fn armBr(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.
                     return phiStateConflictReport(item, vb.current_function_text, vb.current_is_ffi_wrapper, target, vb.last_seen_label, mismatch, &vb.metadata.symbols);
                 }
             }
+            if (checkCallerBorrowJoin(vb, item, entry)) |tr| return tr;
         } else {
             var snapshot = captureLabelSnapshot(vb.allocator, vb.state, vb.origins, vb.locks, vb.flags, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, vb.interior_root, vb.interior_offset, vb.interior_offset_known, vb.alloc_size, vb.alloc_size_known) catch {
                 return trapReport(.arena_oom, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "unable to record label state", null);
@@ -275,6 +278,7 @@ pub fn armBrNull(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
                     return phiStateConflictReport(item, vb.current_function_text, vb.current_is_ffi_wrapper, target, vb.last_seen_label, mismatch, &vb.metadata.symbols);
                 }
             }
+            if (checkCallerBorrowJoin(vb, item, entry)) |tr| return tr;
         } else {
             var snapshot = captureLabelSnapshot(vb.allocator, vb.state, vb.origins, vb.locks, vb.flags, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, vb.interior_root, vb.interior_offset, vb.interior_offset_known, vb.alloc_size, vb.alloc_size_known) catch {
                 return trapReport(.arena_oom, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "unable to record label state", null);
