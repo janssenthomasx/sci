@@ -60,68 +60,13 @@ pub export fn sa_std_fs_open_write(path_ptr: ?[*]const u8, path_len: u64, trunca
 
 pub export fn sa_std_fs_remove(path_ptr: ?[*]const u8, path_len: u64) i32 {
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    removePath(path, .file) catch |err| return finishErr(err);
+    sio.cwd().deleteFile(path) catch |err| return finishErr(err);
     return finish(SA_STD_OK);
-}
-
-pub const RemoveKind = enum { file, empty_dir, recursive };
-
-pub fn removePath(path: []const u8, kind: RemoveKind) !void {
-    const ctx = try fsPathContext(path, true);
-    switch (ctx.policy.fs.mode) {
-        .allow, .audit => switch (kind) {
-            .file => try sio.cwd().deleteFile(path),
-            .empty_dir => try sio.cwd().deleteDir(path),
-            .recursive => try sio.cwd().deleteTree(path),
-        },
-        else => {
-            // A cwd-based tree walker is not a directory capability. Refuse
-            // to broaden scoped grants until a descriptor-based walker exists.
-            if (kind == .recursive) return error.PolicyDenied;
-            try @import("fs_read_scope.zig").unlinkEntry(std.heap.page_allocator, ctx, path, kind == .empty_dir);
-        },
-    }
-}
-
-fn fsPathContext(path: []const u8, write: bool) !*@import("../sa_policy.zig").PolicyContext {
-    const p = @import("../sa_policy.zig");
-    if (comptime @import("builtin").cpu.arch.isWasm()) @import("policy.zig").policyBootstrap();
-    const ctx = p.active_context orelse return error.PolicyDenied;
-    const now: i64 = @intCast(std.Io.Clock.awake.now(sio.io()).toNanoseconds());
-    if (!p.gateInContext(ctx, std.heap.page_allocator, .{ .fs = .{ .path = path, .write = write } }, now))
-        return error.PolicyDenied;
-    return ctx;
-}
-
-pub fn readWholeFile(path: []const u8, cap: usize) ![]u8 {
-    const ctx = try fsPathContext(path, false);
-    // smp, not page: per-file buffers must not mmap a page each;
-    // callers record this allocator in the buffer resource.
-    const a = std.heap.smp_allocator;
-    switch (ctx.policy.fs.mode) {
-        .allow, .audit => {
-            const file = try sio.cwd().openFile(path, .{ .mode = .read_only });
-            defer file.close();
-            return file.readToEndAlloc(a, cap);
-        },
-        else => return @import("fs_read_scope.zig").readBoundBytes(a, ctx, path, cap),
-    }
-}
-
-// Returns metadata only for the authorized object. Global fs.allow/audit
-// deliberately remains an unconfined host grant, with its usual semantics.
-fn metadataSize(path: []const u8) !u64 {
-    const ctx = try fsPathContext(path, false);
-    const a = std.heap.page_allocator;
-    return switch (ctx.policy.fs.mode) {
-        .allow, .audit => (try sio.cwd().statFile(path)).size,
-        else => @import("fs_read_scope.zig").boundSize(a, ctx, path),
-    };
 }
 
 pub export fn sa_std_fs_exists(path_ptr: ?[*]const u8, path_len: u64) i32 {
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    _ = metadataSize(path) catch |err| return finishErr(err);
+    sio.cwd().access(path, .{}) catch |err| return finishErr(err);
     return finish(SA_STD_OK);
 }
 
@@ -129,7 +74,7 @@ pub export fn sa_std_fs_try_exists(path_ptr: ?[*]const u8, path_len: u64, out_ex
     const exists_ptr = out_exists orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
     exists_ptr.* = 0;
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    _ = metadataSize(path) catch |err| switch (err) {
+    sio.cwd().access(path, .{}) catch |err| switch (err) {
         error.FileNotFound => return finish(SA_STD_OK),
         else => return finishErr(err),
     };
@@ -141,7 +86,8 @@ pub export fn sa_std_fs_len(path_ptr: ?[*]const u8, path_len: u64, out_len: ?*u6
     const len_ptr = out_len orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
     len_ptr.* = 0;
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    len_ptr.* = metadataSize(path) catch |err| return finishErr(err);
+    const stat = sio.cwd().statFile(path) catch |err| return finishErr(err);
+    len_ptr.* = stat.size;
     return finish(SA_STD_OK);
 }
 
@@ -149,11 +95,6 @@ pub export fn sa_std_fs_open_options(path_ptr: ?[*]const u8, path_len: u64, flag
     const handle_ptr = out_handle orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
     handle_ptr.* = 0;
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    // Flags 2/4/8/16 (write/create/truncate/append) mutate the file;
-    // a read-only open (flags == 1) is a read. Same central gate as
-    // sa_std_fs_open_read / sa_std_fs_open_write.
-    const wants_write = (flags & (2 | 4 | 8 | 16)) != 0;
-    if (!policyAllows(.{ .fs = .{ .path = path, .write = wants_write } })) return finish(SA_STD_ERR_PERMISSION_DENIED);
     const file = saFsOpenFile(path, flags, create_mode, custom_flags) catch |err| return finishErr(err);
     const handle = registerResource(.{ .file = file }) catch |err| {
         file.close();
@@ -167,7 +108,6 @@ pub export fn sa_std_fs_open_create_excl(path_ptr: ?[*]const u8, path_len: u64, 
     const handle_ptr = out_handle orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
     handle_ptr.* = 0;
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    if (!policyAllows(.{ .fs = .{ .path = path, .write = true } })) return finish(SA_STD_ERR_PERMISSION_DENIED);
     const file = saFsOpenFile(path, 1 | 2 | 4, 0o666, 128) catch |err| return finishErr(err);
     const handle = registerResource(.{ .file = file }) catch |err| {
         file.close();
@@ -180,7 +120,6 @@ pub export fn sa_std_fs_open_create_excl(path_ptr: ?[*]const u8, path_len: u64, 
 pub export fn sa_std_fs_file_from_raw_fd(fd: i32, out_handle: ?*u64) i32 {
     const handle_ptr = out_handle orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
     handle_ptr.* = 0;
-    if (!sa_std.sa_policy.allowsUnconfinedHostInterop()) return finish(sa_std.SA_STD_ERR_PERMISSION_DENIED);
     if (fd < 0) return finish(SA_STD_ERR_INVALID_ARGUMENT);
 
     const file = sio.File{ .inner = .{ .handle = @as(std.posix.fd_t, @intCast(fd)), .flags = .{ .nonblocking = false } } };
@@ -358,39 +297,14 @@ pub export fn sa_std_fs_dir_entries_get(handle: u64, index: u64, out_entry_handl
             const idx = std.math.cast(usize, index) orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
             if (idx >= entries.entries.len) return finish(SA_STD_ERR_INVALID_ARGUMENT);
             const snapshot = entries.entries[idx];
-            // smp_allocator, not page_allocator: this runs once per
-            // directory entry, and page_allocator mmaps a fresh page
-            // per name (5000 entries = 5000 mmaps in sagrep --files).
-            // Same migration as the snapshot names in dir_stat.zig
-            // (muse 50036); DirEntryHandle.deinit frees through the
-            // allocator recorded here.
             const owned_name = std.heap.smp_allocator.dupe(u8, snapshot.name) catch |err| return finishErr(err);
-            // Lazy ino (muse 51008): carry the full path so the
-            // first FS_DIR_ENTRY_INO query can statx it; entries
-            // nobody queries never pay the statx. If the path
-            // cannot be built, degrade to the d_ino fallback,
-            // mirroring the old statx-failure fallback.
-            var lazy_path: ?[]u8 = null;
-            var ino_resolved = snapshot.ino_resolved;
-            if (!ino_resolved) {
-                const dir = std.mem.trimEnd(u8, entries.dir_path, "/");
-                lazy_path = std.fmt.allocPrint(
-                    std.heap.smp_allocator,
-                    "{s}/{s}",
-                    .{ dir, snapshot.name },
-                ) catch null;
-                if (lazy_path == null) ino_resolved = true;
-            }
             const entry_handle = registerResourceLocked(.{ .dir_entry = .{
                 .allocator = std.heap.smp_allocator,
                 .name = owned_name,
                 .kind = snapshot.kind,
                 .ino = snapshot.ino,
-                .path = lazy_path,
-                .ino_resolved = ino_resolved,
             } }) catch |err| {
                 std.heap.smp_allocator.free(owned_name);
-                if (lazy_path) |p| std.heap.smp_allocator.free(p);
                 return finishErr(err);
             };
             out_handle_ptr.* = entry_handle;

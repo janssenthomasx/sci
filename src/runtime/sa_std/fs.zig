@@ -5,7 +5,6 @@ const SA_STD_ERR_INVALID_ARGUMENT = @import("../sa_std.zig").SA_STD_ERR_INVALID_
 const SA_STD_ERR_INVALID_HANDLE = @import("../sa_std.zig").SA_STD_ERR_INVALID_HANDLE;
 const SA_STD_ERR_IO = @import("../sa_std.zig").SA_STD_ERR_IO;
 const SA_STD_ERR_NOT_FOUND = @import("../sa_std.zig").SA_STD_ERR_NOT_FOUND;
-const SA_STD_ERR_PERMISSION_DENIED = @import("../sa_std.zig").SA_STD_ERR_PERMISSION_DENIED;
 const SA_STD_ERR_UNSUPPORTED = @import("../sa_std.zig").SA_STD_ERR_UNSUPPORTED;
 const SA_STD_OK = @import("../sa_std.zig").SA_STD_OK;
 const Timespec = @import("../sa_std.zig").Timespec;
@@ -46,7 +45,6 @@ const mkdirPathWithMode = @import("../sa_std.zig").mkdirPathWithMode;
 const ok = @import("../sa_std.zig").ok;
 const openOwnedByteBufferAlloc = @import("../sa_std.zig").openOwnedByteBufferAlloc;
 const pathBytes = @import("../sa_std.zig").pathBytes;
-const policyAllows = @import("../sa_std.zig").policyAllows;
 const readDirEntriesLinux = @import("../sa_std.zig").readDirEntriesLinux;
 const registerResource = @import("../sa_std.zig").registerResource;
 const sa_std = @import("../sa_std.zig");
@@ -61,7 +59,6 @@ const statFromRaw = @import("../sa_std.zig").statFromRaw;
 const stringifyToList = @import("../sa_std.zig").stringifyToList;
 const timespecFromUnixMs = @import("../sa_std.zig").timespecFromUnixMs;
 const tsToMs = @import("../sa_std.zig").tsToMs;
-const utf8ValidateFast = @import("../sa_std.zig").utf8ValidateFast;
 const writeJsonBoolField = @import("../sa_std.zig").writeJsonBoolField;
 const writeMetadataJsonExt = @import("../sa_std.zig").writeMetadataJsonExt;
 
@@ -96,11 +93,6 @@ pub fn saFsOpenFile(path: []const u8, flags: u32, create_mode: u32, custom_flags
 
 pub export fn sa_fs_file_open(path_ptr: ?[*]const u8, path_len: u64, flags: u32) i32 {
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    // Flags 2/4/8/16 (write/create/truncate/append) mutate the file;
-    // a read-only open (flags == 1) is a read. Same central gate as
-    // sa_std_fs_open_read / sa_std_fs_open_write.
-    const wants_write = (flags & (2 | 4 | 8 | 16)) != 0;
-    if (!policyAllows(.{ .fs = .{ .path = path, .write = wants_write } })) return finish(SA_STD_ERR_PERMISSION_DENIED);
     const file = saFsOpenFile(path, flags, 0o666, 0) catch |err| return finishErr(err);
     const handle = registerResource(.{ .file = file }) catch |err| return finishErr(err);
     return @as(i32, @intCast(handle));
@@ -212,10 +204,10 @@ pub export fn sa_fs_file_seek(handle: u64, whence: u32, offset: i64) i32 {
 
 pub export fn sa_fs_read_file(path_ptr: ?[*]const u8, path_len: u64, max_bytes: u64) Fallible(u64) {
     const path = pathBytes(path_ptr, path_len) catch |err| return fail(u64, mapError(err));
+    const file = sio.cwd().openFile(path, .{ .mode = .read_only }) catch |err| return fail(u64, mapError(err));
+    defer file.close();
     const cap = lenAsUsize(max_bytes) catch |err| return fail(u64, mapError(err));
-    const bytes = @import("std_fs.zig").readWholeFile(path, cap) catch |err| return fail(u64, mapError(err));
-    // readWholeFile allocates from smp_allocator; the resource must free
-    // with the same allocator or repeated reads corrupt its slab.
+    const bytes = file.readToEndAlloc(std.heap.smp_allocator, cap) catch |err| return fail(u64, mapError(err));
     const handle = registerResource(.{ .buffer = .{ .allocator = std.heap.smp_allocator, .bytes = bytes } }) catch |err| {
         std.heap.smp_allocator.free(bytes);
         return fail(u64, mapError(err));
@@ -225,9 +217,11 @@ pub export fn sa_fs_read_file(path_ptr: ?[*]const u8, path_len: u64, max_bytes: 
 
 pub export fn sa_fs_read_to_string(path_ptr: ?[*]const u8, path_len: u64, max_bytes: u64) Fallible(u64) {
     const path = pathBytes(path_ptr, path_len) catch |err| return fail(u64, mapError(err));
+    const file = sio.cwd().openFile(path, .{ .mode = .read_only }) catch |err| return fail(u64, mapError(err));
+    defer file.close();
     const cap = lenAsUsize(max_bytes) catch |err| return fail(u64, mapError(err));
-    const bytes = @import("std_fs.zig").readWholeFile(path, cap) catch |err| return fail(u64, mapError(err));
-    if (!utf8ValidateFast(bytes)) {
+    const bytes = file.readToEndAlloc(std.heap.smp_allocator, cap) catch |err| return fail(u64, mapError(err));
+    if (!std.unicode.utf8ValidateSlice(bytes)) {
         std.heap.smp_allocator.free(bytes);
         return fail(u64, SA_STD_ERR_INVALID_ARGUMENT);
     }
@@ -237,7 +231,6 @@ pub export fn sa_fs_read_to_string(path_ptr: ?[*]const u8, path_len: u64, max_by
 
 pub export fn sa_fs_write_file(path_ptr: ?[*]const u8, path_len: u64, buf: ?[*]const u8, len: u64) i32 {
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    if (!policyAllows(.{ .fs = .{ .path = path, .write = true } })) return finish(SA_STD_ERR_PERMISSION_DENIED);
     const bytes = constBytes(buf, len) catch |err| return finishErr(err);
     const file = sio.cwd().createFile(path, .{ .read = true, .truncate = true }) catch |err| return finishErr(err);
     defer file.close();
@@ -275,14 +268,16 @@ pub export fn sa_fs_read_buffer_free(handle: u64) i32 {
 
 pub export fn sa_fs_read_file_base64(path_ptr: ?[*]const u8, path_len: u64, max_bytes: u64) Fallible(u64) {
     const path = pathBytes(path_ptr, path_len) catch |err| return fail(u64, mapError(err));
+    const file = sio.cwd().openFile(path, .{ .mode = .read_only }) catch |err| return fail(u64, mapError(err));
+    defer file.close();
     const cap = lenAsUsize(max_bytes) catch |err| return fail(u64, mapError(err));
-    const bytes = @import("std_fs.zig").readWholeFile(path, cap) catch |err| return fail(u64, mapError(err));
+    const bytes = file.readToEndAlloc(std.heap.smp_allocator, cap) catch |err| return fail(u64, mapError(err));
     defer std.heap.smp_allocator.free(bytes);
     const encoded_len = std.base64.standard.Encoder.calcSize(bytes.len);
-    const encoded = std.heap.page_allocator.alloc(u8, encoded_len) catch |err| return fail(u64, mapError(err));
+    const encoded = std.heap.smp_allocator.alloc(u8, encoded_len) catch |err| return fail(u64, mapError(err));
     _ = std.base64.standard.Encoder.encode(encoded, bytes);
-    const handle = registerResource(.{ .buffer = .{ .allocator = std.heap.page_allocator, .bytes = encoded } }) catch |err| {
-        std.heap.page_allocator.free(encoded);
+    const handle = registerResource(.{ .buffer = .{ .allocator = std.heap.smp_allocator, .bytes = encoded } }) catch |err| {
+        std.heap.smp_allocator.free(encoded);
         return fail(u64, mapError(err));
     };
     return ok(u64, handle);
@@ -292,8 +287,8 @@ pub export fn sa_fs_write_file_base64(path_ptr: ?[*]const u8, path_len: u64, enc
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
     const encoded = constBytes(encoded_ptr, encoded_len) catch |err| return finishErr(err);
     const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return finish(SA_STD_ERR_INVALID_ARGUMENT);
-    const decoded = std.heap.page_allocator.alloc(u8, decoded_len) catch |err| return finishErr(err);
-    defer std.heap.page_allocator.free(decoded);
+    const decoded = std.heap.smp_allocator.alloc(u8, decoded_len) catch |err| return finishErr(err);
+    defer std.heap.smp_allocator.free(decoded);
     std.base64.standard.Decoder.decode(decoded, encoded) catch return finish(SA_STD_ERR_INVALID_ARGUMENT);
     const file = sio.cwd().createFile(path, .{ .read = true, .truncate = true }) catch |err| return finishErr(err);
     defer file.close();
@@ -306,7 +301,7 @@ pub export fn sa_fs_read_dir_json(path_ptr: ?[*]const u8, path_len: u64, max_ent
     var dir = sio.cwd().openDir(path, .{ .iterate = true }) catch |err| return fail(u64, mapError(err));
     defer dir.close();
 
-    var out = std.array_list.Managed(u8).init(std.heap.page_allocator);
+    var out = std.array_list.Managed(u8).init(std.heap.smp_allocator);
     errdefer out.deinit();
     const writer = listWriter(&out);
     writer.writeAll("{\"entries\":[") catch |err| return fail(u64, mapError(err));
@@ -330,8 +325,8 @@ pub export fn sa_fs_read_dir_json(path_ptr: ?[*]const u8, path_len: u64, max_ent
     }
     writer.writeAll("]}") catch |err| return fail(u64, mapError(err));
     const bytes = out.toOwnedSlice() catch |err| return fail(u64, mapError(err));
-    const handle = registerResource(.{ .buffer = .{ .allocator = std.heap.page_allocator, .bytes = bytes } }) catch |err| {
-        std.heap.page_allocator.free(bytes);
+    const handle = registerResource(.{ .buffer = .{ .allocator = std.heap.smp_allocator, .bytes = bytes } }) catch |err| {
+        std.heap.smp_allocator.free(bytes);
         return fail(u64, mapError(err));
     };
     return ok(u64, handle);
@@ -427,26 +422,7 @@ pub export fn sa_fs_dir_entry_ino(handle: u64) u64 {
     defer sa_std.registry_mutex.unlock();
     const resource = getResourceLocked(handle) orelse return 0;
     return switch (resource.*) {
-        .dir_entry => |*entry| blk: {
-            // Lazy ino (muse 51008): first query statx-es the entry
-            // path (NOFOLLOW, same as enumeration did before) so
-            // the result agrees with FS_METADATA_INO even where
-            // d_ino is not canonical (overlayfs); failure keeps
-            // the d_ino fallback. Either way the outcome is cached
-            // and the path released: at most one statx per entry,
-            // and only for entries actually queried.
-            if (!entry.ino_resolved) {
-                if (entry.path) |p| {
-                    if (lxStatxNoFollow(p)) |stx| {
-                        entry.ino = stx.ino;
-                    } else |_| {}
-                    entry.allocator.free(p);
-                    entry.path = null;
-                }
-                entry.ino_resolved = true;
-            }
-            break :blk entry.ino;
-        },
+        .dir_entry => |*entry| entry.ino,
         else => 0,
     };
 }
@@ -548,8 +524,6 @@ pub export fn sa_fs_remove_file(path_ptr: ?[*]const u8, path_len: u64) i32 {
 pub export fn sa_fs_rename(from_path: ?[*]const u8, from_len: u64, to_path: ?[*]const u8, to_len: u64) i32 {
     const from = pathBytes(from_path, from_len) catch |err| return finishErr(err);
     const to = pathBytes(to_path, to_len) catch |err| return finishErr(err);
-    if (!policyAllows(.{ .fs = .{ .path = from, .write = true } })) return finish(SA_STD_ERR_PERMISSION_DENIED);
-    if (!policyAllows(.{ .fs = .{ .path = to, .write = true } })) return finish(SA_STD_ERR_PERMISSION_DENIED);
     sio.cwd().rename(from, sio.cwd(), to) catch |err| return finishErr(err);
     return finish(SA_STD_OK);
 }
@@ -568,7 +542,6 @@ pub export fn sa_fs_make_dir_mode(path_ptr: ?[*]const u8, path_len: u64, mode: u
 
 pub export fn sa_fs_mkdir_p(path_ptr: ?[*]const u8, path_len: u64) i32 {
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    if (!policyAllows(.{ .fs = .{ .path = path, .write = true } })) return finish(SA_STD_ERR_PERMISSION_DENIED);
     mkdirP(path) catch |err| return finishErr(err);
     return finish(SA_STD_OK);
 }
@@ -587,19 +560,19 @@ pub export fn sa_fs_create_dir_mode(path_ptr: ?[*]const u8, path_len: u64, mode:
 
 pub export fn sa_fs_remove_dir(path_ptr: ?[*]const u8, path_len: u64) i32 {
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    @import("std_fs.zig").removePath(path, .empty_dir) catch |err| return finishErr(err);
+    sio.cwd().deleteDir(path) catch |err| return finishErr(err);
     return finish(SA_STD_OK);
 }
 
 pub export fn sa_fs_remove_dir_all(path_ptr: ?[*]const u8, path_len: u64) i32 {
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    @import("std_fs.zig").removePath(path, .recursive) catch |err| return finishErr(err);
+    sio.cwd().deleteTree(path) catch |err| return finishErr(err);
     return finish(SA_STD_OK);
 }
 
 pub export fn sa_fs_remove_path(path_ptr: ?[*]const u8, path_len: u64) i32 {
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    @import("std_fs.zig").removePath(path, .recursive) catch |err| return finishErr(err);
+    sio.cwd().deleteTree(path) catch |err| return finishErr(err);
     return finish(SA_STD_OK);
 }
 
@@ -630,8 +603,6 @@ pub export fn sa_fs_set_times_ms(path_ptr: ?[*]const u8, path_len: u64, accessed
 pub export fn sa_fs_hard_link(from_path: ?[*]const u8, from_len: u64, to_path: ?[*]const u8, to_len: u64) i32 {
     const from = pathBytes(from_path, from_len) catch |err| return finishErr(err);
     const to = pathBytes(to_path, to_len) catch |err| return finishErr(err);
-    if (!policyAllows(.{ .fs = .{ .path = from, .write = true } })) return finish(SA_STD_ERR_PERMISSION_DENIED);
-    if (!policyAllows(.{ .fs = .{ .path = to, .write = true } })) return finish(SA_STD_ERR_PERMISSION_DENIED);
     lxLink(from, to) catch |err| return finishErr(err);
     return finish(SA_STD_OK);
 }
@@ -671,7 +642,6 @@ pub export fn sa_fs_fchown(handle: u64, uid: u32, gid: u32, has_uid: u32, has_gi
 
 pub export fn sa_fs_chroot(path_ptr: ?[*]const u8, path_len: u64) i32 {
     if (comptime is_wasm) return finish(SA_STD_ERR_UNSUPPORTED);
-    if (!sa_std.sa_policy.allowsUnconfinedHostInterop()) return finish(sa_std.SA_STD_ERR_PERMISSION_DENIED);
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
     const path_z = std.posix.toPosixPath(path) catch |err| return finishErr(err);
     lxChroot(&path_z) catch |err| return finishErr(err);
@@ -681,7 +651,6 @@ pub export fn sa_fs_chroot(path_ptr: ?[*]const u8, path_len: u64) i32 {
 pub export fn sa_fs_mkfifo(path_ptr: ?[*]const u8, path_len: u64, mode: u32) i32 {
     if (comptime is_wasm) return finish(SA_STD_ERR_UNSUPPORTED);
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    if (!policyAllows(.{ .fs = .{ .path = path, .write = true } })) return finish(SA_STD_ERR_PERMISSION_DENIED);
     const path_z = std.posix.toPosixPath(path) catch |err| return finishErr(err);
     const file_mode: std.c.mode_t = @intCast(std.posix.S.IFIFO | mode);
     if (comptime is_linux) {

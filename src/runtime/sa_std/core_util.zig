@@ -211,24 +211,15 @@ pub fn getResourceLocked(handle: u64) ?*Resource {
 }
 
 pub fn registerResourceLocked(resource: Resource) !u64 {
-    const items = spawn.registry_slots.items;
-    // Cursor at/past the end means every existing slot is occupied
-    // (takeResourceLocked pulls the cursor back to any freed slot),
-    // so append directly instead of wrapping through all of them.
-    if (spawn.registry_next_free < items.len) {
-        var scanned: usize = 0;
-        while (scanned < items.len) : (scanned += 1) {
-            const idx = (spawn.registry_next_free + scanned) % items.len;
-            if (items[idx] == null) {
-                spawn.registry_slots.items[idx] = resource;
-                spawn.registry_next_free = idx + 1;
-                return FIRST_DYNAMIC_HANDLE + @as(u64, @intCast(idx));
-            }
-        }
+    while (spawn.registry_free.items.len != 0) {
+        const idx = spawn.registry_free.pop().?;
+        if (idx >= spawn.registry_slots.items.len) continue;
+        if (spawn.registry_slots.items[idx] != null) continue;
+        spawn.registry_slots.items[idx] = resource;
+        return FIRST_DYNAMIC_HANDLE + @as(u64, @intCast(idx));
     }
     const idx = spawn.registry_slots.items.len;
     try spawn.registry_slots.append(resource);
-    spawn.registry_next_free = idx + 1;
     return FIRST_DYNAMIC_HANDLE + @as(u64, @intCast(idx));
 }
 

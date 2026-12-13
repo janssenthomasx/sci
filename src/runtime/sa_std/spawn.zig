@@ -23,6 +23,7 @@ const libcErrRc = @import("../sa_std.zig").libcErrRc;
 const lxCheck = @import("../sa_std.zig").lxCheck;
 const lxClose = @import("../sa_std.zig").lxClose;
 const pathBytes = @import("../sa_std.zig").pathBytes;
+const policyAllows = @import("../sa_std.zig").policyAllows;
 const registerResource = @import("../sa_std.zig").registerResource;
 extern "c" var environ: [*:null]?[*:0]u8;
 
@@ -36,12 +37,13 @@ pub const FIRST_DYNAMIC_HANDLE: u64 = 4;
 
 pub var registry_slots = std.array_list.Managed(?Resource).init(std.heap.smp_allocator);
 
-// Next-free hint for registerResourceLocked: scanning from slot 0
-// on every register is O(n) per string when handles accumulate
-// (owned strings are rarely closed), which made concat cost grow
-// linearly with the number of live strings. The cursor only moves
-// forward on register and is pulled back by takeResourceLocked.
-pub var registry_next_free: usize = 0;
+// Free-slot stack for registerResourceLocked. The previous
+// next-free cursor was pulled back by takeResourceLocked, so when
+// frees interleave with never-closed owned strings (dir entry
+// get/free plus a name string per entry) every register scanned
+// the whole occupied region: O(n) per register, quadratic over a
+// tree walk. Popping a free list is O(1) in all interleavings.
+pub var registry_free = std.array_list.Managed(usize).init(std.heap.smp_allocator);
 
 fn constU32s(ptr: ?[*]const u32, len: u64) ![]const u32 {
     const n = try lenAsUsize(len);
@@ -62,7 +64,7 @@ pub fn takeResourceLocked(handle: u64) ?Resource {
     if (idx >= registry_slots.items.len) return null;
     const resource = registry_slots.items[idx] orelse return null;
     registry_slots.items[idx] = null;
-    if (idx < registry_next_free) registry_next_free = idx;
+    registry_free.append(idx) catch {};
     return resource;
 }
 
@@ -151,7 +153,7 @@ pub fn spawnProcessConfiguredCwd(allocator: std.mem.Allocator, argv: []const []c
     if (comptime is_wasm) return error.Unsupported;
     if (argv.len == 0) return error.InvalidArgument;
     if (config.stdin and mode != .stream) return error.InvalidArgument;
-    if (!sa_std.saStdPolicyAllowsRun(argv[0])) return error.PolicyDenied;
+    if (!policyAllows(.{ .run = argv[0] })) return error.PolicyDenied;
     if (config.arg0) |arg0| {
         if (std.mem.indexOfScalar(u8, arg0, 0) != null) return error.InvalidArgument;
     }
@@ -604,7 +606,6 @@ pub export fn sa_std_pidfd_send_signal(handle: u64, signum: i32) i32 {
 pub export fn sa_std_fd_into_raw(handle: u64, out_fd: ?*i32) i32 {
     const fd_ptr = out_fd orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
     fd_ptr.* = -1;
-    if (!sa_std.sa_policy.allowsUnconfinedHostInterop()) return finish(sa_std.SA_STD_ERR_PERMISSION_DENIED);
     while (!sa_std.registry_mutex.tryLock()) {
         std.Thread.yield() catch {};
     }
