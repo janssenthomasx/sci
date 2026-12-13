@@ -31,11 +31,10 @@ const reportPluginImportDiagnostic = @import("compile.zig").reportPluginImportDi
 const trapFromFlattenError = @import("trap_errors.zig").trapFromFlattenError;
 const incr_verify = @import("../incr_verify.zig");
 const SourceVerifier = @import("compile.zig").SourceVerifier;
-const trustedSabVerifyOk = @import("compile.zig").trustedSabVerifyOk;
 const computeCompileMetrics = @import("compile.zig").computeCompileMetrics;
 const setFile = @import("trap_errors.zig").setFile;
 
-/// Check-oriented compile: flatten + verify, with verdict-cache short circuit.
+/// Check-only result. A cached verdict is telemetry, never an emit unit.
 pub fn compileSourceForCheck(allocator: std.mem.Allocator, source_path: []const u8, options: CompileOptions) !CompileResult {
     return checkWithVerifier(allocator, source_path, options, .text);
 }
@@ -109,14 +108,9 @@ fn checkWithVerifier(allocator: std.mem.Allocator, source_path: []const u8, opti
 
     const content_hash = verifier.digest(&flat, options.default_immutable);
     const verify_start = if (options.profile) std.Io.Clock.awake.now(sio.io()) else null;
-    if (!options.skip_verdict_cache and incr_verify.isVerified(content_hash, "check")) {
-        // Verdict hit: build a trusted shell without re-running the referee.
-        const trusted = try trustedSabVerifyOk(allocator, &flat);
-        const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
-        var metrics = computeCompileMetrics(&flat, &trusted, if (options.profile) .{ .load_ns = load_ns, .setup_ns = setup_ns, .flatten_ns = flatten_ns, .verify_ns = verify_ns, .total_ns = if (total_start) |start| elapsedNs(start) else null } else null, memory_metrics);
-        metrics.cache = .{ .kind = "verdict", .hit = true };
-        return .{ .ok = .{ .flat = flat, .verified = trusted, .metrics = metrics } };
-    }
+    // A marker says nothing about this request's resolved declarations,
+    // grants or verified annotations. Check the current input even on hit.
+    const verdict_hit = !options.skip_verdict_cache and incr_verify.isVerified(content_hash, "check");
 
     const verified = try verifier.verify(allocator, &flat, .{
         .jobs = options.jobs,
@@ -127,7 +121,7 @@ fn checkWithVerifier(allocator: std.mem.Allocator, source_path: []const u8, opti
     const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
     return switch (verified) {
         .ok => |ok| blk: {
-            incr_verify.recordVerified(content_hash, "check");
+            if (!verdict_hit) incr_verify.recordVerified(content_hash, "check");
             // NOTE: no recordResultFromInstructions call here on purpose
             // (LINE-OPT-INCR-SNAPSHOT-FIX, R320 opt1_stop). The B-B result
             // snapshot it built is a write-only cache: hasResult has zero
@@ -137,7 +131,7 @@ fn checkWithVerifier(allocator: std.mem.Allocator, source_path: []const u8, opti
             // 100k cold compile). The verdict-only cache above
             // (recordVerified) is the live cache and is untouched.
             var metrics = computeCompileMetrics(&flat, &ok, if (options.profile) .{ .load_ns = load_ns, .setup_ns = setup_ns, .flatten_ns = flatten_ns, .verify_ns = verify_ns, .total_ns = if (total_start) |start| elapsedNs(start) else null } else null, memory_metrics);
-            metrics.cache = .{ .kind = "verdict", .hit = false };
+            metrics.cache = .{ .kind = "verdict", .hit = verdict_hit };
             break :blk .{ .ok = .{ .flat = flat, .verified = ok, .metrics = metrics } };
         },
         .trap => |report| {
@@ -182,14 +176,10 @@ pub fn executeCheck(
     const source_path = source_arg.?;
     configureCompileDiagnostics(&compile_options, json_mode);
 
-    // --emit-sab encodes from the flat itself (encodeSabFromFlat re-verifies
-    // the pristine stream and reads flat.symbols), so the verdict-cache
-    // fast path must not repurpose that flat in place (finding D).
+    // Encoding retains its pristine verifier and skips marker lookup.
     compile_options.skip_verdict_cache = emit_sab_path != null;
 
     const total_start = std.Io.Clock.awake.now(sio.io());
-    // Flatten via compileSource front half by reusing compileSource then discarding codegen.
-    // Fast path: if we already verified this instruction stream, skip verify.
     const compiled = if (emit_sab_path == null)
         try compileSourceForCheck(allocator, source_path, compile_options)
     else

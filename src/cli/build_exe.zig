@@ -465,15 +465,23 @@ pub fn executeBuildObj(allocator: std.mem.Allocator, source_path: []const u8, ou
         }
     }
 
-    const compiled = try compileSource(allocator, source_path, compile_options);
+    const core = @import("compile_core.zig");
+    var job = core.ObjectJob{ .request = .{
+        .source = .{ .source_path = source_path, .options = compile_options },
+        .debug = debug,
+        .optimization = optimization,
+        .incremental = incremental,
+    } };
+    var compiled = try core.compileObject(allocator, &job);
     switch (compiled) {
         .trap => |report| {
             try printTrapReport(stderr, report, diagnostics_mode);
             return 1;
         },
-        .ok => |ok| {
-            var owned = ok;
-            defer owned.deinit(allocator);
+        .ok => |*unit| {
+            defer unit.deinit(allocator);
+            const owned = try unit.take(&job);
+            var metrics = owned.metrics;
             rejectNpmBindsUnlessJs("sa build-obj", &owned.flat, stderr) catch return 1;
             const emit_std_root = try stdRootFromEnv(allocator);
             defer allocator.free(emit_std_root);
@@ -487,7 +495,7 @@ pub fn executeBuildObj(allocator: std.mem.Allocator, source_path: []const u8, ou
             const size_bits = sizeBitsForTriple(compile_options.target_triple);
             if (incremental) {
                 const incremental_key = try computeProjectBuildKey(allocator, &project_context, project_root, source_path, "obj", "", .build_obj_incremental, debug, optimization, true, null, false, compile_options.offline, compile_options.dce, compile_options.default_immutable, compile_options.fast_math);
-                try buildIncrementalObject(allocator, project_root, incremental_key, &owned, source_path, out_path, debug, optimization, compile_options, stderr);
+                try buildIncrementalObject(allocator, project_root, incremental_key, owned, source_path, out_path, debug, optimization, compile_options, stderr);
                 emit_llvm_llvmc.emitLlvmcToFile(allocator, owned.verified, &owned.flat.def_dict, owned.flat.loc_table, source_path, size_bits, .{ .debug = debug, .jobs = compile_options.jobs, .opt_level = opt_level, .dce = compile_options.dce, .fast_math = compile_options.fast_math, .std_root = emit_std_root, .target_triple = compile_options.target_triple }, artifact_path) catch |err| {
                     try printLlvmcEmitError(stderr, err, diagnostics_mode);
                     return 1;
@@ -498,15 +506,15 @@ pub fn executeBuildObj(allocator: std.mem.Allocator, source_path: []const u8, ou
                     return 1;
                 };
             }
-            recordMetricMemoryAfterEmit(&owned.metrics);
-            if (owned.metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_emit", memory.after_emit_rss_bytes, memory.after_verify_rss_bytes);
-            recordMetricMemoryEnd(&owned.metrics);
-            if (owned.metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "end", memory.end_rss_bytes, memoryEndPrevious(memory));
-            finishProfileMetrics(&owned.metrics, if (emit_start) |start| elapsedNs(start) else null, null, if (total_start) |start| elapsedNs(start) else null);
-            attachBackendIrMetrics(&owned.metrics, &owned.verified, debug);
+            recordMetricMemoryAfterEmit(&metrics);
+            if (metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_emit", memory.after_emit_rss_bytes, memory.after_verify_rss_bytes);
+            recordMetricMemoryEnd(&metrics);
+            if (metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "end", memory.end_rss_bytes, memoryEndPrevious(memory));
+            finishProfileMetrics(&metrics, if (emit_start) |start| elapsedNs(start) else null, null, if (total_start) |start| elapsedNs(start) else null);
+            attachBackendIrMetrics(&metrics, &owned.verified, debug);
             if (cache_key) |key| try projectCacheStore(allocator, project_root, .build_obj, key, artifact_path, out_path);
-            if (cache_key != null) owned.metrics.cache = .{ .kind = BuildCacheKind.build_obj.dirName(), .hit = false };
-            try writeSuccessDiagnostics(stderr, owned.metrics, diagnostics_mode);
+            if (cache_key != null) metrics.cache = .{ .kind = BuildCacheKind.build_obj.dirName(), .hit = false };
+            try writeSuccessDiagnostics(stderr, metrics, diagnostics_mode);
             return 0;
         },
     }

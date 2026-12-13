@@ -35,7 +35,76 @@ const proof_elim = @import("../proof_elim/pass.zig");
 const verifyModeByte = @import("compile.zig").verifyModeByte;
 const writeMemoryStageSampleForOptions = @import("compile.zig").writeMemoryStageSampleForOptions;
 
+const CompileOk = @import("types.zig").CompileOk;
+const Source = struct { source_path: []const u8, options: CompileOptions };
+
+const ObjectRequest = struct {
+    source: Source,
+    debug: bool,
+    optimization: @import("../driver/zigcc.zig").Optimization,
+    incremental: bool,
+};
+
+// A distinct result type prevents using compileSource or a check-only
+// producer here. The text route can only return .ok after verify succeeds.
+const VerifiedObject = union(enum) { ok: CompileOk, trap: trap.TrapReport };
+fn verifyObject(allocator: std.mem.Allocator, request: ObjectRequest) !VerifiedObject {
+    return compileFor(allocator, .text_object, request.source);
+}
+
+pub const ObjectJob = @import("text_unit.zig").Job(ObjectRequest, VerifiedObject, verifyObject);
+
+// Keep the existing binary route disjoint. Neither a plain CompileResult
+// nor a verdict-shell VerifyOk can be passed to the text lowering seam.
+const ObjectInput = union(enum) {
+    text: ObjectJob.Unit,
+    binary: CompileOk,
+
+    pub fn take(self: *const ObjectInput, job: *ObjectJob) !*const CompileOk {
+        const binary = std.mem.endsWith(u8, job.request.source.source_path, ".sab");
+        return switch (self.*) {
+            .text => |*unit| if (!binary) unit.take(job) else error.WrongCompilation,
+            .binary => |*result| if (binary) result else error.WrongCompilation,
+        };
+    }
+
+    pub fn deinit(self: *ObjectInput, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .text => |*unit| unit.payload.deinit(allocator),
+            .binary => |*result| result.deinit(allocator),
+        }
+    }
+};
+
+const ObjectResult = union(enum) { ok: ObjectInput, trap: trap.TrapReport };
+
+pub fn compileObject(allocator: std.mem.Allocator, job: *ObjectJob) !ObjectResult {
+    const source = job.request.source;
+    if (std.mem.endsWith(u8, source.source_path, ".sab")) {
+        return switch (try compileSource(allocator, source.source_path, source.options)) {
+            .ok => |ok| .{ .ok = .{ .binary = ok } },
+            .trap => |report| .{ .trap = report },
+        };
+    }
+    return switch (try job.run(allocator)) {
+        .ok => |unit| .{ .ok = .{ .text = unit } },
+        .trap => |report| .{ .trap = report },
+    };
+}
+
 pub fn compileSource(allocator: std.mem.Allocator, source_path: []const u8, options: CompileOptions) !CompileResult {
+    return compileFor(allocator, .general, .{ .source_path = source_path, .options = options });
+}
+
+const Consumer = enum { general, text_object };
+
+fn compileFor(
+    allocator: std.mem.Allocator,
+    comptime consumer: Consumer,
+    source_request: Source,
+) !if (consumer == .text_object) VerifiedObject else CompileResult {
+    const source_path = source_request.source_path;
+    const options = source_request.options;
     var memory_metrics: ?CompileMemoryMetrics = if (options.mem_report) .{} else null;
     if (memory_metrics) |*memory| {
         memory.recordStart();
@@ -43,7 +112,7 @@ pub fn compileSource(allocator: std.mem.Allocator, source_path: []const u8, opti
     }
 
     const total_start = if (options.profile) std.Io.Clock.awake.now(sio.io()) else null;
-    if (std.mem.endsWith(u8, source_path, ".sab")) {
+    if (consumer == .general and std.mem.endsWith(u8, source_path, ".sab")) {
         const load_flat_start = if (options.profile) std.Io.Clock.awake.now(sio.io()) else null;
         var flat = try loadSabFlat(allocator, source_path);
         errdefer flat.deinit(allocator);
@@ -236,9 +305,11 @@ pub fn compileSource(allocator: std.mem.Allocator, source_path: []const u8, opti
 
     const verifier = @import("compile.zig").SourceVerifier.text;
     const content_hash = verifier.digest(&flat, options.default_immutable);
-    // Phase B-B hybrid: on verdict hit rebuild a trusted annotated shell from the
-    // current FlattenResult (no dangling VerifyOk reuse). Misses run the referee.
-    if (incr_verify.isVerified(content_hash, "build-exe")) {
+    // For build-obj, markers measure reuse only. After all transforms the
+    // current text verifier must produce the actual annotations, symbols
+    // and signatures. Other consumers retain their existing fast path.
+    const verdict_hit = incr_verify.isVerified(content_hash, "build-exe");
+    if (consumer == .general and verdict_hit) {
         const trusted = try trustedSabVerifyOk(allocator, &flat);
         const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
         if (memory_metrics) |*memory| {
@@ -261,17 +332,9 @@ pub fn compileSource(allocator: std.mem.Allocator, source_path: []const u8, opti
 
     return switch (verified) {
         .ok => |ok| blk: {
-            incr_verify.recordVerified(content_hash, "build-exe");
-            // NOTE: no recordResultFromInstructions call here on purpose
-            // (LINE-OPT-INCR-SNAPSHOT-FIX, R320 opt1_stop). The B-B result
-            // snapshot it built is a write-only cache: hasResult has zero
-            // call sites and its documented consumer restoreMinimal()
-            // does not exist, while recording deep-clones every
-            // instruction through page_allocator (~+1.9 GiB peak on a
-            // 100k cold compile). The verdict-only cache above
-            // (recordVerified) is the live cache and is untouched.
+            if (!verdict_hit) incr_verify.recordVerified(content_hash, "build-exe");
             var metrics = computeCompileMetrics(&flat, &ok, if (options.profile) .{ .load_ns = load_ns, .setup_ns = setup_ns, .flatten_ns = flatten_ns, .verify_ns = verify_ns, .total_ns = if (total_start) |start| elapsedNs(start) else null } else null, memory_metrics);
-            metrics.cache = .{ .kind = "verdict", .hit = false };
+            metrics.cache = .{ .kind = "verdict", .hit = verdict_hit };
             break :blk .{ .ok = .{ .flat = flat, .verified = ok, .metrics = metrics } };
         },
         .trap => |report| {

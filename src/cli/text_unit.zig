@@ -1,0 +1,83 @@
+//! In-process handoff, not a cache representation. A job and the CLI
+//! argument storage it borrows stay alive and unchanged through lowering.
+//! The verifier is fixed by the job type. No operation takes a separately
+//! produced payload, stream digest or cache verdict as evidence.
+const std = @import("std");
+
+pub fn Job(comptime Request: type, comptime Checked: type, comptime verify: fn (std.mem.Allocator, Request) anyerror!Checked) type {
+    const Payload = @FieldType(Checked, "ok");
+    return struct {
+        const Self = @This();
+        request: Request,
+        phase: enum { new, checking, ready, taken } = .new,
+
+        pub const Unit = struct {
+            origin: *Self,
+            request: Request,
+            payload: Payload,
+
+            // Check the originating job, not just equality of inputs.
+            // A copied unit still refers to the same one-shot job.
+            pub fn take(self: *const Unit, job: *Self) error{WrongCompilation}!*const Payload {
+                if (self.origin != job or job.phase != .ready or
+                    !std.meta.eql(self.request, job.request)) return error.WrongCompilation;
+                job.phase = .taken;
+                return &self.payload;
+            }
+        };
+
+        const Result = union(enum) { ok: Unit, trap: @FieldType(Checked, "trap") };
+
+        pub fn run(self: *Self, allocator: std.mem.Allocator) !Result {
+            if (self.phase != .new) return error.WrongCompilation;
+            self.phase = .checking;
+            const request = self.request;
+            switch (try verify(allocator, request)) {
+                .trap => |report| return .{ .trap = report },
+                .ok => |payload| {
+                    self.phase = .ready;
+                    return .{ .ok = .{ .origin = self, .request = request, .payload = payload } };
+                },
+            }
+        }
+    };
+}
+
+const ExampleRequest = struct { module: []const u8, immutable: bool };
+const ExampleResult = union(enum) { ok: struct { annotations: usize }, trap: void };
+fn exampleCheck(_: std.mem.Allocator, request: ExampleRequest) !ExampleResult {
+    if (request.module.len == 0) return .trap;
+    return .{ .ok = .{ .annotations = request.module.len } };
+}
+const Example = Job(ExampleRequest, ExampleResult, exampleCheck);
+
+test "text unit: even two checks of identical input cannot exchange results" {
+    var first = Example{ .request = .{ .module = "orders", .immutable = true } };
+    var second = Example{ .request = first.request };
+    const a = (try first.run(std.testing.allocator)).ok;
+    const b = (try second.run(std.testing.allocator)).ok;
+    try std.testing.expectError(error.WrongCompilation, a.take(&second));
+    const alias = a;
+    try std.testing.expectEqual(6, (try a.take(&first)).annotations);
+    try std.testing.expectError(error.WrongCompilation, alias.take(&first));
+    try std.testing.expectError(error.WrongCompilation, first.run(std.testing.allocator));
+    try std.testing.expectEqual(6, (try b.take(&second)).annotations);
+}
+
+test "text unit: preserve module and mode through checking and lowering" {
+    var first = Example{ .request = .{ .module = "orders", .immutable = false } };
+    const a = (try first.run(std.testing.allocator)).ok;
+    first.request.module = "lines";
+    try std.testing.expectError(error.WrongCompilation, a.take(&first));
+    var second = Example{ .request = .{ .module = "orders", .immutable = false } };
+    const b = (try second.run(std.testing.allocator)).ok;
+    second.request.immutable = true;
+    try std.testing.expectError(error.WrongCompilation, b.take(&second));
+}
+
+test "text unit: a declined job cannot deliver or be rebound" {
+    var declined = Example{ .request = .{ .module = "", .immutable = false } };
+    try std.testing.expect((try declined.run(std.testing.allocator)) == .trap);
+    declined.request.module = "orders";
+    try std.testing.expectError(error.WrongCompilation, declined.run(std.testing.allocator));
+}
