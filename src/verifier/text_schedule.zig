@@ -46,7 +46,7 @@ pub fn route(kind: isa.InstKind, plan: effects.LocalPlan) Route {
     };
 }
 
-pub const Event = enum { enter, label, step, edge, settled, needs, boundary };
+pub const Event = enum { enter, label, step, edge, settled, locally_released, needs, boundary };
 pub const Status = enum { complete, pending, boundary };
 
 /// Borrowed for exactly one verifier invocation. The collector is unique
@@ -59,6 +59,14 @@ pub const Span = struct {
     outside: Rules = .empty,
     gap: bool = false,
     sealed: bool = false,
+    // All terminal paths in each worker must have this stronger evidence.
+    // A complete ordinary walk may include handoffs, calls or other
+    // legitimate exits and is not interchangeable with a local discharge.
+    locals: enum { absent, discharged, incomplete } = .absent,
+
+    fn terminal(self: *Span, discharged: bool) void {
+        if (!discharged) self.locals = .incomplete else if (self.locals == .absent) self.locals = .discharged;
+    }
 
     fn matches(self: Span, issuer: *const anyopaque, input: []const isa.Instruction) bool {
         return self.sealed and self.issuer == issuer and self.input.ptr == input.ptr and self.input.len == input.len and input.len != 0;
@@ -68,6 +76,11 @@ pub const Span = struct {
         const receipt = sealed orelse return error.MissingTextSchedule;
         if (!receipt.matches(issuer, input)) return error.WrongTextSchedule;
         if (receipt.status(issuer, input) != .complete) return error.IncompleteTextSchedule;
+    }
+
+    fn requireLocal(sealed: ?Span, issuer: *const anyopaque, input: []const isa.Instruction) !void {
+        try require(sealed, issuer, input);
+        if (sealed.?.locals != .discharged) return error.MissingLocalDischarge;
     }
 
     pub fn status(self: Span, issuer: *const anyopaque, input: []const isa.Instruction) Status {
@@ -99,8 +112,8 @@ pub const Admission = union(enum) {
     };
 };
 
-/// Fixed after the declaration pass, before any body is checked. Start
-/// with entire modules of plain zero-argument fixed-integer leaves. Other
+/// Fixed after the declaration pass, before any body is checked. Admit
+/// only entire modules of direct local fixed-integer leaves. Other
 /// modules still undergo normal verification, but even a fully observed
 /// walk cannot upgrade them to strict. No plan is chosen from statistics.
 pub const Selection = union(enum) {
@@ -108,31 +121,19 @@ pub const Selection = union(enum) {
     strict: struct { issuer: *const regs.CollectResult, input: []const isa.Instruction },
 
     pub fn choose(metadata: *const regs.CollectResult, input: []const isa.Instruction, has_constants: bool) !Selection {
-        if (has_constants or input.len == 0 or input.len % 2 != 0) return .compatibility;
-        for (0..input.len / 2) |i| {
-            switch (input[i * 2].kind) {
-                .func_decl, .export_decl => {},
-                else => return .compatibility,
-            }
-            if (input[i * 2 + 1].kind != .return_) return .compatibility;
-        }
+        if (has_constants or input.len == 0 or effects.rule(input[0].kind) != .function) return .compatibility;
         const decls = metadata.sigs.items;
-        if (decls.len != input.len / 2) return error.WrongTextDeclaration;
-        for (decls, 0..) |*decl, i| {
-            if (decl.kind != .normal and decl.kind != .exported) return .compatibility;
-            if (decl.params.len != 0 or decl.is_variadic or decl.is_ffi_wrapper or decl.ignored or decl.should_panic or
-                !effects.ScalarResult.literalDomain(decl, &input[i * 2 + 1]))
-                return .compatibility;
-        }
-        // A missing or mismatched declaration in the selected domain is
-        // a verification error, never a reason to try compatibility.
-        if (metadata.function_starts.items.len != decls.len) return error.WrongTextDeclaration;
-        for (decls, metadata.function_starts.items, 0..) |*decl, start, i| {
-            const kind = @import("sax_trap_report.zig").parseDeclKind(input[i * 2].kind) orelse
+        const starts = metadata.function_starts.items;
+        if (starts.len != decls.len or starts.len == 0 or starts[0] != 0) return error.WrongTextDeclaration;
+        for (decls, starts, 0..) |*decl, start, i| {
+            const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
+            if (start >= end or end > input.len) return error.WrongTextDeclaration;
+            if (effects.rule(input[start].kind) != .function) return .compatibility;
+            const kind = @import("sax_trap_report.zig").parseDeclKind(input[start].kind) orelse
                 return error.WrongTextDeclaration;
-            if (start != i * 2 or decl.id != i or decl.kind != kind or
-                metadata.sig_index_by_name.get(decl.name) != i)
+            if (decl.id != i or decl.kind != kind or metadata.sig_index_by_name.get(decl.name) != i)
                 return error.WrongTextDeclaration;
+            if (!try effects.directDomain(metadata.sigs.allocator, decl, input[start + 1 .. end])) return .compatibility;
         }
         return .{ .strict = .{ .issuer = metadata, .input = input } };
     }
@@ -144,15 +145,29 @@ pub const Selection = union(enum) {
         switch (self) {
             .compatibility => return .compatibility,
             .strict => |plan| {
-                try Span.require(sealed, plan.issuer, plan.input);
-                if (result.annotated.len != plan.input.len or result.function_sigs.len != plan.input.len / 2 or
-                    result.const_decls.len != 0) return error.WrongTextAdmission;
-                for (plan.input, result.annotated) |*item, *annotation| {
-                    if (!std.meta.eql(item.*, annotation.base)) return error.WrongTextAnnotation;
-                }
-                for (result.function_sigs, 0..) |*decl, i| {
+                try Span.requireLocal(sealed, plan.issuer, plan.input);
+                const starts = plan.issuer.function_starts.items;
+                if (result.annotated.len != plan.input.len or starts.len == 0 or
+                    result.function_sigs.len != starts.len or result.const_decls.len != 0) return error.WrongTextAdmission;
+                for (result.function_sigs, starts, 0..) |*decl, start, i| {
                     if (decl.id != i or plan.issuer.sig_index_by_name.get(decl.name) != i)
                         return error.WrongTextDeclaration;
+                    const end = if (i + 1 < starts.len) starts[i + 1] else plan.input.len;
+                    if (start >= end or end > plan.input.len or (i == 0 and start != 0)) return error.WrongTextDeclaration;
+                    for (plan.input[start..end], result.annotated[start..end], 0..) |*item, *annotation, j| {
+                        // The typed walk localizes body operands. Recover
+                        // the exact input symbols from THIS signature,
+                        // without modifying the generator's annotations.
+                        var raw = annotation.base;
+                        if (j != 0) {
+                            for (&raw.operands) |*op| {
+                                if (op.* != .reg) continue;
+                                if (op.reg >= decl.reg_ids.len) return error.WrongTextAnnotation;
+                                op.* = .{ .reg = decl.reg_ids[op.reg] };
+                            }
+                        }
+                        if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
+                    }
                 }
                 return .{ .strict = .{
                     .input = plan.input,
@@ -187,7 +202,7 @@ pub const Walk = struct {
             .label => reason == .join and (self.state == .edge or self.state == .settled),
             .step => self.state == .body and effects.site(item.kind) == .execute,
             .edge => (reason == .jump or reason == .branch) and self.state == .body,
-            .settled => reason == .normal_exit and self.state == .body,
+            .settled, .locally_released => reason == .normal_exit and self.state == .body,
             .needs, .boundary => false,
         };
         if (!ok) {
@@ -195,7 +210,10 @@ pub const Walk = struct {
         }
         self.state = switch (event) {
             .edge => .edge,
-            .settled => .settled,
+            .settled, .locally_released => blk: {
+                self.span.terminal(ok and event == .locally_released);
+                break :blk .settled;
+            },
             .enter, .label, .step, .needs, .boundary => .body,
         };
     }
@@ -218,6 +236,7 @@ pub const Walk = struct {
                 self.span.outside.setUnion(child.outside);
                 self.span.pending.setUnion(child.pending);
                 self.span.gap = self.span.gap or child.gap;
+                self.span.terminal(child.locals == .discharged);
                 return;
             }
         }
@@ -268,6 +287,7 @@ test "text dispatch: missing or foreign evidence never completes a schedule" {
     try expect(Status.pending, checked.status(&stamps[1], first));
     try expect(Status.pending, checked.status(&stamps[0], last));
     try Span.require(checked, &stamps[0], first);
+    try std.testing.expectError(error.MissingLocalDischarge, Span.requireLocal(checked, &stamps[0], first));
     try std.testing.expectError(error.MissingTextSchedule, Span.require(null, &stamps[0], first));
     try std.testing.expectError(error.WrongTextSchedule, Span.require(checked, &stamps[1], first));
     try std.testing.expectError(error.WrongTextSchedule, Span.require(checked, &stamps[0], last));
@@ -284,6 +304,24 @@ test "text dispatch: missing or foreign evidence never completes a schedule" {
         joined.merge(first, checked);
         joined.merge(last, path.finish());
         try expect(status, joined.finish().status(&stamps[0], &stream));
+    }
+    // The same complete walk with one merely settled exit cannot
+    // obtain strict local admission, regardless of the worker order.
+    for ([_]bool{ false, true }) |left| {
+        for ([_]bool{ false, true }) |right| {
+            var merged = Walk.start(&stamps[0], &stream);
+            for ([_][]const isa.Instruction{ first, last }, [_]bool{ left, right }) |part, discharged| {
+                var leaf = Walk.start(&stamps[0], part);
+                leaf.accept(&part[0], .enter);
+                leaf.accept(&part[1], .step);
+                leaf.accept(&part[2], if (discharged) .locally_released else .settled);
+                leaf.endBody(true);
+                merged.merge(part, leaf.finish());
+            }
+            try Span.require(merged.finish(), &stamps[0], &stream);
+            const proof = Span.requireLocal(merged.finish(), &stamps[0], &stream);
+            if (left and right) try proof else try std.testing.expectError(error.MissingLocalDischarge, proof);
+        }
     }
     var swapped = Walk.start(&stamps[0], &stream);
     swapped.merge(last, checked);
@@ -398,5 +436,35 @@ test "text dispatch: a native strict permit belongs to three live slices of one 
         };
         defer result.checked.deinit(a);
         try std.testing.expect(result.admission == .compatibility);
+    }
+}
+
+test "text dispatch: direct heap leaves use one real discharge per function" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const basic =
+        \\@export route_by_basic(weight: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    ticket = &parcel
+        \\    !ticket
+        \\    !parcel
+        \\    return weight
+        \\
+    ;
+    const rate = "@export rate() -> i32:\n    parcel = alloc 8\n    !parcel\n    return 3\n";
+    const literal = "@main() -> i32:\n    return 0\n";
+    const fee = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n";
+    for ([_][]const u8{ basic ++ rate ++ literal, rate ++ basic, basic ++ fee, fee ++ rate }, [_]bool{ true, true, false, false }) |source, strict| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try std.testing.expectEqual(strict, out.admission == .strict);
+            if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
+        }
     }
 }

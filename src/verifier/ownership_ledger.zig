@@ -337,6 +337,24 @@ pub const Ledger = struct {
         return if (self.incomplete) .unverified else .settled;
     }
 
+    /// Stronger than a settled exit: in a leaf with single-definition
+    /// locals each local place was accounted for, every heap identity was
+    /// released here, and every view ended. A handoff is NOT a release.
+    pub fn localsReleased(self: *const Ledger, first: usize, limit: usize) bool {
+        if (self.incomplete or self.trial != null or first > limit or limit > std.math.maxInt(Place)) return false;
+        if (self.bindings.count() != limit - first or (first == limit) != (self.resources.count() == 0)) return false;
+        for (first..limit) |slot| {
+            const cell = self.bindings.get(@intCast(slot)) orelse return false;
+            if (cell != .spent) return false;
+        }
+        var it = self.resources.valueIterator();
+        while (it.next()) |r| {
+            if (r.origin != .heap or r.duty != .released or r.received or
+                r.loans != 0 or r.exclusive or r.revision != null) return false;
+        }
+        return true;
+    }
+
     pub fn checkExit(self: *const Ledger) !void {
         switch (self.exit()) {
             .owed => return error.UnsettledDuty,
@@ -668,6 +686,30 @@ fn acquire(state: *Ledger, at: Place) !Ref {
 
 fn readView(state: *Ledger, source: Ref, at: Place) !Ref {
     return (try state.apply(.{ .lend = .{ .from = source, .to = at, .access = .shared, .scope = 1 } })).?;
+}
+
+test "text ledger: a settled handoff is not an explicit local discharge" {
+    var session: Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    try testing.expect(state.localsReleased(0, 0));
+    const item = try acquire(&state, 1);
+    const view = try readView(&state, item, 2);
+    try testing.expect(!state.localsReleased(1, 3));
+    _ = try state.apply(.{ .end = view });
+    try testing.expect(!state.localsReleased(1, 3));
+
+    var delivered = try state.fork();
+    defer delivered.deinit();
+    _ = try delivered.apply(.{ .handoff = .{ .from = item, .recipient = .caller } });
+    try testing.expect(delivered.exit() == .settled);
+    try testing.expect(!delivered.localsReleased(1, 3));
+    _ = try state.apply(.{ .release = item });
+    try testing.expect(state.localsReleased(1, 3));
+    try testing.expect(!state.localsReleased(0, 2));
+    try testing.expect(!state.localsReleased(1, 2));
+    state.incomplete = true;
+    try testing.expect(!state.localsReleased(1, 3));
 }
 
 test "text ledger: U1 fresh acquisition and local handoff do not identify a resource by place" {

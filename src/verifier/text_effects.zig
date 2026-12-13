@@ -162,6 +162,13 @@ fn place(operand: isa.Operand) !ledger.Place {
     return if (operand == .reg) operand.reg else error.MissingPlace;
 }
 
+fn borrowAccess(ops: [4]isa.Operand) ?ledger.Access {
+    if (ops[2] != .text or ops[3] != .cap_prefix or ops[3].cap_prefix != .borrow) return null;
+    if (std.mem.eql(u8, ops[2].text, "read")) return .shared;
+    if (std.mem.eql(u8, ops[2].text, "mut")) return .exclusive;
+    return null;
+}
+
 /// Project a verified local operand shape into the ledger's action type.
 /// Null is reserved for the explicit no-resource rule. Control flow,
 /// contracts, access/type checks and external boundaries have named proof
@@ -178,8 +185,7 @@ pub fn localAction(
         .lend => {
             const source = try place(ops[1]);
             const current = state.current(source) orelse return error.MissingBinding;
-            if (ops[2] != .text or ops[3] != .cap_prefix or ops[3].cap_prefix != .borrow) return error.MissingBorrowMode;
-            const access: ledger.Access = if (std.mem.eql(u8, ops[2].text, "read")) .shared else if (std.mem.eql(u8, ops[2].text, "mut")) .exclusive else return error.MissingBorrowMode;
+            const access = borrowAccess(ops) orelse return error.MissingBorrowMode;
             return .{ .lend = .{
                 .from = current.ref,
                 .to = try place(ops[0]),
@@ -702,6 +708,62 @@ pub const ScalarResult = struct {
         }
     }
 };
+
+/// Pre-body routing only. Use the flattened symbols, not the localized
+/// slots. Keep just static producer classes, never a second liveness or
+/// ownership ledger. Only commit and the final local discharge can prove
+/// the order, loan counts, actual consumption and return value.
+pub fn directDomain(allocator: std.mem.Allocator, decl: *const sig.FunctionSig, body: []const isa.Instruction) !bool {
+    if (body.len == 0 or decl.is_variadic or decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return false;
+    if (decl.kind != .normal and decl.kind != .exported) return false;
+    const last = &body[body.len - 1];
+    const formal: ?u32 = switch (decl.params.len) {
+        0 => if (ScalarResult.literalDomain(decl, last)) null else return false,
+        1 => blk: {
+            // Single unchanged fixed-integer formal, not a derived value.
+            const p = decl.params[0];
+            if (body.len == 1 or last.kind != .return_ or parameter(p) != .scalar or IntegerBinding.width(p.ty) == null or
+                decl.return_fallible or decl.return_nominal != null or (decl.return_cap orelse .by_value) != .by_value or
+                decl.return_ty != p.ty or decl.param_ids.len != 1 or decl.reg_ids.len == 0 or
+                decl.param_ids[0] != decl.reg_ids[0]) return false;
+            for (last.operands[1..]) |op| if (op != .none) return false;
+            switch (last.operands[0]) {
+                .text => |name| if (!std.mem.eql(u8, name, p.name)) return false,
+                .reg => |id| if (id != decl.param_ids[0]) return false,
+                else => return false,
+            }
+            break :blk decl.param_ids[0];
+        },
+        else => return false,
+    };
+    const Producer = enum { heap, direct_view };
+    var defs: std.AutoHashMapUnmanaged(u32, Producer) = .empty;
+    defer defs.deinit(allocator);
+    for (body[0 .. body.len - 1]) |*item| {
+        const ops = item.operands;
+        if (ops[0] != .reg or ops[0].reg == formal) return false;
+        const producer: Producer = switch (rule(item.kind)) {
+            .acquire => if (ops[1] == .imm_u64 and ops[1].imm_u64 > 0 and ops[2] == .none and ops[3] == .none)
+                .heap
+            else
+                return false,
+            .lend => if (ops[1] == .reg and defs.get(ops[1].reg) == .heap and borrowAccess(ops) != null)
+                .direct_view
+            else
+                return false,
+            .end_or_release => {
+                for (ops[1..]) |op| if (op != .none) return false;
+                if (!defs.contains(ops[0].reg)) return false;
+                continue;
+            },
+            else => return false,
+        };
+        const def = try defs.getOrPut(allocator, ops[0].reg);
+        if (def.found_existing) return false;
+        def.value_ptr.* = producer;
+    }
+    return true;
+}
 
 /// One sparse table per declaration, outside the resource/loan namespace.
 /// Only completed typed copies and initialized loads introduce locals.
