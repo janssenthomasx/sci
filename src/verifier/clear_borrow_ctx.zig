@@ -418,6 +418,18 @@ fn plainValueExit(exit: ExitKind, decl: *const sig.FunctionSig) bool {
     return (decl.return_cap orelse .by_value) == .by_value and decl.return_nominal == null and sig.isScalarPrimType(decl.return_ty);
 }
 
+/// Only an actual scalar binding on a complete local path qualifies.
+/// Scanning the legacy register state is still mandatory; a missing
+/// projection cannot certify either a release or an exit.
+pub fn localValueExit(vb: *const VerifyBodyCtx, id: u32, kind: ExitKind) @import("ownership_ledger.zig").Ledger.Exit {
+    if (!vb.isOrdinaryTextBody() or !vb.check_exit_leaks or vb.local_owners.incomplete) return .unverified;
+    if (!plainValueExit(kind, &vb.current_sig.?) or id >= vb.state.len) return .unverified;
+    if (vb.local_owners.current(id) != null or vb.origins[id] != null or vb.locks[id] != 0) return .unverified;
+    if (vb.interior_parent[id] != null or vb.interior_root[id] != null or vb.interior_first_child[id] != null) return .unverified;
+    if (vb.flags[id] & ~regFlagBranchCondition != regFlagEphemeralScalar or vb.state[id] != maskOf(.active)) return .unverified;
+    return vb.local_owners.exit();
+}
+
 // An allocation that is still owned here must be accounted for on
 // this path (R4/R20). No exact identity means unknown, never consumed.
 fn currentLocalOwner(exit: ExitKind, decl: *const sig.FunctionSig, state: *const @import("ownership_ledger.zig").Ledger, owner: LabelStateChange) bool {

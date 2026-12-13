@@ -46,15 +46,16 @@ pub const Blocks = struct {
                 entry.value_ptr.expected += 1;
             }
         }
-        // Only a fresh scalar-input body starts with no incoming duties.
-        if (self.targets.count() != 0) vb.local_owners.incomplete = false;
+        // A fresh scalar-input body starts with no incoming duties, even
+        // on a straight-line path with no label between entry and return.
+        vb.local_owners.incomplete = false;
     }
 
     /// Typed checks and the local transition have already succeeded.
-    /// Preserve straight-line checking even when a separate proof is
-    /// required: only the ability to propagate through a label is lost.
+    /// Preserve straight-line checking even when another proof is needed;
+    /// the projection can then prove neither a join nor a complete exit.
     pub fn step(self: *Blocks, vb: *Context, item: *const isa.Instruction, plan: effects.LocalPlan) !void {
-        if (vb.local_owners.incomplete or self.targets.count() == 0) return;
+        if (vb.local_owners.incomplete) return;
         switch (plan) {
             .action => |a| switch (a) {
                 .acquire, .move, .release, .lend, .end => return,

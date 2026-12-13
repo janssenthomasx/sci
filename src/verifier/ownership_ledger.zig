@@ -308,9 +308,30 @@ pub const Ledger = struct {
         return count;
     }
 
+    pub const Exit = union(enum) { unverified, settled, owed: Ref };
+
+    /// A return observes this path without mutating it. Diagnostics use
+    /// the lowest current place, never hash iteration or function history.
+    pub fn exit(self: *const Ledger) Exit {
+        var first: ?Ref = null;
+        var it = self.resources.valueIterator();
+        while (it.next()) |r| {
+            const at = switch (r.duty) {
+                .local, .pending => |ref| ref,
+                .handed, .released => continue,
+            };
+            if (first == null or at.place < first.?.place) first = at;
+        }
+        if (first) |at| return .{ .owed = at };
+        return if (self.incomplete) .unverified else .settled;
+    }
+
     pub fn checkExit(self: *const Ledger) !void {
-        if (self.outstanding() != 0) return error.UnsettledDuty;
-        if (self.incomplete) return error.MissingEvidence;
+        switch (self.exit()) {
+            .owed => return error.UnsettledDuty,
+            .unverified => return error.MissingEvidence,
+            .settled => {},
+        }
     }
 };
 
@@ -773,4 +794,24 @@ test "text ledger: explicit complete live projections are order independent" {
             try std.testing.expectEqual(1, common.outstanding());
         }
     }
+}
+
+test "text ledger: each value exit observes its own current duties without settling another path" {
+    var session: Session = .{};
+    var start = session.start(std.testing.allocator);
+    defer start.deinit();
+    const original = (try start.apply(.{ .acquire = .{ .at = 5, .origin = .heap } })).?;
+    const loan = (try start.apply(.{ .lend = .{ .from = original, .to = 7, .access = .shared, .scope = 8 } })).?;
+    var other = try start.fork();
+    defer other.deinit();
+    try std.testing.expect(start.exit().owed.same(original));
+    _ = try other.apply(.{ .end = loan });
+    const current = (try other.apply(.{ .move = .{ .from = original, .to = 2 } })).?;
+    try std.testing.expect(other.exit().owed.same(current));
+    _ = try other.apply(.{ .release = current });
+    try std.testing.expect(other.exit() == .settled);
+    try std.testing.expect(start.exit().owed.same(original));
+    try std.testing.expectEqual(1, try start.directCount(original));
+    other.restartProjection();
+    try std.testing.expect(other.exit() == .unverified);
 }

@@ -313,10 +313,32 @@ pub fn resolveReturn(vb: *const VerifyBodyCtx, item: *const inst.Instruction) Re
     return .{ .binding = .{ .id = id, .name = scope.nameOf(symbols, id) orelse supplied } };
 }
 
+const localValueExit = @import("clear_borrow_ctx.zig").localValueExit;
+var counted_values: if (is_test) std.atomic.Value(usize) else void = if (is_test) .init(0) else {};
+
 pub fn armReturn(vb: *VerifyBodyCtx, item: inst.Instruction, operand: ReturnOperand) ?VerifyBodyResult {
     switch (operand) {
         .unknown => |name| return unknownReturn(vb, item, name),
-        .binding => |value| if (consumeReturnValue(vb, item, value.name, value.id)) |tr| return tr,
+        .binding => |value| {
+            // Capture the proved duties before the typed return consumes
+            // the result. An ordinary scalar cannot carry any of them.
+            const account = localValueExit(vb, value.id, .ordinary);
+            if (consumeReturnValue(vb, item, value.name, value.id)) |tr| return tr;
+            switch (account) {
+                .unverified => {},
+                .settled => if (is_test) {
+                    _ = counted_values.fetchAdd(1, .monotonic);
+                },
+                .owed => |ref| {
+                    // Preserve exit diagnostic ordering. The next label
+                    // cannot erase this edge or settle it retroactively.
+                    if (vb.deferred_exit_leak == null) {
+                        const name = vb.current_scope.?.nameOf(&vb.metadata.symbols, ref.place);
+                        vb.deferred_exit_leak = trapReport(.memory_leak, item, vb.current_function_text, false, name, null, vb.state[ref.place], "local ownership remains at a scalar return", null).trap;
+                    }
+                },
+            }
+        },
         .literal => {},
     }
     vb.terminated = true;
@@ -399,5 +421,42 @@ test "text dispatch: an independently checked receiver gets exactly one local ar
                 .trap => return error.TestUnexpectedResult,
             }
         }
+    }
+}
+
+test "text dispatch: scalar returns account for straight-line and both explicit paths" {
+    const a = std.testing.allocator;
+    const source =
+        \\@export route_by_basic(weight: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    ticket = &parcel
+        \\    !ticket
+        \\    !parcel
+        \\    return weight
+        \\
+        \\@export route_by_priority(fast: u8) -> u8:
+        \\    parcel = alloc 8
+        \\    ticket = &parcel
+        \\    br fast -> L_EXPRESS, L_BASIC
+        \\L_BASIC:
+        \\    !ticket
+        \\    !parcel
+        \\    return fast
+        \\L_EXPRESS:
+        \\    !ticket
+        \\    !parcel
+        \\    return fast
+    ;
+    var flat = try @import("../flattener.zig").flatten(a, source);
+    defer flat.deinit(a);
+    for ([_]usize{ 1, 2 }) |jobs| {
+        counted_values.store(0, .monotonic);
+        const result = try @import("free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+        var owned = switch (result) {
+            .ok => |ok| ok,
+            .trap => return error.TestUnexpectedResult,
+        };
+        defer owned.deinit(a);
+        try std.testing.expectEqual(3, counted_values.load(.monotonic));
     }
 }
