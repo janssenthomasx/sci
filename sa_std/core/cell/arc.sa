@@ -17,15 +17,29 @@
     EXPAND ARC_DEFAULT_U64 %out_arc
 [END_MACRO]
 
+// The caller already owns a strong reference. Check for room before
+// publishing the increment, and recheck whenever the count changes.
 [MACRO] ARC_CLONE %arc_reg
-    __arc_old_strong_%arc_reg = atomic_rmw_add %arc_reg+ArcBox_strong, 1 as u64 acq_rel
+    jmp L_ARC_CLONE_READ_%arc_reg
+L_ARC_CLONE_READ_%arc_reg:
+    __arc_old_strong_%arc_reg = atomic_load %arc_reg+ArcBox_strong as u64 relaxed
     __arc_strong_overflow_%arc_reg = eq __arc_old_strong_%arc_reg, NUM_U64_MAX
-    br __arc_strong_overflow_%arc_reg -> L_ARC_CLONE_OVERFLOW_%arc_reg, L_ARC_CLONE_OK_%arc_reg
+    br __arc_strong_overflow_%arc_reg -> L_ARC_CLONE_OVERFLOW_%arc_reg, L_ARC_CLONE_TRY_%arc_reg
 L_ARC_CLONE_OVERFLOW_%arc_reg:
     panic(1501)
-L_ARC_CLONE_OK_%arc_reg:
+L_ARC_CLONE_TRY_%arc_reg:
+    __arc_next_strong_%arc_reg = add __arc_old_strong_%arc_reg, 1
+    __arc_seen_%arc_reg, __arc_cloned_%arc_reg = cmpxchg %arc_reg+ArcBox_strong, __arc_old_strong_%arc_reg, __arc_next_strong_%arc_reg as u64 acq_rel relaxed
+    !__arc_seen_%arc_reg
+    !__arc_next_strong_%arc_reg
     !__arc_strong_overflow_%arc_reg
     !__arc_old_strong_%arc_reg
+    br __arc_cloned_%arc_reg -> L_ARC_CLONE_OK_%arc_reg, L_ARC_CLONE_RETRY_%arc_reg
+L_ARC_CLONE_RETRY_%arc_reg:
+    !__arc_cloned_%arc_reg
+    jmp L_ARC_CLONE_READ_%arc_reg
+L_ARC_CLONE_OK_%arc_reg:
+    !__arc_cloned_%arc_reg
 [END_MACRO]
 
 [MACRO] ARC_CLONE_OUT %out_arc, %arc_reg
