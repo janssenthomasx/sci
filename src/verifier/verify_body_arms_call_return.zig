@@ -8,17 +8,13 @@ const builtinArgSpec = @import("sax_trap_report.zig").builtinArgSpec;
 const builtinGrantRequirement = @import("sax_trap_report.zig").builtinGrantRequirement;
 const builtinReturnCap = @import("sax_trap_report.zig").builtinReturnCap;
 const callPrefixMatchesParam = @import("sax_trap_report.zig").callPrefixMatchesParam;
-const clearBorrow = @import("clear_borrow_ctx.zig").clearBorrow;
 const exitRegisterSettled = @import("clear_borrow_ctx.zig").exitRegisterSettled;
 const constTrap = @import("const_trap.zig").constTrap;
-const consumeInteriorValue = @import("snapshot_merge_state_in_scope.zig").consumeInteriorValue;
+const consumeReturnValue = @import("collect_metadata.zig").consumeReturnValue;
 const consumeSourceValue = @import("collect_metadata.zig").consumeSourceValue;
-const hasActiveBorrowRefs = @import("const_trap.zig").hasActiveBorrowRefs;
 const hasInteriorTree = @import("const_trap.zig").hasInteriorTree;
-const isConstData = @import("reg_state_change.zig").isConstData;
 const isIdentLike = @import("reg_state_change.zig").isIdentLike;
 const isImmutableConst = @import("reg_state_change.zig").isImmutableConst;
-const isFrameBound = @import("collect_metadata.zig").isFrameBound;
 const maskOf = @import("reg_state_change.zig").maskOf;
 const packageGrantAllowsEntry = @import("sax_trap_report.zig").packageGrantAllowsEntry;
 const packageGrantEntry = @import("sax_trap_report.zig").packageGrantEntry;
@@ -257,85 +253,23 @@ pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier
 
 pub fn armReturn(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
     _ = classified;
-    if (item.operands[0] == .reg) {
-        const ret_id = item.operands[0].reg;
-        const ret_name = vb.current_scope.?.nameOf(&vb.metadata.symbols, ret_id) orelse vb.metadata.symbols.lookupName(vb.current_scope.?.globalId(ret_id)) orelse item.operands[0].text;
-        const idx: usize = @intCast(ret_id);
-        if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, ret_name, ret_id, vb.state, vb.flags)) |tr| {
-            return tr;
-        }
-        if ((vb.state[idx] & maskOf(.fallible)) != 0) {
-            if (vb.current_sig == null or vb.current_sig.?.return_fallible == false) {
-                return trapReport(.fallible_contract_mismatch, item, vb.current_function_text, vb.current_is_ffi_wrapper, ret_name, maskOf(.fallible), vb.state[idx], "fallible values must be propagated with ? or returned from a fallible function", null);
-            }
-            if (hasInteriorTree(vb.state, vb.interior_first_child, ret_id)) {
-                consumeInteriorValue(vb.state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, ret_id);
-            } else {
-                vb.state[idx] = maskOf(.consumed);
-            }
-        } else {
-            if ((vb.state[idx] & maskOf(.borrow_view)) == 0 and hasActiveBorrowRefs(vb.locks, ret_id)) {
-                return trapReport(.borrow_conflict, item, vb.current_function_text, vb.current_is_ffi_wrapper, ret_name, maskOf(.active), vb.state[idx], "borrow rules reject this access", null);
-            }
-            if (isFrameBound(vb.flags, vb.origins, vb.state, ret_id)) {
-                return trapReport(.stack_escape, item, vb.current_function_text, vb.current_is_ffi_wrapper, ret_name, maskOf(.active), vb.state[idx], "stack allocation cannot be returned", null);
-            }
-            if ((vb.flags[idx] & regFlagRawPointer) == 0) {
-                if ((vb.state[idx] & maskOf(.borrow_view)) != 0) {
-                    clearBorrow(vb.state, vb.flags, vb.origins, vb.locks, ret_id, &vb.interior);
-                } else if (hasInteriorTree(vb.state, vb.interior_first_child, ret_id)) {
-                    consumeInteriorValue(vb.state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, ret_id);
-                } else if ((vb.state[idx] & maskOf(.untracked)) == 0) {
-                    vb.state[idx] = maskOf(.consumed);
-                }
-            }
-        }
-    } else if (item.operands[0] == .text and isIdentLike(item.operands[0].text)) {
-        if (vb.current_scope) |scope| {
-            if (resolveScopedRegId(&scope, &vb.metadata.symbols, item.operands[0].text)) |ret_id| {
-                const idx: usize = @intCast(ret_id);
-                const ret_name = scope.nameOf(&vb.metadata.symbols, ret_id) orelse item.operands[0].text;
-                if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, item.operands[0].text, ret_id, vb.state, vb.flags)) |tr| {
-                    return tr;
-                }
-                if (isConstData(vb.flags, ret_id)) {
-                    return constTrap(item, vb.current_function_text, vb.current_is_ffi_wrapper, ret_name, vb.state[idx], "immutable registers cannot be returned by move");
-                }
-                if ((vb.state[idx] & maskOf(.fallible)) != 0) {
-                    if (vb.current_sig == null or vb.current_sig.?.return_fallible == false) {
-                        return trapReport(.fallible_contract_mismatch, item, vb.current_function_text, vb.current_is_ffi_wrapper, ret_name, maskOf(.fallible), vb.state[idx], "fallible values must be propagated with ? or returned from a fallible function", null);
-                    }
-                    if (hasInteriorTree(vb.state, vb.interior_first_child, ret_id)) {
-                        consumeInteriorValue(vb.state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, ret_id);
-                    } else {
-                        vb.state[idx] = maskOf(.consumed);
-                    }
-                } else {
-                    if ((vb.state[idx] & maskOf(.borrow_view)) == 0 and hasActiveBorrowRefs(vb.locks, ret_id)) {
-                        return trapReport(.borrow_conflict, item, vb.current_function_text, vb.current_is_ffi_wrapper, ret_name, maskOf(.active), vb.state[idx], "borrow rules reject this access", null);
-                    }
-                    if (isFrameBound(vb.flags, vb.origins, vb.state, ret_id)) {
-                        return trapReport(.stack_escape, item, vb.current_function_text, vb.current_is_ffi_wrapper, ret_name, maskOf(.active), vb.state[idx], "stack allocation cannot be returned", null);
-                    }
-                    if ((vb.flags[idx] & regFlagRawPointer) == 0) {
-                        if ((vb.state[idx] & maskOf(.borrow_view)) != 0) {
-                            clearBorrow(vb.state, vb.flags, vb.origins, vb.locks, ret_id, &vb.interior);
-                        } else if (hasInteriorTree(vb.state, vb.interior_first_child, ret_id)) {
-                            consumeInteriorValue(vb.state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, ret_id);
-                        } else if ((vb.state[idx] & maskOf(.untracked)) == 0) {
-                            vb.state[idx] = maskOf(.consumed);
-                        }
-                    }
-                }
-            } else {
-                return trapReport(.unknown_register, item, vb.current_function_text, vb.current_is_ffi_wrapper, item.operands[0].text, null, null, "register is not declared in the current scope", null);
-            }
-        } else {
-            return trapReport(.unknown_register, item, vb.current_function_text, vb.current_is_ffi_wrapper, item.operands[0].text, null, null, "register is not declared in the current scope", null);
-        }
+    const operand = item.operands[0];
+    if (operand == .reg or (operand == .text and isIdentLike(operand.text))) {
+        // Registers have already been localized. Resolve a name in the
+        // same function scope and hand both forms to the same gate.
+        const supplied = if (operand == .text) operand.text else "";
+        const scope = if (vb.current_scope) |*s| s else return unknownReturn(vb, item, supplied);
+        const symbols = &vb.metadata.symbols;
+        const id = if (operand == .reg) operand.reg else resolveScopedRegId(scope, symbols, supplied) orelse return unknownReturn(vb, item, supplied);
+        const name = scope.nameOf(symbols, id) orelse supplied;
+        if (consumeReturnValue(vb, item, name, id)) |tr| return tr;
     }
     vb.terminated = true;
     return null;
+}
+
+fn unknownReturn(vb: *const VerifyBodyCtx, item: inst.Instruction, name: []const u8) VerifyBodyResult {
+    return trapReport(.unknown_register, item, vb.current_function_text, vb.current_is_ffi_wrapper, name, null, null, "register is not declared in the current scope", null);
 }
 
 pub fn armVaStart(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {

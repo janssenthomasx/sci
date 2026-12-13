@@ -51,3 +51,64 @@ test "text try: a caller-borrowed catalog survives the quote's fallible subtotal
         }
     }
 }
+
+test "text return: a name and its localized slot have the same legal ownership result" {
+    const std = @import("std");
+    const a = std.testing.allocator;
+    const source =
+        \\@keep(^book: ptr) -> ^ptr:
+        \\    return book
+        \\
+        \\@export view(&catalog: ptr) -> &ptr:
+        \\    return catalog
+        \\
+        \\@export quote(cents: u64) -> u64:
+        \\    total = add cents, cents
+        \\    return total
+    ;
+    const maskOf = @import("verifier/reg_state_change.zig").maskOf;
+    const active = maskOf(.active);
+    const expected = [_]?RegStateChange{
+        .{ .reg = 0, .before = active, .after = maskOf(.consumed) },
+        .{ .reg = 0, .before = active | maskOf(.borrow_view) | maskOf(.locked_read), .after = 0 },
+        null, // The numeric addition is already untracked.
+    };
+    for ([_]usize{ 1, 2 }) |jobs| {
+        var flat = try @import("flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        // Preserve the exact declared identifiers. Only the encoding of
+        // these three return operands changes between verification passes.
+        for ([_]bool{ false, true }) |named| {
+            var count: usize = 0;
+            for (flat.instructions) |*item| {
+                if (item.kind != .return_) continue;
+                const name = switch (item.operands[0]) {
+                    .text => |text| text,
+                    .reg => |id| flat.symbols.lookupName(id).?,
+                    else => return error.TestUnexpectedResult,
+                };
+                item.operands[0] = if (named) .{ .text = name } else .{ .reg = flat.symbols.findId(name).? };
+                count += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 3), count);
+            const result = try @import("verifier/free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+            switch (result) {
+                .ok => |ok| {
+                    var owned = ok;
+                    defer owned.deinit(a);
+                    var seen: usize = 0;
+                    for (owned.annotated) |item| {
+                        if (item.base.kind != .return_) continue;
+                        if (expected[seen]) |change| {
+                            try std.testing.expectEqual(@as(usize, 1), item.delta.changes.len);
+                            try std.testing.expectEqualDeep(change, item.delta.changes[0]);
+                        } else try std.testing.expectEqual(@as(usize, 0), item.delta.changes.len);
+                        seen += 1;
+                    }
+                    try std.testing.expectEqual(expected.len, seen);
+                },
+                .trap => return error.TestUnexpectedResult,
+            }
+        }
+    }
+}

@@ -619,7 +619,60 @@ pub fn consumeSourceValue(
         return trapReport(.stack_escape, item, text, wrapper, name, maskOf(.active), state[id], reason, null);
     }
 
-    switch (sourceDisposition(vb.isOrdinaryTextBody(), state[id], flags[id], hasActiveBorrowRefs(vb.locks, id))) {
+    const action = sourceDisposition(vb.isOrdinaryTextBody(), state[id], flags[id], hasActiveBorrowRefs(vb.locks, id));
+    return applySourceDisposition(vb, item, name, id, action);
+}
+
+// Keep the named operand's existing const check in every mode. In a
+// normal text body, R5's explicit ownership return cannot move @const
+// data either, regardless of when the flattener interned the operand.
+// A non-writable local binding is NOT hard const data.
+fn rejectsReturnConst(flags: []const u8, id: u32, named: bool, ordinary_text: bool, cap_prefix: ?inst.CapPrefix) bool {
+    return isConstData(flags, id) and (named or (ordinary_text and cap_prefix == .move));
+}
+
+// A return ends the register's lifetime, unlike a local copy. Check
+// outstanding locks even on scalars and raw pointers, as before.
+fn returnDisposition(mask: u16, flags: u8, held: bool, tree: bool) SourceDisposition {
+    const view = mask & maskOf(.borrow_view) != 0;
+    if (!view and held) return .borrowed_owner;
+    if (flags & regFlagRawPointer != 0) return .copy;
+    if (view) return .end_view;
+    if (!tree and mask & maskOf(.untracked) != 0) return .copy;
+    return .consume;
+}
+
+pub fn consumeReturnValue(vb: *VerifyBodyCtx, item: inst.Instruction, name: []const u8, id: u32) ?VerifyBodyResult {
+    const text = vb.current_function_text;
+    const wrapper = vb.current_is_ffi_wrapper;
+    const mask = vb.state[id];
+    if (readCheck(item, text, wrapper, name, id, vb.state, vb.flags)) |tr| return tr;
+    const return_cap = if (vb.current_sig) |*decl| decl.return_cap else null;
+    if (rejectsReturnConst(vb.flags, id, item.operands[0] == .text, vb.isOrdinaryTextBody(), return_cap)) {
+        return constTrap(item, text, wrapper, name, mask, "immutable registers cannot be returned by move");
+    }
+    if (mask & maskOf(.fallible) != 0) {
+        if (vb.current_sig == null or !vb.current_sig.?.return_fallible) {
+            return trapReport(.fallible_contract_mismatch, item, text, wrapper, name, maskOf(.fallible), mask, "fallible values must be propagated with ? or returned from a fallible function", null);
+        }
+        return applySourceDisposition(vb, item, name, id, .consume);
+    }
+
+    const action = returnDisposition(mask, vb.flags[id], hasActiveBorrowRefs(vb.locks, id), hasInteriorTree(vb.state, vb.interior_first_child, id));
+    // Preserve the lock diagnostic ahead of the frame test. Neither
+    // a raw result nor a returned borrow gets to skip the latter.
+    if (action != .borrowed_owner and isFrameBound(vb.flags, vb.origins, vb.state, id)) {
+        return trapReport(.stack_escape, item, text, wrapper, name, maskOf(.active), mask, "stack allocation cannot be returned", null);
+    }
+    return applySourceDisposition(vb, item, name, id, action);
+}
+
+fn applySourceDisposition(vb: *VerifyBodyCtx, item: inst.Instruction, name: []const u8, id: u32, action: SourceDisposition) ?VerifyBodyResult {
+    const state = vb.state;
+    const flags = vb.flags;
+    const text = vb.current_function_text;
+    const wrapper = vb.current_is_ffi_wrapper;
+    switch (action) {
         .copy => return null,
         .end_view => clearBorrowCtx(state, flags, vb.origins, vb.locks, id, &vb.interior),
         .borrowed_owner => return trapReport(.borrow_conflict, item, text, wrapper, name, maskOf(.active), state[id], "borrow rules reject this access", null),
@@ -632,6 +685,31 @@ pub fn consumeSourceValue(
         },
     }
     return null;
+}
+
+test "text return: explicit owned results check constant data in either encoding" {
+    const expect = std.testing.expect;
+    const flags = [_]u8{ @import("reg_state_change.zig").regFlagImmutable, 0 };
+    inline for (.{ true, false }) |named| {
+        try expect(rejectsReturnConst(&flags, 0, named, true, .move));
+        try expect(!rejectsReturnConst(&flags, 1, named, true, .move));
+        try expect(rejectsReturnConst(&flags, 0, named, false, .move) == named);
+        try expect(rejectsReturnConst(&flags, 0, named, true, .borrow) == named);
+        try expect(rejectsReturnConst(&flags, 0, named, true, null) == named);
+    }
+}
+
+test "text return: final use is distinct from local copying" {
+    const expect = std.testing.expect;
+    const active = maskOf(.active);
+    try expect(returnDisposition(active | maskOf(.immutable), 0, false, false) == .consume);
+    try expect(returnDisposition(active, regFlagEphemeralScalar, false, false) == .consume);
+    try expect(returnDisposition(maskOf(.locked_read), 0, true, false) == .borrowed_owner);
+    try expect(returnDisposition(active, regFlagEphemeralScalar, true, false) == .borrowed_owner);
+    try expect(returnDisposition(active | maskOf(.borrow_view), 0, false, false) == .end_view);
+    try expect(returnDisposition(active, regFlagRawPointer, false, false) == .copy);
+    try expect(returnDisposition(maskOf(.untracked), 0, false, false) == .copy);
+    try expect(returnDisposition(maskOf(.untracked), 0, false, true) == .consume);
 }
 
 test "text ownership: a held owner cannot retire, a released owner can" {
