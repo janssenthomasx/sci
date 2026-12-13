@@ -535,50 +535,54 @@ const Receivers = @import("text_effects.zig").Receivers;
 /// not its declaration alone, with no incoming callee proofs. No recursion
 /// or joins are assumed. The regular verification pass remains authoritative
 /// for all diagnostics, annotations and gas accounting.
-fn checkReceivers(
+const ReceiverPass = struct {
     allocator: std.mem.Allocator,
     instructions: []const inst.Instruction,
     classified: []const classifier.ClassifiedLine,
     const_decls: []const const_decl.ConstDecl,
     metadata: *const CollectResult,
     options: VerifyOptions,
-    receivers: *Receivers,
-) !void {
-    const starts = metadata.function_starts.items;
-    for (metadata.sigs.items, 0..) |*decl, i| {
-        const proof = receivers.entries.getPtr(decl.name) orelse continue;
-        const first = metadata.sig_index_by_name.get(decl.name) orelse continue;
-        if (first != i) {
-            proof.* = null; // Ambiguous declarations cannot certify a target.
-            continue;
+
+    fn compatibility(self: ReceiverPass, receivers: *Receivers) !void {
+        try receivers.compatibility(self.allocator);
+        if (receivers.entries.count() == 0) return;
+        const starts = self.metadata.function_starts.items;
+        for (self.metadata.sigs.items, 0..) |*decl, i| {
+            const proof = receivers.entries.getPtr(decl.name) orelse continue;
+            const first = self.metadata.sig_index_by_name.get(decl.name) orelse continue;
+            if (first != i) {
+                proof.* = null; // Ambiguous declarations cannot certify a target.
+                continue;
+            }
+            if (i != decl.id or i >= starts.len) continue;
+            const end = if (i + 1 < starts.len) starts[i + 1] else self.instructions.len;
+            proof.* = try self.check(i, starts[i], end);
         }
+    }
+
+    pub fn check(self: ReceiverPass, i: usize, start: usize, end: usize) !?Receivers.Proof {
+        const decl = &self.metadata.sigs.items[i];
         const owner = Receivers.formal(decl);
         const scalar = if (owner == null) Receivers.scalar(decl) else null;
         const read = owner == null and scalar == null and decl.params.len == 1 and decl.params[0].cap == .borrow;
-        if (owner == null and scalar == null and !read) continue;
-        if (i != decl.id or i >= starts.len) continue;
-        const start = starts[i];
-        const end = if (i + 1 < starts.len) starts[i + 1] else instructions.len;
-        const body = instructions[start..end];
-        if ((scalar != null and body.len != 2) or (read and (body.len != 3 or body[1].kind != .load))) continue;
-        if (!Receivers.leaf(body)) continue;
-        const result = try verifyBody(allocator, body, classified[start..end], const_decls, metadata, i, true, options.package_grants, null, options.default_immutable);
+        if (owner == null and scalar == null and !read) return null;
+        const body = self.instructions[start..end];
+        if ((scalar != null and body.len != 2) or (read and (body.len != 3 or body[1].kind != .load))) return null;
+        if (!Receivers.leaf(body)) return null;
+        const result = try verifyBody(self.allocator, body, self.classified[start..end], self.const_decls, self.metadata, i, true, self.options.package_grants, null, self.options.default_immutable);
         switch (result) {
-            .trap => continue, // No proof. The ordinary pass orders reports.
+            .trap => return null,
             .ok => |checked| {
-                defer freeAnnotatedSlice(allocator, checked.annotated);
-                if (checked.annotated.len != body.len) continue;
-                if (owner) |target| {
-                    proof.* = Receivers.ownedProof(decl, target, checked.annotated);
-                } else if (read) {
-                    proof.* = Receivers.readProof(decl, checked.annotated);
-                } else if (Receivers.scalarResult(checked.annotated)) {
-                    proof.* = .{ .scalar = scalar.? };
-                }
+                defer freeAnnotatedSlice(self.allocator, checked.annotated);
+                if (checked.annotated.len != body.len) return null;
+                if (owner) |target| return Receivers.ownedProof(decl, target, checked.annotated);
+                if (read) return Receivers.readProof(decl, checked.annotated);
+                if (Receivers.scalarResult(checked.annotated)) return .{ .scalar = scalar.? };
+                return null;
             },
         }
     }
-}
+};
 
 pub fn verifyWithOptions(
     allocator: std.mem.Allocator,
@@ -684,7 +688,7 @@ fn verifyCore(
 
     const has_predecoded_metadata = options.predecoded_symbol_names.len != 0 or options.predecoded_function_sigs.len != 0;
     const text_body = ordinary_text and !has_predecoded_metadata and options.sax_context == null;
-    var receivers: Receivers = .{};
+    var receivers: Receivers = .{ .undecided = if (planned) .empty else null };
     defer receivers.deinit(allocator);
     var metadata = (if (has_predecoded_metadata)
         collectPredecodedMetadata(allocator, options.predecoded_symbol_names, options.predecoded_function_sigs, const_decls)
@@ -715,22 +719,25 @@ fn verifyCore(
 
     const selection = if (planned) try schedule.Selection.choose(&metadata, instructions, const_decls.len != 0) else {};
     defer if (planned) selection.deinit(allocator);
-    // Only request a read proof for a one-to-one edge in the selected
-    // verification plan. No general borrow summary is populated for callers.
+    const pass = ReceiverPass{
+        .allocator = allocator,
+        .instructions = instructions,
+        .classified = classified_lines,
+        .const_decls = const_decls,
+        .metadata = &metadata,
+        .options = options,
+    };
     if (planned and selection == .strict) {
-        for (selection.strict.plans) |*plan| {
-            if (plan.receive != null and plan.readOnly())
-                try receivers.request(allocator, plan.scope.decl.name);
-        }
+        receivers.discard(allocator);
+        const selected = selection.strict;
+        try selected.calls.preflight(selected.plans, pass, &receivers);
+        if (selected.calls.slots.len != 0) metadata.checked_receivers = &receivers;
+        // Preflight cannot discharge a single final body obligation.
+        metadata.exit_plans = selected.plans;
+    } else {
+        try pass.compatibility(&receivers);
+        if (receivers.entries.count() != 0) metadata.checked_receivers = &receivers;
     }
-    if (receivers.entries.count() != 0) {
-        try checkReceivers(allocator, instructions, classified_lines, const_decls, &metadata, options, &receivers);
-        metadata.checked_receivers = &receivers;
-    }
-
-    // Plans are authoritative only on this planned pass. Preflighting a
-    // receiver above is not a substitute for checking its actual body.
-    if (planned and selection == .strict) metadata.exit_plans = selection.strict.plans;
     const chunks = try buildVerifyChunks(allocator, instructions);
     defer allocator.free(chunks);
     if (options.stage_reporter) |reporter| reporter.report("after_chunks", chunks.len, instructions.len);

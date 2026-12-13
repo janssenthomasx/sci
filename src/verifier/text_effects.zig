@@ -249,13 +249,52 @@ pub fn localOwner(state: *const ledger.Ledger, decl: *const sig.FunctionSig, own
     return state.current(owner.reg).?.ref;
 }
 
-/// Indexed by the already parsed call name, but accepted only when the
-/// declaration ID and sole formal symbol match a checked body. Never infer
-/// a receiving capability from the spelling, a prefix or a return type.
+/// Strict callers resolve only the preflight made for this very leaf in
+/// the selected batch. Compatibility has its own name directory. Neither
+/// a spelling nor a capability prefix is evidence of a checked body.
 pub const Receivers = struct {
     pub const Read = struct { formal: ledger.Formal, offset: u64, ty: sig.PrimType };
     pub const Proof = union(enum) { owned: ledger.Formal, returns_input: ledger.Formal, scalar: ledger.Formal, read: Read };
     entries: std.StringHashMapUnmanaged(?Proof) = .empty,
+    undecided: ?std.ArrayList([]const u8) = null,
+    strict: ?[]const ExitPlan = null,
+
+    // Parsing precedes selection. Keep only the already allocated callee
+    // bytes until then; do not look up names, reparse or intern new symbols.
+    pub fn remember(self: *Receivers, allocator: std.mem.Allocator, parsed: *@import("../referee/call.zig").ParsedCall) !void {
+        const pending = if (self.undecided) |*q| q else return self.request(allocator, parsed.callee);
+        try pending.append(allocator, parsed.callee);
+        parsed.callee = &.{};
+    }
+
+    pub fn discard(self: *Receivers, allocator: std.mem.Allocator) void {
+        const pending = if (self.undecided) |*q| q else return;
+        for (pending.items) |name| allocator.free(name);
+        pending.deinit(allocator);
+        self.undecided = null;
+    }
+
+    pub fn compatibility(self: *Receivers, allocator: std.mem.Allocator) !void {
+        if (self.strict != null) return error.WrongTextReceiver;
+        const pending = if (self.undecided) |*q| q else return;
+        defer self.discard(allocator);
+        for (pending.items) |*name| {
+            const entry = try self.entries.getOrPut(allocator, name.*);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = null;
+            name.* = &.{}; // Transferred to the existing compatibility map.
+        }
+    }
+
+    fn find(self: *const Receivers, decl: *const sig.FunctionSig) ?Proof {
+        const plans = self.strict orelse return self.entries.get(decl.name) orelse null;
+        if (decl.id >= plans.len) return null;
+        const slot = plans[decl.id].receiverSlot() orelse return null;
+        const checked = slot.prior orelse return null;
+        // The final signature slice may have moved: the declaration's
+        // owned name bytes move with it. Never visit the old decl pointer.
+        return if (slot.node.definition == decl.id and std.meta.eql(checked.name, decl.name)) checked.proof else null;
+    }
 
     pub fn request(self: *Receivers, allocator: std.mem.Allocator, name: []const u8) !void {
         if (self.entries.contains(name)) return;
@@ -265,6 +304,7 @@ pub const Receivers = struct {
     }
 
     pub fn deinit(self: *Receivers, allocator: std.mem.Allocator) void {
+        self.discard(allocator);
         var keys = self.entries.keyIterator();
         while (keys.next()) |key| allocator.free(key.*);
         self.entries.deinit(allocator);
@@ -386,7 +426,7 @@ pub const ScalarPair = struct {
 
     pub fn capture(caller: *const sig.FunctionSig, input: u32, checked: *const Receivers, callee: *const sig.FunctionSig, source: u32, payload: u32) ?ScalarPair {
         const pair = contract(caller, input, callee, source, payload) orelse return null;
-        const proof = (checked.entries.get(callee.name) orelse return null) orelse return null;
+        const proof = checked.find(callee) orelse return null;
         if (proof != .scalar or !std.meta.eql(proof.scalar, pair.target)) return null;
         return pair;
     }
@@ -448,7 +488,7 @@ pub const ArgumentSite = struct {
 
     pub fn capture(state: *const ledger.Ledger, caller: *const sig.FunctionSig, owner: regs.LabelStateChange, receivers: *const Receivers, callee: *const sig.FunctionSig, dest: ?u32) ?ArgumentSite {
         if (caller.id == callee.id or dest == owner.reg) return null;
-        const checked = (receivers.entries.get(callee.name) orelse return null) orelse return null;
+        const checked = receivers.find(callee) orelse return null;
         const target = Receivers.formal(callee) orelse return null;
         const proof = switch (checked) {
             .owned, .returns_input => |f| f,
@@ -1045,17 +1085,20 @@ pub const ExitPlan = struct {
             return .{ .formal = self.target, .ty = self.ty, .offset = self.read_offset orelse return null };
         }
 
+        fn required(self: *const Link) Receivers.Proof {
+            return if (self.reader()) |wanted| .{ .read = wanted } else .{ .owned = self.target };
+        }
+
         // Lookup is only a prerequisite. Both kinds of transfer must
         // name the same verified formal and match its declared effect.
         // No alias, returned resource or retained-view summary here.
         fn prechecked(self: *const Link, table: ?*const Receivers, decl: *const sig.FunctionSig) ?Receivers.Proof {
             const checked = table orelse return null;
-            const proof = (checked.entries.get(decl.name) orelse return null) orelse return null;
+            const proof = checked.find(decl) orelse return null;
             const cap: isa.CapPrefix = if (self.read_offset != null) .borrow else .move;
             if (decl.return_ty != self.ty or
                 !std.meta.eql(Receivers.pointerFormal(decl, cap) orelse return null, self.target)) return null;
-            const required: Receivers.Proof = if (self.reader()) |wanted| .{ .read = wanted } else .{ .owned = self.target };
-            return if (std.meta.eql(proof, required)) proof else null;
+            return if (std.meta.eql(proof, self.required())) proof else null;
         }
     };
     pub fn readOnly(self: *const ExitPlan) bool {
@@ -1076,6 +1119,12 @@ pub const ExitPlan = struct {
 
     pub fn receiptCount(self: *const ExitPlan) usize {
         return if (self.leaf != null or self.adjacent != null) 1 else self.endpointCount();
+    }
+
+    fn receiverSlot(self: *const ExitPlan) ?*CallProof {
+        if (self.leaf) |leaf| return if (leaf.requested) self.scalar_proof else null;
+        const edge = if (self.receive) |*r| r else return null;
+        return if (edge.leaf == edge) edge.proof else null;
     }
 
     fn linkAt(self: *const ExitPlan, ordinal: usize) ?*const Link {
@@ -1319,12 +1368,14 @@ pub const ExitPlan = struct {
         // Immutable after routing. The same endpoint owns its worker's
         // receipt and its position in the batch-wide signing order.
         node: Node = .{},
+        prior: ?struct { name: []const u8, proof: Receivers.Proof } = null,
         finished: ?union(enum) { resource: End, scalar: ScalarEnd } = null,
         trace: Trace = .{},
         final: union(enum) { pending, signed: Authority, claimed: Claim, scalar_leaf: ledger.Formal, question: *const CallProof } = .pending,
 
         const Node = struct {
             index: ?usize = null,
+            definition: ?u32 = null, // non-null only at a bound receiver
             edge: ?*const Link = null,
             recipient: ?*CallProof = null,
             earlier: ?*CallProof = null,
@@ -1366,7 +1417,7 @@ pub const ExitPlan = struct {
                             const target = call_site.pair.target.declaration;
                             if (target >= plans.len) return error.WrongTextReceiver;
                             sender.node.recipient = plans[target].scalar_proof orelse return error.MissingTextReceiver;
-                        }
+                        } else sender.node.definition = @intCast(id);
                         at += 1;
                         continue;
                     }
@@ -1380,7 +1431,7 @@ pub const ExitPlan = struct {
                             const target = edge.leaf orelse return error.MissingTextReceiver;
                             slot.node.recipient = target.proof orelse return error.MissingTextReceiver;
                             slot.node.earlier = prior;
-                        }
+                        } else slot.node.definition = @intCast(id);
                         prior = slot;
                         at += 1;
                     }
@@ -1426,6 +1477,47 @@ pub const ExitPlan = struct {
                     }
                 }
                 return first;
+            }
+
+            // Visit only real sinks in this order. A shared leaf has one
+            // slot even if several callers require its effect. A relay
+            // cannot masquerade as a sink. Publish nothing to workers
+            // until the last declaration has passed its typed body check.
+            pub fn preflight(self: Plan, plans: []const ExitPlan, pass: anytype, receivers: *Receivers) !void {
+                const issuer = pass.metadata;
+                const starts = issuer.function_starts.items;
+                if (receivers.strict != null or receivers.undecided != null or receivers.entries.count() != 0 or
+                    issuer.checked_receivers != null or issuer.exit_plans.len != 0 or
+                    plans.len != starts.len or plans.len != issuer.sigs.items.len) return error.WrongTextReceiver;
+                var current = self.first;
+                for (0..self.slots.len) |_| {
+                    const slot = current orelse return error.MissingTextReceiver;
+                    const node = &slot.node;
+                    if (!node.belongs(self.slots) or node.state != .next or slot.prior != null or
+                        slot.finished != null or slot.final != .pending) return error.WrongTextReceiver;
+                    current = node.state.next;
+                    const id = node.definition orelse {
+                        if (node.recipient == null) return error.MissingTextReceiver;
+                        continue;
+                    };
+                    if (node.recipient != null or node.earlier != null or id >= plans.len) return error.WrongTextReceiver;
+                    const plan = &plans[id];
+                    const decl = &issuer.sigs.items[id];
+                    const start = starts[id];
+                    const end = if (id + 1 < starts.len) starts[id + 1] else pass.instructions.len;
+                    if (decl.id != id or plan.scope.decl != decl or plan.scope.issuer != @as(*const anyopaque, issuer) or
+                        plan.receiverSlot() != slot or start >= end or end > pass.instructions.len or
+                        !std.meta.eql(plan.scope.input, pass.instructions[start..end])) return error.WrongTextReceiver;
+                    const required: Receivers.Proof = if (plan.leaf) |leaf|
+                        .{ .scalar = leaf.target }
+                    else
+                        (plan.receive orelse return error.WrongTextReceiver).required();
+                    const actual = (try pass.check(id, start, end)) orelse return error.MissingTextReceiver;
+                    if (!std.meta.eql(actual, required)) return error.WrongTextReceiver;
+                    slot.prior = .{ .name = decl.name, .proof = actual };
+                }
+                if (current != null) return error.WrongTextReceiver;
+                receivers.strict = plans;
             }
 
             /// Workers have joined and the complete annotations match
@@ -1608,7 +1700,7 @@ pub const ExitPlan = struct {
                 } else {
                     const leaf = plan.leaf orelse return false;
                     const table = issuer.checked_receivers orelse return false;
-                    const proof = (table.entries.get(self.signature.name) orelse return false) orelse return false;
+                    const proof = table.find(&self.signature) orelse return false;
                     if (slot.node.recipient != null or !leaf.requested or proof != .scalar or
                         !std.meta.eql(leaf.target, proof.scalar) or
                         !std.meta.eql(proof.scalar, Receivers.scalar(&self.signature) orelse return false) or
@@ -4647,6 +4739,115 @@ test "text dispatch: both successor obligations require the header's actual clos
         missing = credit;
         try expect(!missing.record(scope, different) and missing.seal() == null);
         try expect(credit.record(scope, row) and credit.seal() != null);
+    }
+}
+
+test "text dispatch: graph preflight preserves the compatibility directory only when selected" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |compat| {
+        var table: Receivers = .{ .undecided = .empty };
+        defer table.deinit(a);
+        for (0..2) |_| {
+            var parsed = try @import("../referee/call.zig").parseCall(a, "price = call @subtotal(cents)");
+            defer parsed.deinit(a);
+            try table.remember(a, &parsed);
+        }
+        try std.testing.expect(table.entries.count() == 0 and table.undecided.?.items.len == 2);
+        if (compat) {
+            try table.compatibility(a);
+            try std.testing.expect(table.entries.count() == 1 and table.entries.get("subtotal").? == null);
+        } else {
+            table.discard(a);
+            try std.testing.expect(table.entries.count() == 0);
+        }
+        try std.testing.expect(table.undecided == null);
+    }
+}
+
+test "text dispatch: graph preflight checks one shared declaration, never the caller or a namesake" {
+    const expect = std.testing.expect;
+    const a = std.testing.allocator;
+    // Abstract receipts only. The pass can observe which declaration and
+    // slice it was asked to check, never actual instruction contents.
+    const Pass = struct {
+        metadata: *const regs.CollectResult,
+        instructions: []const isa.Instruction,
+        outcome: ?Receivers.Proof,
+        visits: usize = 0,
+
+        pub fn check(self: *@This(), id: usize, start: usize, end: usize) !?Receivers.Proof {
+            try expect(id == 2 and start == 8 and end == 10);
+            self.visits += 1;
+            return self.outcome;
+        }
+    };
+    const leaf = sig.FunctionSig{
+        .id = 2,
+        .kind = .normal,
+        .name = "subtotal",
+        .params = &.{.{ .name = "cents", .ty = .u64, .cap = .by_value }},
+        .reg_ids = &.{31},
+        .param_ids = &.{31},
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 8,
+        .return_ty = .u64,
+        .return_cap = null,
+        .return_fallible = true,
+    };
+    const target = Receivers.scalar(&leaf).?;
+    var decls = [_]sig.FunctionSig{ leaf, leaf, leaf };
+    var sites: [10]isa.Instruction = undefined;
+    var other: [10]isa.Instruction = undefined;
+    var starts = [_]usize{ 0, 4, 8 };
+    var owner: regs.CollectResult = undefined;
+    owner.exit_plans = &.{};
+    owner.checked_receivers = null;
+    owner.sigs.items = &decls;
+    owner.function_starts.items = &starts;
+    const Outcome = enum { foreign, absent, different, checked };
+    for ([_]Outcome{ .foreign, .absent, .different, .checked }) |outcome| {
+        var plans: [3]ExitPlan = undefined;
+        for (decls[0..2], [_][]const u8{ "charge", "quote" }, 0..) |*decl, name, i| {
+            decl.id = @intCast(i);
+            decl.name = name;
+            decl.reg_ids = &.{ 31, 32, 33 };
+            const pair = ScalarPair.contract(decl, 0, &leaf, 1, 2).?;
+            plans[i] = .{
+                .scope = .{ .issuer = &owner, .decl = decl, .input = sites[starts[i]..starts[i + 1]] },
+                .adjacent = .{ .pair = pair, .at = 1 },
+            };
+        }
+        plans[2] = .{ .scope = .{ .issuer = &owner, .decl = &decls[2], .input = sites[8..] }, .leaf = .{ .target = target } };
+        try expect(ExitPlan.linkCalls(&plans));
+        const batch = try ExitPlan.CallProof.Plan.prepare(a, &plans, 3);
+        defer a.free(batch.slots);
+        var table: Receivers = .{};
+        defer table.deinit(a);
+        var pass = Pass{
+            .metadata = &owner,
+            .instructions = if (outcome == .foreign) &other else &sites,
+            .outcome = switch (outcome) {
+                .absent => null,
+                .different => .{ .owned = target },
+                else => .{ .scalar = target },
+            },
+        };
+        const result = batch.preflight(&plans, &pass, &table);
+        switch (outcome) {
+            .absent => try std.testing.expectError(error.MissingTextReceiver, result),
+            .foreign, .different => try std.testing.expectError(error.WrongTextReceiver, result),
+            .checked => {
+                try result;
+                try expect(std.meta.eql(table.find(&decls[2]).?.scalar, target));
+                var namesake = decls[2];
+                namesake.id = 0;
+                try expect(table.find(&namesake) == null);
+                try std.testing.expectError(error.WrongTextReceiver, batch.preflight(&plans, &pass, &table));
+            },
+        }
+        try expect(pass.visits == @intFromBool(outcome != .foreign));
+        try expect((table.strict != null) == (outcome == .checked) and table.entries.count() == 0);
+        for (batch.slots) |slot| try expect(slot.finished == null and slot.final == .pending);
     }
 }
 

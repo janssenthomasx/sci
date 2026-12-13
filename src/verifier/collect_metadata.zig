@@ -160,13 +160,13 @@ pub fn collectMetadata(
         if (parseInstructionCallForVerifier(allocator, &symbols, item)) |parsed0| {
             var parsed = parsed0;
             defer parsed.deinit(allocator);
-            // Reuse the existing parser. A request is not a body proof;
-            // the target may be declared later in this same input.
+            // Keep the parser's spelling for the compatibility route only.
+            // A planned pass has not selected its route at this point.
             if (requests) |set| {
                 if (item.kind == .call and !parsed.is_indirect and parsed.args.len == 1) {
                     const prefix = parsed.args[0].prefix;
                     const question = prefix == .by_value and parsed.dest != null and inst_idx + 1 < instructions.len and @import("text_effects.zig").rule(instructions[inst_idx + 1].kind) == .success_or_early_exit;
-                    if (prefix == .move or question) try set.request(allocator, parsed.callee);
+                    if (prefix == .move or question) try set.remember(allocator, &parsed);
                 }
             }
             if (parsed.dest) |dest| {
