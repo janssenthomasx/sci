@@ -330,8 +330,7 @@ pub fn armBorrow(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
 }
 
 pub fn armMove(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
-    if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags)) |tr| return tr;
-    if (consumeSourceValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags, vb.origins, vb.locks, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, false, &vb.interior)) |tr| return tr;
+    if (consumeSourceValue(vb, item, classified.parts[0], item.operands[0].reg, .explicit)) |tr| return tr;
     return null;
 }
 
@@ -369,8 +368,7 @@ pub fn armTransfer(vb: *VerifyBodyCtx, item: inst.Instruction, classified: class
     // Value retires exactly like a `^` move-out -> Consumed, so
     // the function-exit leak check is satisfied without an
     // opaque emitter-side marker.
-    if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[1], item.operands[1].reg, vb.state, vb.flags)) |tr| return tr;
-    if (consumeSourceValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[1], item.operands[1].reg, vb.state, vb.flags, vb.origins, vb.locks, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, false, &vb.interior)) |tr| return tr;
+    if (consumeSourceValue(vb, item, classified.parts[1], item.operands[1].reg, .explicit)) |tr| return tr;
     // Record the obligation on the container with a single
     // `owns_children` bit. This is deliberately a boolean, not a
     // count: deep-drop pairing is NOT implemented and is not

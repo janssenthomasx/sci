@@ -64,7 +64,7 @@ pub fn armAssign(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
     }
     vb.flags[dst_id] |= derived;
     if (item.operands[1] == .reg and item.operands[1].reg != dst_id) {
-        if (consumeSourceValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[1], item.operands[1].reg, vb.state, vb.flags, vb.origins, vb.locks, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, true, &vb.interior)) |tr| return tr;
+        if (consumeSourceValue(vb, item, classified.parts[1], item.operands[1].reg, .assignment)) |tr| return tr;
     }
     return null;
 }
@@ -185,7 +185,7 @@ pub fn armNative(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
 /// the address bit joins: ownership, cleanup and borrow origins do not.
 fn checkTextJoin(vb: *const VerifyBodyCtx, item: inst.Instruction, entry: *LabelSnapshot, target: u32) ?VerifyBodyResult {
     if (checkCallerBorrowJoin(vb, item, entry)) |tr| return tr;
-    if (vb.tracksFrameAddresses() and !vb.defined_labels.contains(target)) {
+    if (vb.isOrdinaryTextBody() and !vb.defined_labels.contains(target)) {
         mergeFrameAddresses(entry.changes, vb.state, vb.flags);
     }
     return null;

@@ -18,6 +18,7 @@ const CollectResult = @import("reg_state_change.zig").CollectResult;
 const derivedFrameFlag = @import("reg_state_change.zig").derivedFrameFlag;
 const LabelStateChange = @import("reg_state_change.zig").LabelStateChange;
 const InteriorContext = @import("reg_state_change.zig").InteriorContext;
+const VerifyBodyCtx = @import("verify_body_ctx.zig").VerifyBodyCtx;
 const VerifyBodyResult = @import("reg_state_change.zig").VerifyBodyResult;
 const addScopeReg = @import("sax_trap_report.zig").addScopeReg;
 const addTextReferencedConsts = @import("sax_trap_report.zig").addTextReferencedConsts;
@@ -30,6 +31,7 @@ const constTrap = @import("const_trap.zig").constTrap;
 const consumeInteriorValue = @import("snapshot_merge_state_in_scope.zig").consumeInteriorValue;
 const finalizeFunctionScope = @import("sax_trap_report.zig").finalizeFunctionScope;
 const freeSigs = @import("clear_borrow_ctx.zig").freeSigs;
+const hasActiveBorrowRefs = @import("const_trap.zig").hasActiveBorrowRefs;
 const hasInteriorPtr = @import("const_trap.zig").hasInteriorPtr;
 const hasInteriorTree = @import("const_trap.zig").hasInteriorTree;
 const isConstData = @import("reg_state_change.zig").isConstData;
@@ -567,74 +569,92 @@ pub fn assignValue(
     return assignValueCtx(item, function_text, is_ffi_wrapper, name, id, state, flags, mask, interior);
 }
 
-pub fn consumeSourceValueCtx(
+const SourceDisposition = enum { copy, end_view, borrowed_owner, consume };
+
+/// All direct source uses and moved call arguments share the same
+/// disposition. A shared lock permits reading a value, not retiring
+/// its owner (R5). Consult only the live local slot, not a spelling or
+/// a use of a different binding elsewhere in the function.
+fn sourceDisposition(text_body: bool, state: u16, flags: u8, has_borrows: bool) SourceDisposition {
+    if (flags & (regFlagRawPointer | regFlagEphemeralScalar) != 0 or state & maskOf(.untracked) != 0) return .copy;
+    if (state & maskOf(.borrow_view) != 0) return .end_view;
+    const live_owner = state & (maskOf(.active) | maskOf(.locked_read) | maskOf(.locked_mut)) != 0 and
+        state & (maskOf(.interior_ptr) | maskOf(.ffi_borrow)) == 0;
+    if (text_body and live_owner and has_borrows) return .borrowed_owner;
+    return .consume;
+}
+
+/// Assignments already checked the read before binding the destination.
+/// Keep diagnostic precedence for arguments (hard const before read)
+/// and explicit move / transfer (read before hard const).
+pub fn consumeSourceValue(
+    vb: *VerifyBodyCtx,
     item: inst.Instruction,
-    function_text: ?[]const u8,
-    is_ffi_wrapper: bool,
     name: []const u8,
     id: u32,
-    state: []u16,
-    flags: []u8,
-    origins: []?u32,
-    locks: []u16,
-    interior_parent: []?u32,
-    interior_first_child: []?u32,
-    interior_next_sibling: []?u32,
-    allow_const_copy: bool,
-    interior: *InteriorContext,
+    use: enum { assignment, explicit, argument },
 ) ?VerifyBodyResult {
-    const idx: usize = @intCast(id);
-    if (allow_const_copy and isImmutableConst(state, flags, id)) return null;
+    const state = vb.state;
+    const flags = vb.flags;
+    const text = vb.current_function_text;
+    const wrapper = vb.current_is_ffi_wrapper;
+    if (use == .explicit) {
+        if (readCheck(item, text, wrapper, name, id, state, flags)) |tr| return tr;
+    }
+    if (use == .assignment and isImmutableConst(state, flags, id)) return null;
     if (isConstData(flags, id)) {
-        return constTrap(item, function_text, is_ffi_wrapper, name, state[idx], "immutable registers cannot be moved");
+        return constTrap(item, text, wrapper, name, state[id], "immutable registers cannot be moved");
     }
+    if (use == .argument) {
+        if (readCheck(item, text, wrapper, name, id, state, flags)) |tr| return tr;
+    }
+
     // Local assignments preserve derived provenance on their destination.
-    // Keep the existing direct-allocation rule for those assignments.
-    const frame_bound = if (item.kind == .assign)
-        isStackAllocated(flags, origins, state, id)
+    const frame_bound = if (use == .assignment)
+        isStackAllocated(flags, vb.origins, state, id)
     else
-        isFrameBound(flags, origins, state, id);
+        isFrameBound(flags, vb.origins, state, id);
     if (frame_bound) {
-        return trapReport(.stack_escape, item, function_text, is_ffi_wrapper, name, maskOf(.active), state[idx], "stack allocation cannot be moved out of its function", null);
+        const reason: []const u8 = if (use == .argument) "stack allocation cannot be passed by move" else "stack allocation cannot be moved out of its function";
+        return trapReport(.stack_escape, item, text, wrapper, name, maskOf(.active), state[id], reason, null);
     }
-    if ((flags[idx] & regFlagRawPointer) != 0) return null;
-    // VERIFIER-BFULL (G4): scalars are freely copyable — assigning,
-    // moving or transferring a scalar must not consume the source
-    // (`y = x; z = x` and `f(x); g(x)` stay legal). Untracked values
-    // (op results, raw casts) carry no obligation either and are
-    // equally copyable. Borrow views never carry the ephemeral flag
-    // (setBorrowState clears flags), so this cannot swallow a borrow.
-    if ((flags[idx] & regFlagEphemeralScalar) != 0) return null;
-    if ((state[idx] & maskOf(.untracked)) != 0) return null;
-    if ((state[idx] & maskOf(.borrow_view)) != 0) {
-        clearBorrowCtx(state, flags, origins, locks, id, interior);
-    } else {
-        if (hasInteriorTree(state, interior_first_child, id)) {
-            consumeInteriorValue(state, interior_parent, interior_first_child, interior_next_sibling, id);
-        } else {
-            state[idx] = maskOf(.consumed);
-        }
+
+    switch (sourceDisposition(vb.isOrdinaryTextBody(), state[id], flags[id], hasActiveBorrowRefs(vb.locks, id))) {
+        .copy => return null,
+        .end_view => clearBorrowCtx(state, flags, vb.origins, vb.locks, id, &vb.interior),
+        .borrowed_owner => return trapReport(.borrow_conflict, item, text, wrapper, name, maskOf(.active), state[id], "borrow rules reject this access", null),
+        .consume => {
+            if (hasInteriorTree(state, vb.interior_first_child, id)) {
+                consumeInteriorValue(state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, id);
+            } else {
+                state[id] = maskOf(.consumed);
+            }
+        },
     }
     return null;
 }
 
-pub fn consumeSourceValue(
-    item: inst.Instruction,
-    function_text: ?[]const u8,
-    is_ffi_wrapper: bool,
-    name: []const u8,
-    id: u32,
-    state: []u16,
-    flags: []u8,
-    origins: []?u32,
-    locks: []u16,
-    interior_parent: []?u32,
-    interior_first_child: []?u32,
-    interior_next_sibling: []?u32,
-    allow_const_copy: bool,
-    interior: *InteriorContext,
-) ?VerifyBodyResult {
-    return consumeSourceValueCtx(item, function_text, is_ffi_wrapper, name, id, state, flags, origins, locks, interior_parent, interior_first_child, interior_next_sibling, allow_const_copy, interior);
+test "text ownership: a held owner cannot retire, a released owner can" {
+    const expect = std.testing.expect;
+    const active = maskOf(.active);
+    const shared = maskOf(.locked_read);
+    try expect(sourceDisposition(true, shared, 0, true) == .borrowed_owner);
+    try expect(sourceDisposition(true, shared | maskOf(.immutable), 0, true) == .borrowed_owner);
+    try expect(sourceDisposition(true, active | maskOf(.owns_children), 0, true) == .borrowed_owner);
+    try expect(sourceDisposition(true, active, 0, false) == .consume);
+    try expect(sourceDisposition(true, active | maskOf(.owns_children), 0, false) == .consume);
+    try expect(sourceDisposition(false, shared, 0, true) == .consume);
+}
+
+test "text ownership: source copies and view cleanup stay distinct" {
+    const expect = std.testing.expect;
+    const active = maskOf(.active);
+    for ([_]bool{ false, true }) |held| {
+        try expect(sourceDisposition(true, active, regFlagEphemeralScalar, held) == .copy);
+        try expect(sourceDisposition(true, active, regFlagRawPointer, held) == .copy);
+        try expect(sourceDisposition(true, maskOf(.untracked), 0, held) == .copy);
+        try expect(sourceDisposition(true, active | maskOf(.borrow_view), 0, held) == .end_view);
+    }
 }
 
 pub fn setBorrowState(state: []u16, flags: []u8, origins: []?u32, locks: []u16, dst: u32, src: u32, is_mut: bool, is_ffi: bool) void {

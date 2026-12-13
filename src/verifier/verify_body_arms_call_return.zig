@@ -12,6 +12,7 @@ const clearBorrow = @import("clear_borrow_ctx.zig").clearBorrow;
 const exitRegisterSettled = @import("clear_borrow_ctx.zig").exitRegisterSettled;
 const constTrap = @import("const_trap.zig").constTrap;
 const consumeInteriorValue = @import("snapshot_merge_state_in_scope.zig").consumeInteriorValue;
+const consumeSourceValue = @import("collect_metadata.zig").consumeSourceValue;
 const hasActiveBorrowRefs = @import("const_trap.zig").hasActiveBorrowRefs;
 const hasInteriorTree = @import("const_trap.zig").hasInteriorTree;
 const isConstData = @import("reg_state_change.zig").isConstData;
@@ -131,34 +132,7 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
                         } else {
                             if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
                         },
-                        .move => {
-                            if (isConstData(vb.flags, arg_id)) {
-                                return constTrap(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, vb.state[arg_reg_idx], "immutable registers cannot be moved");
-                            }
-                            if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
-                            if (isFrameBound(vb.flags, vb.origins, vb.state, arg_id)) {
-                                return trapReport(.stack_escape, item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, maskOf(.active), vb.state[@intCast(arg_id)], "stack allocation cannot be passed by move", null);
-                            }
-                            const move_arg_reg_idx: usize = @intCast(arg_id);
-                            // VERIFIER-BFULL (G5): passing a scalar by
-                            // explicit move is a copy, not a move — the
-                            // caller keeps its value. Same for untracked
-                            // temporaries, which carry no obligation.
-                            if ((vb.flags[move_arg_reg_idx] & (regFlagRawPointer | regFlagEphemeralScalar)) != 0 or
-                                (vb.state[move_arg_reg_idx] & maskOf(.untracked)) != 0)
-                            {
-                                continue;
-                            }
-                            if ((vb.state[move_arg_reg_idx] & maskOf(.borrow_view)) != 0) {
-                                clearBorrow(vb.state, vb.flags, vb.origins, vb.locks, arg_id, &vb.interior);
-                            } else {
-                                if (hasInteriorTree(vb.state, vb.interior_first_child, arg_id)) {
-                                    consumeInteriorValue(vb.state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, arg_id);
-                                } else {
-                                    vb.state[move_arg_reg_idx] = maskOf(.consumed);
-                                }
-                            }
-                        },
+                        .move => if (consumeSourceValue(vb, item, arg.text, arg_id, .argument)) |tr| return tr,
                     }
                 } else if (sig_match) |resolved| {
                     if (arg_idx < resolved.params.len and resolved.params[arg_idx].ty == .ptr) {
@@ -190,8 +164,8 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
                     // SA-text verifies the EXPAND directive and never sees the expanded
                     // form; SAB contains the expanded instructions, so the SAB verifier
                     // must allow the pattern here to maintain SAB/SA-text parity.
-                    // Note: if the moved arg has regFlagRawPointer, the .move handler
-                    // above does `continue` without marking it consumed, so the dest
+                    // Note: if the moved arg has regFlagRawPointer, the shared move gate
+                    // copies it without marking it consumed, so the dest
                     // check below would falsely report redefinition without this allowance.
                     var dest_is_moved_arg = false;
                     for (parsed.args) |arg| {

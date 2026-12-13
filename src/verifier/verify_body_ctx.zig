@@ -65,15 +65,15 @@ pub const VerifyBodyCtx = struct {
     sax_context: ?SaxValidationContext,
     default_immutable: bool,
 
-    pub fn tracksFrameAddresses(self: *const VerifyBodyCtx) bool {
+    pub fn isOrdinaryTextBody(self: *const VerifyBodyCtx) bool {
         const decl = if (self.current_sig) |*d| d else return false;
-        return textFrameBody(self.metadata.text_borrow_params, decl.kind, self.current_is_ffi_wrapper or decl.is_ffi_wrapper);
+        return textOwnershipBody(self.metadata.text_borrow_params, decl.kind, self.current_is_ffi_wrapper or decl.is_ffi_wrapper);
     }
 
     /// Only address-preserving operations call this. Loading or taking a
     /// field reads its contents, which have independent ownership.
     pub fn derivedAddress(self: *const VerifyBodyCtx, src: u32) u8 {
-        if (!self.tracksFrameAddresses()) return 0;
+        if (!self.isOrdinaryTextBody()) return 0;
         return @import("reg_state_change.zig").derivedFrameFlag(self.flags[src]);
     }
 };
@@ -81,18 +81,18 @@ pub const VerifyBodyCtx = struct {
 /// Use the source declaration, not backend linkage. A normal @export
 /// defines the same local frame as a private body. An FFI wrapper may
 /// also be externally visible but is governed by its own contract.
-fn textFrameBody(text: bool, kind: sig.FunctionKind, wrapper: bool) bool {
+fn textOwnershipBody(text: bool, kind: sig.FunctionKind, wrapper: bool) bool {
     return text and !wrapper and (kind == .normal or kind == .exported);
 }
 
 test "text frame: local lifetime depends on the source body, not C linkage" {
     const expect = std.testing.expect;
-    try expect(textFrameBody(true, .normal, false));
-    try expect(textFrameBody(true, .exported, false));
-    try expect(!textFrameBody(false, .exported, false));
-    try expect(!textFrameBody(true, .exported, true));
-    try expect(!textFrameBody(true, .ffi_wrapper, false));
-    try expect(!textFrameBody(true, .external, false));
-    try expect(!textFrameBody(true, .test_func, false));
-    try expect(!textFrameBody(true, .gpu, false));
+    try expect(textOwnershipBody(true, .normal, false));
+    try expect(textOwnershipBody(true, .exported, false));
+    try expect(!textOwnershipBody(false, .exported, false));
+    try expect(!textOwnershipBody(true, .exported, true));
+    try expect(!textOwnershipBody(true, .ffi_wrapper, false));
+    try expect(!textOwnershipBody(true, .external, false));
+    try expect(!textOwnershipBody(true, .test_func, false));
+    try expect(!textOwnershipBody(true, .gpu, false));
 }
