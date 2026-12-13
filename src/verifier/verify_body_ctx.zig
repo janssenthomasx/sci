@@ -66,9 +66,8 @@ pub const VerifyBodyCtx = struct {
     default_immutable: bool,
 
     pub fn tracksFrameAddresses(self: *const VerifyBodyCtx) bool {
-        if (!self.metadata.text_borrow_params or self.current_is_ffi_wrapper) return false;
-        const decl = self.current_sig orelse return false;
-        return decl.kind == .normal;
+        const decl = if (self.current_sig) |*d| d else return false;
+        return textFrameBody(self.metadata.text_borrow_params, decl.kind, self.current_is_ffi_wrapper or decl.is_ffi_wrapper);
     }
 
     /// Only address-preserving operations call this. Loading or taking a
@@ -78,3 +77,22 @@ pub const VerifyBodyCtx = struct {
         return @import("reg_state_change.zig").derivedFrameFlag(self.flags[src]);
     }
 };
+
+/// Use the source declaration, not backend linkage. A normal @export
+/// defines the same local frame as a private body. An FFI wrapper may
+/// also be externally visible but is governed by its own contract.
+fn textFrameBody(text: bool, kind: sig.FunctionKind, wrapper: bool) bool {
+    return text and !wrapper and (kind == .normal or kind == .exported);
+}
+
+test "text frame: local lifetime depends on the source body, not C linkage" {
+    const expect = std.testing.expect;
+    try expect(textFrameBody(true, .normal, false));
+    try expect(textFrameBody(true, .exported, false));
+    try expect(!textFrameBody(false, .exported, false));
+    try expect(!textFrameBody(true, .exported, true));
+    try expect(!textFrameBody(true, .ffi_wrapper, false));
+    try expect(!textFrameBody(true, .external, false));
+    try expect(!textFrameBody(true, .test_func, false));
+    try expect(!textFrameBody(true, .gpu, false));
+}
