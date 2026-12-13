@@ -396,8 +396,7 @@ fn agrees(vb: *const Context, state: *const ledger.Ledger, typed: *const regs.La
         if (vb.state[at] != saved.state or vb.locks[at] != (saved.locks orelse 0) or vb.origins[at] != saved.origins) return false;
         if (vb.interior_parent[at] != null or vb.interior_root[at] != null or vb.interior_first_child[at] != null) return false;
         if (current.is_loan) {
-            const parent = state.directParent(current.ref, decl.id) catch return false;
-            evidence.checkView(vb.state, at, parent.place) catch return false;
+            _ = evidence.viewParent(state, vb.state, current.ref) catch return false;
         } else {
             const count = state.directCount(current.ref) catch return false;
             evidence.checkRoot(vb.state, at, count, null) catch return false;

@@ -593,11 +593,31 @@ test "text dispatch: direct heap leaves use one real discharge per function" {
         \\
     ;
     const rate = "@export rate() -> i32:\n    parcel = alloc 8\n    !parcel\n    return 3\n";
+    const shared =
+        \\@export receipt_count() -> i32:
+        \\    parcel = alloc 8
+        \\    receipt = &parcel
+        \\    copy = &parcel
+        \\    !receipt
+        \\    !copy
+        \\    !parcel
+        \\    return 2
+        \\
+    ;
+    const exclusive =
+        \\@export postage() -> i32:
+        \\    parcel = alloc 8
+        \\    ticket = &mut parcel
+        \\    !ticket
+        \\    !parcel
+        \\    return 7
+        \\
+    ;
     const literal = "@main() -> i32:\n    return 0\n";
     const fee = plainSibling;
     for ([_][]const u8{
-        basic ++ rate ++ literal, rate ++ basic, basic ++ sumSibling, sumSibling ++ rate, basic ++ fee, fee ++ rate,
-    }, [_]bool{ true, true, true, true, false, false }) |source, strict| {
+        basic ++ rate ++ literal, rate ++ basic, basic ++ sumSibling, sumSibling ++ rate, basic ++ fee, fee ++ rate, shared ++ exclusive,
+    }, [_]bool{ true, true, true, true, false, false, true }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         // Local owners can be immutable. Ending a view is still a

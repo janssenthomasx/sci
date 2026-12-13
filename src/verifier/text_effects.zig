@@ -2565,9 +2565,9 @@ pub const ExitCoverage = struct {
             // not infer the loan from a slot number or a lock count.
             if (state.resources.count() != 1 or state.bindings.count() != 2) return null;
             const view = (state.current(2) orelse return null).ref;
-            const owner = state.directParent(view, decl.id) catch return null;
-            if (owner.place != slot) return null;
             const checked = LocalEvidence{ .scope = decl.id, .origins = vb.origins, .locks = vb.locks };
+            const owner = checked.viewParent(state, vb.state, view) catch return null;
+            if (owner.place != slot) return null;
             checked.checkRoot(vb.state, slot, 1, .shared) catch return null;
             return .{ .signature = decl, .control = control, .view = view, .duties = .{ .single = .{
                 .ref = owner,
@@ -3263,7 +3263,11 @@ pub const LocalEvidence = struct {
     pub fn checkRoot(self: LocalEvidence, masks: []const u16, at: u32, count: u32, mode: ?ledger.Access) !void {
         if (at >= masks.len or at >= self.origins.len or at >= self.locks.len) return error.MissingPlace;
         if (self.origins[at] != null or self.locks[at] != count) return error.MissingEvidence;
-        const mask = masks[at] & ~maskOf(.immutable);
+        try checkRootMask(masks[at], count, mode);
+    }
+
+    fn checkRootMask(actual: u16, count: u32, mode: ?ledger.Access) !void {
+        const mask = actual & ~maskOf(.immutable);
         if (count == 0) {
             if (mask != maskOf(.active)) return error.MissingEvidence;
         } else if (mask == maskOf(.locked_mut)) {
@@ -3273,18 +3277,32 @@ pub const LocalEvidence = struct {
         } else if (mask != maskOf(.locked_read) or mode == .exclusive) return error.MissingEvidence;
     }
 
-    pub fn checkView(self: LocalEvidence, masks: []const u16, at: u32, parent: ?u32) !void {
-        if (at >= masks.len or at >= self.origins.len or at >= self.locks.len) return error.MissingPlace;
-        if (self.origins[at] != parent or self.locks[at] != 0) return error.MissingEvidence;
-        const required = if (parent == null) 0 else maskOf(.active) | maskOf(.borrow_view);
-        if (masks[at] != required) return error.MissingEvidence;
+    fn viewMask(live: bool) u16 {
+        return if (live) maskOf(.active) | maskOf(.borrow_view) else 0;
     }
 
-    fn ended(self: LocalEvidence, state: *const ledger.Ledger, after: []const u16, ref: ledger.Ref) !void {
+    fn checkView(self: LocalEvidence, masks: []const u16, at: u32, parent: ?u32) !void {
+        if (at >= masks.len or at >= self.origins.len or at >= self.locks.len) return error.MissingPlace;
+        if (self.origins[at] != parent or self.locks[at] != 0) return error.MissingEvidence;
+        if (masks[at] != viewMask(parent != null)) return error.MissingEvidence;
+    }
+
+    // A typed view alone does not identify its parent or its scope.
+    // Use the same live relation at the end site and on forward edges.
+    pub fn viewParent(self: LocalEvidence, state: *const ledger.Ledger, masks: []const u16, ref: ledger.Ref) !ledger.Ref {
+        const root = try state.directParent(ref, self.scope);
+        try self.checkView(masks, ref.place, root.place);
+        return root;
+    }
+
+    const DirectLoan = struct { root: ledger.Ref, view: u32, prior: u32 };
+
+    fn ended(self: LocalEvidence, state: *const ledger.Ledger, after: []const u16, ref: ledger.Ref) !DirectLoan {
         const root = try state.directParent(ref, self.scope);
         const prior = try state.directCount(root);
         try self.checkView(after, ref.place, null);
         try self.checkRoot(after, root.place, prior - 1, null);
+        return .{ .root = root, .view = ref.place, .prior = prior };
     }
 };
 
@@ -3361,6 +3379,46 @@ pub const LocalPlan = union(enum) {
         return null;
     }
 
+    fn checkLoan(action: ledger.Action, evidence: LocalEvidence, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
+        const link: LocalEvidence.DirectLoan = switch (action) {
+            .lend => |op| blk: {
+                if (op.scope == null or op.scope != evidence.scope) return error.MissingScope;
+                const prior = try state.directCount(op.from);
+                if (prior >= std.math.maxInt(u16)) return error.LoanLimit;
+                try evidence.checkRoot(after, op.from.place, prior + 1, op.access);
+                try evidence.checkView(after, op.to, op.from.place);
+                break :blk .{ .root = op.from, .view = op.to, .prior = prior };
+            },
+            .end => |ref| try evidence.ended(state, after, ref),
+            else => return error.WrongSite,
+        };
+        const typed = evidence.strict_owner orelse return;
+        if (typed.before.len != after.len or state.incomplete or state.trial != null) return error.MissingEvidence;
+        const opening = action == .lend;
+        if (typed.item.kind != (if (opening) isa.InstKind.borrow else isa.InstKind.release) or
+            !std.meta.eql(action, try localAction(state, typed.item, evidence) orelse return error.MissingProof))
+            return error.UnexpectedChange;
+
+        // diffState records only mask edits, in slot order. The typed
+        // lock count was checked above, even for a shared sibling where
+        // only the view changes. Never turn an unlocked root into a drop.
+        const root = link.root.place;
+        const view = link.view;
+        const before = typed.before;
+        try LocalEvidence.checkRootMask(before[root], link.prior, null);
+        const changes_lock = if (opening) link.prior == 0 else link.prior == 1;
+        if (root == view or before[view] != LocalEvidence.viewMask(!opening) or
+            changes_lock != (before[root] != after[root]) or
+            (before[root] ^ after[root]) & maskOf(.immutable) != 0) return error.UnexpectedChange;
+        var cursor: usize = 0;
+        for ([_]u32{ @min(root, view), @max(root, view) }) |at| {
+            if (before[at] == after[at]) continue;
+            if (cursor >= changes.len or !onlyChange(changes[cursor..][0..1], at, before[at], after[at])) return error.UnexpectedChange;
+            cursor += 1;
+        }
+        if (cursor != changes.len) return error.UnexpectedChange;
+    }
+
     fn checkArgument(evidence: LocalEvidence, from: ledger.Ref, target: ledger.Formal) !void {
         const argument = evidence.argument orelse return error.MissingProof;
         if (argument.scope != evidence.scope) return error.MissingScope;
@@ -3416,14 +3474,7 @@ pub const LocalPlan = union(enum) {
                 var moving: ?ledger.Ledger.Single = null;
                 switch (a) {
                     .acquire, .move, .release => moving = try checkOwner(a, evidence, state, after, changes),
-                    .lend => |op| {
-                        if (op.scope == null or op.scope != evidence.scope) return error.MissingScope;
-                        const prior = try state.directCount(op.from);
-                        if (prior >= std.math.maxInt(u16)) return error.LoanLimit;
-                        try evidence.checkRoot(after, op.from.place, prior + 1, op.access);
-                        try evidence.checkView(after, op.to, op.from.place);
-                    },
-                    .end => |ref| try evidence.ended(state, after, ref),
+                    .lend, .end => try checkLoan(a, evidence, state, after, changes),
                     .handoff => |op| {
                         const to = op.recipient orelse return error.MissingProof;
                         switch (to) {
@@ -3466,7 +3517,7 @@ pub const LocalPlan = union(enum) {
                         // Even if the typed arm ended this view implicitly,
                         // only the local end is proved. Do not manufacture a
                         // new view or rights for an unverified recipient.
-                        try evidence.ended(state, after, current.ref);
+                        _ = try evidence.ended(state, after, current.ref);
                         _ = try state.apply(.{ .end = current.ref });
                         state.incomplete = true;
                     } else try state.awaitProof(current.ref);
@@ -3513,6 +3564,7 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
             const count = try state.directCount(owner.ref);
             if (count >= std.math.maxInt(u16)) return error.LoanLimit;
             try evidence.checkRoot(before, src, count, null);
+            if (evidence.strict_owner != null) try evidence.checkView(before, try place(item.operands[0]), null);
         },
         .end_or_release => {
             const src = try place(item.operands[0]);
@@ -3528,8 +3580,7 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
             }
             const value = state.current(src) orelse return .{ .needs = why };
             if (value.is_loan) {
-                const parent = try state.directParent(value.ref, evidence.scope);
-                try evidence.checkView(before, src, parent.place);
+                const parent = try evidence.viewParent(state, before, value.ref);
                 try evidence.checkRoot(before, parent.place, try state.directCount(parent), null);
             } else {
                 if (state.localHeap(src) == null) {
@@ -4134,6 +4185,65 @@ test "text inventory: ordinary flattened local actions select exactly one ledger
         // This is the local projection, NOT a whole-function approval:
         // a returned owner still needs the separate exit proof.
         if (i == 0) try testing.expectError(error.UnsettledDuty, state.checkExit()) else try state.checkExit();
+    }
+}
+
+test "text dispatch: strict direct loans require exactly the sparse root and view edits" {
+    const view = maskOf(.active) | maskOf(.borrow_view);
+    for ([_]bool{ false, true }) |immutable| {
+        var session: ledger.Session = .{};
+        var state = session.start(testing.allocator);
+        defer state.deinit();
+        // Put the two views on opposite sides of the owner in slot order.
+        const root = (try state.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
+        const id = state.localHeap(1).?;
+        const active = regs.allocDefaultMask(immutable);
+        const read = maskOf(.locked_read) | (active & maskOf(.immutable));
+        const snapshots = [_][3]u16{
+            .{ 0, active, 0 },
+            .{ view, read, 0 },
+            .{ view, read, view },
+            .{ 0, read, view },
+            .{ 0, active, 0 },
+        };
+        var origins = [_]?u32{ null, null, null };
+        var locks = [_]u16{ 0, 0, 0 };
+        for ([_]u32{ 0, 2, 0, 2 }, [_]u16{ 1, 2, 1, 0 }, [_]usize{ 2, 1, 1, 2 }, 0..) |slot, count, edits, i| {
+            const opening = i < 2;
+            var item = isa.makeInstruction(if (opening) .borrow else .release, 1, 1, null, "");
+            item.operands[0] = .{ .reg = slot };
+            if (opening) {
+                item.operands[1] = .{ .reg = 1 };
+                item.operands[2] = .{ .text = "read" };
+                item.operands[3] = .{ .cap_prefix = .borrow };
+            }
+            const before = &snapshots[i];
+            const after = &snapshots[i + 1];
+            const evidence = LocalEvidence{
+                .scope = 31,
+                .origins = &origins,
+                .locks = &locks,
+                .strict_owner = .{ .item = &item, .before = before, .default_immutable = immutable },
+            };
+            const plan = try planLocal(&state, &item, before, &.{ 0, 0, 0 }, evidence);
+            const prior = try state.directCount(root);
+            origins[slot] = if (opening) 1 else null;
+            locks[1] = count;
+            var delta = try @import("clear_borrow_ctx.zig").diffState(testing.allocator, before, after);
+            defer delta.deinit(testing.allocator);
+            try testing.expectEqual(edits, delta.changes.len);
+            try testing.expectError(error.UnexpectedChange, plan.commit(evidence, &state, after, delta.changes[0 .. edits - 1]));
+            if (edits == 1) {
+                const extra = [_]regs.RegStateChange{ .{ .reg = 1, .before = read, .after = read }, delta.changes[0] };
+                try testing.expectError(error.UnexpectedChange, plan.commit(evidence, &state, after, &extra));
+            }
+            try testing.expectEqual(prior, try state.directCount(root));
+            try plan.commit(evidence, &state, after, delta.changes);
+            try testing.expectEqual(@as(u32, count), try state.directCount(root));
+            try testing.expect(state.localHeap(1) == id and state.outstanding() == 1);
+        }
+        _ = try state.apply(.{ .release = root });
+        try state.checkExit();
     }
 }
 
