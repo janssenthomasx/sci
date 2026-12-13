@@ -678,7 +678,11 @@ fn verifyCore(
                 .has_unbounded_loop = false,
             },
         };
-        if (planned) return .{ .ok = .{ .checked = empty, .admission = .compatibility } };
+        if (planned) {
+            const admission = try schedule.Admission.empty(instructions, &empty);
+            if (options.stage_reporter) |reporter| admission.reportGap(reporter);
+            return .{ .ok = .{ .checked = empty, .admission = admission } };
+        }
         return .{ .ok = empty };
     }
 
@@ -717,7 +721,7 @@ fn verifyCore(
         return .{ .trap = report };
     }
 
-    const selection = if (planned) try schedule.Selection.choose(&metadata, instructions, const_decls.len != 0, options.default_immutable) else {};
+    const selection = if (planned) try schedule.Selection.choose(&metadata, instructions, const_decls, options.default_immutable) else {};
     defer if (planned) selection.deinit(allocator);
     const pass = ReceiverPass{
         .allocator = allocator,
@@ -779,6 +783,7 @@ fn verifyCore(
                     .strict => "text_route_strict",
                     .compatibility => "text_route_compatibility",
                 }, owned_body.annotated.len, instructions.len);
+                if (planned) admission.reportGap(reporter);
                 if (text_body) {
                     // Schedule telemetry is independent of native admission.
                     const status: schedule.Status = if (body.schedule) |proof| proof.status(&metadata, instructions) else .pending;

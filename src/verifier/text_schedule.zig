@@ -8,6 +8,7 @@ const effects = @import("text_effects.zig");
 const Rules = std.enums.EnumSet(effects.Rule);
 const regs = @import("reg_state_change.zig");
 const sig = @import("../common/signature.zig");
+const ConstDecl = @import("../common/const_decl.zig").ConstDecl;
 
 /// Selected *after* commit. A request for more evidence is not an empty
 /// step. Only the ordinary branch machinery may promote an edge; only
@@ -93,21 +94,101 @@ pub const Span = struct {
     }
 };
 
-/// Private, borrowed, and meaningful only during this check or up to
-/// the native job's take(). All three slices stay live and immutable
-/// until then. Compatibility has no field in which to carry a proof.
+/// First unmet pre-body requirement. Locations are absolute offsets
+/// into this invocation's flattened instructions, not source line IDs.
+const Gap = union(enum) {
+    empty,
+    constants,
+    declaration: usize,
+    exit_plan: Site,
+    call_link: Site,
+    label_owner: struct { first: usize, again: usize },
+
+    const Site = struct { ordinal: usize, start: usize };
+
+    fn anchored(self: Gap, input: []const isa.Instruction, result: *const regs.VerifyOk) bool {
+        if (input.len == 0) return self == .empty and result.annotated.len == 0 and result.function_sigs.len == 0;
+        if (result.const_decls.len != 0) return self == .constants;
+        return switch (self) {
+            .empty, .constants => false,
+            .declaration => |at| at < input.len and effects.rule(input[at].kind) != .function,
+            .exit_plan, .call_link => |site| site.start < input.len and effects.rule(input[site.start].kind) == .function and
+                site.ordinal < result.function_sigs.len and result.function_sigs[site.ordinal].id == site.ordinal,
+            .label_owner => |pair| pair.first < pair.again and pair.again < input.len and
+                input[pair.first].kind == .label and input[pair.again].kind == .label and
+                input[pair.first].operands[1] == .label and input[pair.again].operands[1] == .label and
+                input[pair.first].operands[1].label == input[pair.again].operands[1].label,
+        };
+    }
+
+    fn report(self: Gap, reporter: regs.VerifyStageReporter, len: usize) void {
+        switch (self) {
+            .empty => reporter.report("text_compat_empty", 0, len),
+            .constants => reporter.report("text_compat_constants", 0, len),
+            .declaration => |at| reporter.report("text_compat_declaration", at, len),
+            .exit_plan => |site| reporter.report("text_compat_exit_plan", site.start, len),
+            .call_link => |site| reporter.report("text_compat_call_link", site.start, len),
+            .label_owner => |pair| reporter.report("text_compat_label_owner", pair.again, len),
+        }
+    }
+};
+
+/// Private, borrowed only through check or the native job's take().
+/// The compatibility record identifies a batch, not a permit. In
+/// particular there is no path from its reason to a strict proof.
 pub const Admission = union(enum) {
-    compatibility,
+    compatibility: Compatibility,
     strict: Permit,
 
     // One consumption rule, whether the caller needs only a diagnostic
     // verdict or is about to use this exact module for native emission.
     pub fn require(self: Admission, input: []const isa.Instruction, checked: *const regs.VerifyOk) !void {
         switch (self) {
-            .strict => |permit| try permit.require(input, checked),
-            .compatibility => {}, // Explicitly selected before the body walk.
+            .strict => try self.requireStrict(input, checked),
+            .compatibility => |record| {
+                if (!std.meta.eql(record.input, input) or
+                    !std.meta.eql(record.annotated, @as([]const regs.AnnotatedInstruction, checked.annotated)) or
+                    !std.meta.eql(record.signatures, @as([]const sig.FunctionSig, checked.function_sigs)) or
+                    !std.meta.eql(record.constants, checked.const_decls) or
+                    !record.reason.anchored(input, checked)) return error.WrongTextCompatibility;
+            },
         }
     }
+
+    pub fn requireStrict(self: Admission, input: []const isa.Instruction, checked: *const regs.VerifyOk) !void {
+        const permit = switch (self) {
+            .strict => |proof| proof,
+            .compatibility => return error.MissingStrictTextPermit,
+        };
+        try permit.require(input, checked);
+    }
+
+    pub fn empty(input: []const isa.Instruction, result: *const regs.VerifyOk) !Admission {
+        if (!Gap.anchored(.empty, input, result)) return error.WrongTextCompatibility;
+        return .{ .compatibility = Compatibility.bind(.empty, input, result) };
+    }
+
+    pub fn reportGap(self: Admission, reporter: regs.VerifyStageReporter) void {
+        if (self == .compatibility) self.compatibility.reason.report(reporter, self.compatibility.input.len);
+    }
+
+    const Compatibility = struct {
+        reason: Gap,
+        input: []const isa.Instruction,
+        annotated: []const regs.AnnotatedInstruction,
+        signatures: []const sig.FunctionSig,
+        constants: []const ConstDecl,
+
+        fn bind(reason: Gap, input: []const isa.Instruction, checked: *const regs.VerifyOk) Compatibility {
+            return .{
+                .reason = reason,
+                .input = input,
+                .annotated = checked.annotated,
+                .signatures = checked.function_sigs,
+                .constants = checked.const_decls,
+            };
+        }
+    };
 
     const Permit = struct {
         input: []const isa.Instruction,
@@ -130,7 +211,7 @@ pub const Admission = union(enum) {
 /// modules still undergo normal verification, but even a fully observed
 /// walk cannot upgrade them to strict. No plan is chosen from statistics.
 pub const Selection = union(enum) {
-    compatibility,
+    compatibility: struct { origin: Origin, reason: Gap },
     strict: struct {
         issuer: *const regs.CollectResult,
         input: []const isa.Instruction,
@@ -145,8 +226,21 @@ pub const Selection = union(enum) {
         }
     }
 
-    pub fn choose(metadata: *const regs.CollectResult, input: []const isa.Instruction, has_constants: bool, default_immutable: bool) !Selection {
-        if (has_constants or input.len == 0 or effects.rule(input[0].kind) != .function) return .compatibility;
+    const Origin = struct {
+        issuer: *const regs.CollectResult,
+        input: []const isa.Instruction,
+        constants: []const ConstDecl,
+
+        fn outside(self: Origin, reason: Gap) Selection {
+            return .{ .compatibility = .{ .origin = self, .reason = reason } };
+        }
+    };
+
+    pub fn choose(metadata: *const regs.CollectResult, input: []const isa.Instruction, constants: []const ConstDecl, default_immutable: bool) !Selection {
+        const origin = Origin{ .issuer = metadata, .input = input, .constants = constants };
+        if (input.len == 0) return origin.outside(.empty);
+        if (constants.len != 0) return origin.outside(.constants);
+        if (effects.rule(input[0].kind) != .function) return origin.outside(.{ .declaration = 0 });
         const decls = metadata.sigs.items;
         const starts = metadata.function_starts.items;
         if (starts.len != decls.len or starts.len == 0 or starts[0] != 0) return error.WrongTextDeclaration;
@@ -159,29 +253,22 @@ pub const Selection = union(enum) {
         for (decls, starts, 0..) |*decl, start, i| {
             const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
             if (start >= end or end > input.len) return error.WrongTextDeclaration;
-            if (effects.rule(input[start].kind) != .function) return .compatibility;
+            if (effects.rule(input[start].kind) != .function) return origin.outside(.{ .declaration = start });
             const kind = @import("sax_trap_report.zig").parseDeclKind(input[start].kind) orelse
                 return error.WrongTextDeclaration;
             if (decl.id != i or decl.kind != kind or metadata.sig_index_by_name.get(decl.name) != i)
                 return error.WrongTextDeclaration;
-            const goal = (try effects.ExitPlan.choose(metadata, decl, input[start..end], default_immutable)) orelse return .compatibility;
+            const goal = (try effects.ExitPlan.choose(metadata, decl, input[start..end], default_immutable)) orelse
+                return origin.outside(.{ .exit_plan = .{ .ordinal = i, .start = start } });
             if (i == 0) plans = try allocator.alloc(effects.ExitPlan, decls.len);
             plans[i] = goal;
             has_loop = has_loop or goal.loop != null;
             receipts += goal.receiptCount();
         }
-        if (receipts != 0 and !effects.ExitPlan.linkCalls(plans)) return .compatibility;
-        if (has_loop and starts.len > 1) {
-            // The existing typed backedge inventory is worker-wide. Do
-            // not issue a strict loop plan whose label could be mistaken
-            // for a different declaration's header in any partition.
-            var labels: std.AutoHashMapUnmanaged(u32, void) = .empty;
-            defer labels.deinit(allocator);
-            for (input) |item| {
-                if (item.kind != .label) continue;
-                if ((try labels.getOrPut(allocator, item.operands[1].label)).found_existing) return .compatibility;
-            }
-        }
+        if (receipts != 0) if (effects.ExitPlan.linkCallsOrGap(plans)) |i| {
+            return origin.outside(.{ .call_link = .{ .ordinal = i, .start = starts[i] } });
+        };
+        if (has_loop and starts.len > 1) if (try labelGap(allocator, input)) |gap| return origin.outside(gap);
         // A leaf and every occurrence in each independent caller have
         // distinct slots, each written by that declaration's worker.
         const calls = try effects.ExitPlan.CallProof.Plan.prepare(allocator, plans, receipts);
@@ -189,12 +276,47 @@ pub const Selection = union(enum) {
         return .{ .strict = .{ .issuer = metadata, .input = input, .plans = plans, .calls = calls } };
     }
 
+    // The typed backedge inventory is worker-wide. Report both
+    // occurrences rather than guessing the label's declaration.
+    fn labelGap(allocator: std.mem.Allocator, input: []const isa.Instruction) !?Gap {
+        var labels: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+        defer labels.deinit(allocator);
+        for (input, 0..) |item, at| {
+            if (item.kind != .label) continue;
+            const place = try labels.getOrPut(allocator, item.operands[1].label);
+            if (place.found_existing) return .{ .label_owner = .{ .first = place.value_ptr.*, .again = at } };
+            place.value_ptr.* = at;
+        }
+        return null;
+    }
+
     /// Called while the original collector and the sealed body still
     /// coexist. Bind the *transferred* signature slice, not the temporary
     /// pre-transfer ArrayList address, nor a pointer to the collector.
     pub fn finish(self: Selection, sealed: ?Span, result: *const regs.VerifyOk) !Admission {
         switch (self) {
-            .compatibility => return .compatibility,
+            .compatibility => |chosen| {
+                // Only bind a diagnostic to the actual text walk. Its
+                // status (even complete) cannot upgrade this route.
+                const origin = chosen.origin;
+                const span = sealed orelse return error.MissingTextSchedule;
+                if (!span.matches(origin.issuer, origin.input) or origin.issuer.exit_plans.len != 0 or
+                    !std.meta.eql(origin.constants, result.const_decls) or
+                    !chosen.reason.anchored(origin.input, result)) return error.WrongTextCompatibility;
+                // The header's expanded line isn't an instruction
+                // index. Use the original collector's exact offsets.
+                switch (chosen.reason) {
+                    .exit_plan, .call_link => |site| {
+                        const starts = origin.issuer.function_starts.items;
+                        if (site.ordinal >= starts.len or starts[site.ordinal] != site.start or
+                            origin.issuer.sig_index_by_name.get(result.function_sigs[site.ordinal].name) != site.ordinal)
+                            return error.WrongTextCompatibility;
+                    },
+                    .declaration, .constants, .label_owner => {},
+                    .empty => return error.WrongTextCompatibility, // No walk exists for an empty module.
+                }
+                return .{ .compatibility = Admission.Compatibility.bind(chosen.reason, origin.input, result) };
+            },
             .strict => |plan| {
                 try Span.requireLocal(sealed, plan.issuer, plan.input);
                 // The collector may have moved its signature array. Only
@@ -522,11 +644,108 @@ test "text dispatch: check consumes the same plan without issuing a native unit"
             defer native.checked.deinit(a);
             try std.testing.expect((native.admission == .strict) == strict);
             try native.admission.require(flat.instructions, &native.checked);
-            if (strict) try std.testing.expectError(error.WrongTextAdmission, native.admission.require(flat.instructions, &checked));
+            if (strict) {
+                try native.admission.requireStrict(flat.instructions, &native.checked);
+                try std.testing.expectError(error.WrongTextAdmission, native.admission.require(flat.instructions, &checked));
+            } else {
+                try std.testing.expectError(error.MissingStrictTextPermit, native.admission.requireStrict(flat.instructions, &native.checked));
+                try std.testing.expectError(error.WrongTextCompatibility, native.admission.require(flat.instructions, &checked));
+            }
             try std.testing.expectEqual(native.checked.annotated.len, checked.annotated.len);
             try std.testing.expectEqual(native.checked.function_sigs.len, checked.function_sigs.len);
         }
     }
+}
+
+test "text dispatch: compatibility keeps the actual gap and only the original result" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const Seen = struct {
+        name: []const u8 = "",
+        index: usize = 0,
+        count: usize = 0,
+        fn report(context: *anyopaque, stage: []const u8, index: usize, _: usize) void {
+            if (!std.mem.startsWith(u8, stage, "text_compat_")) return;
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.name = stage;
+            self.index = index;
+            self.count += 1;
+        }
+    };
+    const Case = struct { source: []const u8, reason: Gap, event: []const u8, at: usize };
+    const second = Gap.Site{ .ordinal = 1, .start = 3 };
+    for ([_]Case{
+        .{ .source = "", .reason = .empty, .event = "text_compat_empty", .at = 0 },
+        .{ .source = "@const HELLO = utf8:\"hello\"\n" ++ sumSibling, .reason = .constants, .event = "text_compat_constants", .at = 0 },
+        .{ .source = sumSibling ++ plainSibling, .reason = .{ .exit_plan = second }, .event = "text_compat_exit_plan", .at = 3 },
+        .{ .source = sumSibling ++ DirectExamples.receive, .reason = .{ .call_link = second }, .event = "text_compat_call_link", .at = 3 },
+    }) |case| {
+        var flat = try @import("../flattener.zig").flatten(a, case.source);
+        defer flat.deinit(a);
+        var other = try @import("../flattener.zig").flatten(a, case.source);
+        defer other.deinit(a);
+        var seen = Seen{};
+        var out = switch (try verify(a, flat.instructions, flat.const_decls, .{
+            .jobs = 2,
+            .stage_reporter = .{ .context = &seen, .report_fn = Seen.report },
+        })) {
+            .ok => |ok| ok,
+            .trap => return error.TestUnexpectedResult,
+        };
+        defer out.checked.deinit(a);
+        try std.testing.expect(out.admission == .compatibility and std.meta.eql(case.reason, out.admission.compatibility.reason));
+        try std.testing.expect(seen.count == 1 and seen.index == case.at and std.mem.eql(u8, seen.name, case.event));
+        try out.admission.require(flat.instructions, &out.checked);
+        try std.testing.expectError(error.MissingStrictTextPermit, out.admission.requireStrict(flat.instructions, &out.checked));
+        if (flat.instructions.len == 0) continue;
+        try std.testing.expectError(error.WrongTextCompatibility, out.admission.require(other.instructions, &out.checked));
+        var other_result = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = 1 })) {
+            .ok => |ok| ok,
+            .trap => return error.TestUnexpectedResult,
+        };
+        defer other_result.checked.deinit(a);
+        var mixed = out.checked;
+        mixed.function_sigs = other_result.checked.function_sigs;
+        try std.testing.expectError(error.WrongTextCompatibility, out.admission.require(flat.instructions, &mixed));
+        mixed = out.checked;
+        mixed.annotated = other_result.checked.annotated;
+        try std.testing.expectError(error.WrongTextCompatibility, out.admission.require(flat.instructions, &mixed));
+        if (case.reason == .constants) {
+            mixed = out.checked;
+            mixed.const_decls = other.const_decls;
+            try std.testing.expectError(error.WrongTextCompatibility, out.admission.require(flat.instructions, &mixed));
+        }
+    }
+}
+
+test "text dispatch: compatibility classifies abstract labels and requires the selected collector" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const flat = try @import("../flattener.zig").flatten(a, plainSibling);
+    const input = flat.instructions;
+    const lines = try regs.classifyInstructions(a, input, &.{});
+    const metadata = try @import("collect_metadata.zig").collectMetadata(a, input, lines, flat.const_decls, null);
+    const selected = try Selection.choose(&metadata, input, flat.const_decls, false);
+    try std.testing.expect(selected == .compatibility and selected.compatibility.reason == .exit_plan);
+    const ok = switch (try @import("free_annotated_slice.zig").verifyForEmission(a, input, flat.const_decls, .{})) {
+        .ok => |out| out,
+        .trap => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectError(error.MissingTextSchedule, selected.finish(null, &ok.checked));
+    const another = Span{ .issuer = &ok, .input = input, .sealed = true };
+    try std.testing.expectError(error.WrongTextCompatibility, selected.finish(another, &ok.checked));
+
+    // Tags only: no second body or foreign call is assembled or run.
+    const outside = [_]isa.Instruction{isa.makeInstruction(.extern_decl, 1, 1, null, "")};
+    const decl = try Selection.choose(&metadata, &outside, &.{}, false);
+    try std.testing.expect(decl == .compatibility and decl.compatibility.reason.declaration == 0);
+    var label = isa.makeInstruction(.label, 1, 1, null, "");
+    label.operands[1] = .{ .label = 37 };
+    const locations = [_]isa.Instruction{ input[0], label, input[0], label };
+    try std.testing.expect(try Selection.labelGap(a, locations[0..2]) == null);
+    const gap = (try Selection.labelGap(a, &locations)).?;
+    try std.testing.expect(gap.label_owner.first == 1 and gap.label_owner.again == 3);
 }
 
 test "text dispatch: a native strict permit belongs to three live slices of one verification" {
@@ -666,7 +885,7 @@ test "text dispatch: strict assignment selects movable direct owners before chec
     const lines = try regs.classifyInstructions(scratch, source.instructions, &.{});
     var metadata = try @import("collect_metadata.zig").collectMetadata(scratch, source.instructions, lines, source.const_decls, null);
     for ([_]bool{ false, true }) |immutable| {
-        const selected = try Selection.choose(&metadata, source.instructions, false, immutable);
+        const selected = try Selection.choose(&metadata, source.instructions, source.const_decls, immutable);
         defer selected.deinit(scratch);
         try std.testing.expect((selected == .strict) == !immutable);
     }

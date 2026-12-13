@@ -1291,66 +1291,72 @@ pub const ExitPlan = struct {
     // Link both kinds of call before any worker runs. A scalar question
     // must target a requested scalar leaf, an owned handoff may have one
     // linear hop. Sharing a callee never shares a caller's receipt.
-    pub fn linkCalls(plans: []ExitPlan) bool {
+    fn linkCalls(plans: []ExitPlan) bool {
+        return linkCallsOrGap(plans) == null;
+    }
+
+    /// Return the declaration whose obligation could not be linked,
+    /// from the actual pass (not a second name or call-site scan).
+    pub fn linkCallsOrGap(plans: []ExitPlan) ?usize {
         for (plans, 0..) |*plan, i| {
             if (plan.leaf != null or plan.adjacent != null) {
-                if (plan.link() != null or plan.following != null) return false;
+                if (plan.link() != null or plan.following != null) return i;
                 if (plan.leaf) |*leaf| {
-                    if (plan.adjacent != null or leaf.target.declaration != i) return false;
+                    if (plan.adjacent != null or leaf.target.declaration != i) return i;
                     leaf.requested = false;
                 }
                 continue;
             }
-            if (plan.following != null and plan.send == null) return false;
+            if (plan.following != null and plan.send == null) return i;
             if (plan.send) |*sender| if (sender.relay) |*forward| {
                 if (plan.following != null or sender.read_offset != null or
-                    !std.meta.eql(forward.formal, Receivers.formal(plan.scope.decl) orelse return false)) return false;
+                    !std.meta.eql(forward.formal, Receivers.formal(plan.scope.decl) orelse return i)) return i;
                 forward.upstream = null;
             };
             const leaf = if (plan.receive) |*r| r else continue;
-            if (plan.send != null or plan.following != null or leaf.caller != null or leaf.point != null or leaf.target.declaration != i) return false;
+            if (plan.send != null or plan.following != null or leaf.caller != null or leaf.point != null or leaf.target.declaration != i) return i;
             leaf.leaf = null;
         }
         for (plans, 0..) |*plan, i| if (plan.adjacent) |call| {
             const target = call.pair.target;
-            if (call.pair.scope != i or target.declaration >= plans.len) return false;
+            if (call.pair.scope != i or target.declaration >= plans.len) return i;
             const receiver = &plans[target.declaration];
-            const leaf = if (receiver.leaf) |*v| v else return false;
-            if (plan.scope.issuer != receiver.scope.issuer or !std.meta.eql(leaf.target, target)) return false;
+            const leaf = if (receiver.leaf) |*v| v else return i;
+            if (plan.scope.issuer != receiver.scope.issuer or !std.meta.eql(leaf.target, target)) return i;
             leaf.requested = true;
         } else if (plan.send) |*edge| {
             const target = edge.target.declaration;
-            const first = edge.point orelse return false;
-            if (first.begin != 1 or edge.ordinal != 0) return false;
-            const final = if (plan.following) |second| second.point orelse return false else first;
-            if (plan.scope.input.len == 0 or final.end != plan.scope.input.len - 1) return false;
-            if ((edge.caller orelse return false) != i or target >= plans.len or target == i) return false;
+            const first = edge.point orelse return i;
+            if (first.begin != 1 or edge.ordinal != 0) return i;
+            const final = if (plan.following) |second| second.point orelse return i else first;
+            if (plan.scope.input.len == 0 or final.end != plan.scope.input.len - 1) return i;
+            if ((edge.caller orelse return i) != i or target >= plans.len or target == i) return i;
             if (plans[target].send) |*middle| {
-                const via = if (middle.relay) |*v| v else return false;
+                const via = if (middle.relay) |*v| v else return i;
                 if (plan.following != null or via.upstream != null or !edge.agrees(middle) or
-                    plan.scope.issuer != plans[target].scope.issuer) return false;
+                    plan.scope.issuer != plans[target].scope.issuer) return i;
                 via.upstream = edge;
                 edge.leaf = middle;
                 continue;
             }
-            const receiver = if (plans[target].receive) |*v| v else return false;
-            if (!edge.agrees(receiver) or plan.scope.issuer != plans[target].scope.issuer) return false;
+            const receiver = if (plans[target].receive) |*v| v else return i;
+            if (!edge.agrees(receiver) or plan.scope.issuer != plans[target].scope.issuer) return i;
             edge.leaf = receiver;
             if (plan.following) |*second| {
-                const last = second.point orelse return false;
-                if (first.end != last.begin or second.ordinal != 1 or second.caller != edge.caller or !second.agrees(receiver)) return false;
+                const last = second.point orelse return i;
+                if (first.end != last.begin or second.ordinal != 1 or second.caller != edge.caller or !second.agrees(receiver)) return i;
                 second.leaf = receiver;
             }
             receiver.leaf = receiver;
         };
-        for (plans) |*plan| if (plan.leaf) |leaf| {
-            if (!leaf.requested) return false;
+        for (plans, 0..) |*plan, i| if (plan.leaf) |leaf| {
+            if (!leaf.requested) return i;
         } else if (plan.receive) |*r| {
-            if (r.leaf != r) return false;
+            if (r.leaf != r) return i;
         } else if (plan.send) |sender| {
-            if (sender.relay) |via| if (via.upstream == null) return false;
+            if (sender.relay) |via| if (via.upstream == null) return i;
         };
-        return true;
+        return null;
     }
 
     fn attach(self: *ExitPlan, slots: []CallProof) void {
