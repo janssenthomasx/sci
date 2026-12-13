@@ -36,12 +36,15 @@ pub fn handleDaemonConnection(allocator: std.mem.Allocator, stream: std.Io.net.S
     // Reader's readVec, which is a filling read: it parks overflow in its
     // internal buffer and then blocks trying to fill the destination after
     // the '\n' was already buffered — requests with L mod 8192 in
-    // (4096, 8192) hung forever. Stream.read issues one recvmsg into
+    // (4096, 8192) hung forever. Stream.readWithControl issues one recvmsg into
     // read_buf only and returns whatever arrived, so the loop sees the
     // '\n' as soon as it is in hand. (Muse 46653.)
     while (true) {
         var bufs: [1][]u8 = .{read_buf[0..]};
-        const n = stream.read(sio.io(), &bufs) catch return;
+        // Zig 0.17 returns a named ReadResult. Use the same single-read
+        // primitive as the client, with no ancillary data requested.
+        const result = stream.readWithControl(sio.io(), &bufs, &.{}) catch return;
+        const n = result.data_len;
         if (n == 0) return; // EOF: client closed without a newline
         if (request_buf.items.len > daemon_client.MAX_REQUEST_BYTES - n) {
             daemonWrite(stream, "{\"status\":\"error\",\"message\":\"request too large\"}\n");
