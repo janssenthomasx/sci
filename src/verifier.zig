@@ -23,3 +23,31 @@ const _mod_tests_native_escape_conservatively_consu = @import("verifier/tests_na
 const _mod_tests_cfg_integrity_pbt_keeps_matching_b = @import("verifier/tests_cfg_integrity_pbt_keeps_matching_b.zig");
 const _mod_tests_assume_safe_of_owned_alloc_still_t = @import("verifier/tests_assume_safe_of_owned_alloc_still_t.zig");
 const _mod_tests_bfull_scalar_ownership = @import("verifier/tests_bfull_scalar_ownership.zig");
+
+test "text try: a caller-borrowed catalog survives the quote's fallible subtotal" {
+    const std = @import("std");
+    const a = std.testing.allocator;
+    const source =
+        \\@subtotal(&catalog: Catalog(i32), cents: i64) -> i64!:
+        \\    whole = add cents, cents
+        \\    return whole
+        \\
+        \\@quote(cents: i64, &catalog: Catalog(i32)) -> i64:
+        \\    value = call @subtotal(&catalog, cents)
+        \\    amount = ?value
+        \\    !value
+        \\    return amount
+    ;
+    for ([_]usize{ 1, 2 }) |jobs| {
+        var flat = try @import("flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        const result = try @import("verifier/free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+        switch (result) {
+            .ok => |ok| {
+                var owned = ok;
+                owned.deinit(a);
+            },
+            .trap => return error.TestUnexpectedResult,
+        }
+    }
+}

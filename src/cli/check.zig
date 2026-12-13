@@ -30,14 +30,17 @@ const fn_size_guard = @import("../fn_size_guard.zig");
 const reportPluginImportDiagnostic = @import("compile.zig").reportPluginImportDiagnostic;
 const trapFromFlattenError = @import("trap_errors.zig").trapFromFlattenError;
 const incr_verify = @import("../incr_verify.zig");
-const verifyModeByte = @import("compile.zig").verifyModeByte;
+const SourceVerifier = @import("compile.zig").SourceVerifier;
 const trustedSabVerifyOk = @import("compile.zig").trustedSabVerifyOk;
 const computeCompileMetrics = @import("compile.zig").computeCompileMetrics;
-const referee = @import("../referee.zig");
 const setFile = @import("trap_errors.zig").setFile;
 
 /// Check-oriented compile: flatten + verify, with verdict-cache short circuit.
 pub fn compileSourceForCheck(allocator: std.mem.Allocator, source_path: []const u8, options: CompileOptions) !CompileResult {
+    return checkWithVerifier(allocator, source_path, options, .text);
+}
+
+fn checkWithVerifier(allocator: std.mem.Allocator, source_path: []const u8, options: CompileOptions, verifier: SourceVerifier) !CompileResult {
     var memory_metrics: ?CompileMemoryMetrics = if (options.mem_report) .{} else null;
     if (memory_metrics) |*memory| memory.recordStart();
     const total_start = if (options.profile) std.Io.Clock.awake.now(sio.io()) else null;
@@ -104,7 +107,7 @@ pub fn compileSourceForCheck(allocator: std.mem.Allocator, source_path: []const 
         return .{ .trap = size_trap };
     }
 
-    const content_hash = incr_verify.hashInstructionsMode(flat.instructions, verifyModeByte(options.default_immutable));
+    const content_hash = verifier.digest(&flat, options.default_immutable);
     const verify_start = if (options.profile) std.Io.Clock.awake.now(sio.io()) else null;
     if (!options.skip_verdict_cache and incr_verify.isVerified(content_hash, "check")) {
         // Verdict hit: build a trusted shell without re-running the referee.
@@ -115,7 +118,7 @@ pub fn compileSourceForCheck(allocator: std.mem.Allocator, source_path: []const 
         return .{ .ok = .{ .flat = flat, .verified = trusted, .metrics = metrics } };
     }
 
-    const verified = try referee.verifyWithOptions(allocator, flat.instructions, flat.const_decls, .{
+    const verified = try verifier.verify(allocator, &flat, .{
         .jobs = options.jobs,
         .package_grants = package_grants,
         .stage_reporter = null,
@@ -187,7 +190,10 @@ pub fn executeCheck(
     const total_start = std.Io.Clock.awake.now(sio.io());
     // Flatten via compileSource front half by reusing compileSource then discarding codegen.
     // Fast path: if we already verified this instruction stream, skip verify.
-    const compiled = try compileSourceForCheck(allocator, source_path, compile_options);
+    const compiled = if (emit_sab_path == null)
+        try compileSourceForCheck(allocator, source_path, compile_options)
+    else
+        try checkWithVerifier(allocator, source_path, compile_options, .pristine);
     const wall_ns = elapsedNs(total_start);
     switch (compiled) {
         .trap => |report| {

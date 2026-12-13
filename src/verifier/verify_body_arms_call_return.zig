@@ -258,6 +258,18 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
     return null;
 }
 
+// The original caller still owns a declared read borrow at a fallible
+// exit, just as at normal function exit. Require the precise entry state
+// *and* the matching declaration, not merely a borrow_view bit. Text
+// collection lays out the formals first, in declaration order.
+fn isCallerBorrowAtTry(decl: *const sig.FunctionSig, slot: usize, mask: u16, origin: ?u32, locks: u16, child: ?u32) bool {
+    const seeded = maskOf(.active) | maskOf(.borrow_view) | maskOf(.locked_read);
+    if (mask != seeded or origin == null or origin.? != slot or locks != 1 or child != null) return false;
+    if (decl.kind != .normal or decl.is_ffi_wrapper or decl.params.len != decl.param_ids.len) return false;
+    return slot < decl.params.len and slot < decl.reg_ids.len and
+        decl.param_ids[slot] == decl.reg_ids[slot] and decl.params[slot].cap == .borrow;
+}
+
 pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
     const src_id = item.operands[1].reg;
     const dst_id = item.operands[0].reg;
@@ -292,6 +304,11 @@ pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier
             // VERIFIER-BFULL (G6): same scalar-origin exemption as
             // the function-exit scan (checkExitLeaks).
             if (origin != null and origin.? < vb.flags.len and (vb.flags[origin.?] & regFlagEphemeralScalar) != 0) continue;
+            if (vb.metadata.text_borrow_params and vb.flags[idx] == 0) {
+                if (vb.current_sig) |*decl| {
+                    if (isCallerBorrowAtTry(decl, idx, mask, origin, vb.locks[idx], vb.interior_first_child[idx])) continue;
+                }
+            }
         }
         if (isStackAllocated(vb.flags, vb.origins, vb.state, @intCast(idx))) continue;
         if (idx < vb.consumed_in_function.len and vb.consumed_in_function[idx]) continue;
@@ -417,4 +434,37 @@ pub fn armVaArg(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifi
 pub fn armVaEnd(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
     if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags)) |tr| return tr;
     return null;
+}
+
+test "text try: only the declared caller borrow in its entry state qualifies" {
+    const expect = std.testing.expect;
+    const seeded = maskOf(.active) | maskOf(.locked_read) | maskOf(.borrow_view);
+    var params = [_]sig.ParamSpec{.{ .name = "catalog", .ty = .i32, .nominal = "Catalog", .cap = .borrow }};
+    var decl: sig.FunctionSig = .{
+        .id = 0,
+        .name = "quote",
+        .kind = .normal,
+        .params = &params,
+        .return_cap = null,
+        .return_ty = .i64,
+        .entry_inst_idx = 0,
+        .is_ffi_wrapper = false,
+        .param_ids = &.{11},
+        .reg_ids = &.{ 11, 12 },
+    };
+    try expect(isCallerBorrowAtTry(&decl, 0, seeded, 0, 1, null));
+    try expect(!isCallerBorrowAtTry(&decl, 0, maskOf(.active), 0, 1, null));
+    try expect(!isCallerBorrowAtTry(&decl, 0, seeded | maskOf(.owns_children), 0, 1, null));
+    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, 1, 1, null));
+    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, null, 1, null));
+    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, 0, 2, null));
+    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, 0, 1, 1));
+    try expect(!isCallerBorrowAtTry(&decl, 1, seeded, 1, 1, null));
+    decl.param_ids = &.{12};
+    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, 0, 1, null));
+    decl.param_ids = &.{11};
+    params[0].cap = .move;
+    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, 0, 1, null));
+    params[0].cap = .by_value;
+    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, 0, 1, null));
 }

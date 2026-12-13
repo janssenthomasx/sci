@@ -234,7 +234,8 @@ pub fn compileSource(allocator: std.mem.Allocator, source_path: []const u8, opti
         }
     }
 
-    const content_hash = incr_verify.hashInstructionsMode(flat.instructions, verifyModeByte(options.default_immutable));
+    const verifier = @import("compile.zig").SourceVerifier.text;
+    const content_hash = verifier.digest(&flat, options.default_immutable);
     // Phase B-B hybrid: on verdict hit rebuild a trusted annotated shell from the
     // current FlattenResult (no dangling VerifyOk reuse). Misses run the referee.
     if (incr_verify.isVerified(content_hash, "build-exe")) {
@@ -249,7 +250,7 @@ pub fn compileSource(allocator: std.mem.Allocator, source_path: []const u8, opti
         metrics.cache = .{ .kind = "verdict", .hit = true };
         return .{ .ok = .{ .flat = flat, .verified = trusted, .metrics = metrics } };
     }
-    const verified = try referee.verifyWithOptions(allocator, flat.instructions, flat.const_decls, .{ .jobs = options.jobs, .package_grants = package_grants, .stage_reporter = verifier_stage_reporter, .default_immutable = options.default_immutable });
+    const verified = try verifier.verify(allocator, &flat, .{ .jobs = options.jobs, .package_grants = package_grants, .stage_reporter = verifier_stage_reporter, .default_immutable = options.default_immutable });
     const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
     if (memory_metrics) |*memory| {
         memory.updatePeak(verifier_stage_context.peak_rss_bytes);

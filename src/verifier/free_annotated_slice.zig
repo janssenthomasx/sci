@@ -525,6 +525,18 @@ pub fn verifyWithOptions(
     const_decls: []const const_decl.ConstDecl,
     options: VerifyOptions,
 ) !VerifyResult {
+    return verifyInput(allocator, instructions, const_decls, options, false);
+}
+
+// Internal to the text CLI. Keep the generic verifier and its public
+// VerifyOptions contract unchanged for other callers.
+pub fn verifyInput(
+    allocator: std.mem.Allocator,
+    instructions: []const inst.Instruction,
+    const_decls: []const const_decl.ConstDecl,
+    options: VerifyOptions,
+    ordinary_text: bool,
+) !VerifyResult {
     if (options.stage_reporter) |reporter| reporter.report("start", 0, instructions.len);
 
     if (instructions.len == 0) {
@@ -562,6 +574,7 @@ pub fn verifyWithOptions(
             metadataTrapHint(err),
         ) };
     };
+    metadata.text_borrow_params = ordinary_text and !has_predecoded_metadata and options.sax_context == null;
     defer freeSigs(allocator, &metadata.sigs);
     defer metadata.sig_index_by_name.deinit();
     defer freeConstVtables(allocator, &metadata.const_vtables);

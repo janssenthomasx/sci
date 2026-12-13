@@ -227,6 +227,9 @@ pub const ParallelVerifyContext = struct {
 };
 
 pub const CollectResult = struct {
+    // Only an ordinary source-text check may rely on a freshly parsed
+    // parameter declaration at a fallible early exit.
+    text_borrow_params: bool = false,
     symbols: symbol.SymbolTable,
     sigs: std.array_list.Managed(sig.FunctionSig),
     sig_index_by_name: std.StringHashMap(usize),
