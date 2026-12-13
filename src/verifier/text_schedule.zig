@@ -135,10 +135,14 @@ pub const Selection = union(enum) {
         issuer: *const regs.CollectResult,
         input: []const isa.Instruction,
         plans: []const effects.ExitPlan,
+        calls: []const effects.ExitPlan.CallProof,
     },
 
     pub fn deinit(self: Selection, allocator: std.mem.Allocator) void {
-        if (self == .strict) allocator.free(self.strict.plans);
+        if (self == .strict) {
+            allocator.free(self.strict.calls);
+            allocator.free(self.strict.plans);
+        }
     }
 
     pub fn choose(metadata: *const regs.CollectResult, input: []const isa.Instruction, has_constants: bool) !Selection {
@@ -152,6 +156,7 @@ pub const Selection = union(enum) {
         var has_loop = false;
         var has_fallible = false;
         var has_owner = false;
+        var pairs: usize = 0;
         defer if (!moved) allocator.free(plans);
         for (decls, starts, 0..) |*decl, start, i| {
             const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
@@ -167,6 +172,7 @@ pub const Selection = union(enum) {
             has_loop = has_loop or goal.loop != null;
             has_fallible = has_fallible or decl.return_fallible;
             has_owner = has_owner or goal.send != null or goal.receive != null;
+            pairs += @intFromBool(goal.send != null);
         }
         if (has_fallible and !effects.ExitPlan.linkQuestions(plans)) return .compatibility;
         if (has_owner and !effects.ExitPlan.linkOwners(plans)) return .compatibility;
@@ -181,8 +187,19 @@ pub const Selection = union(enum) {
                 if ((try labels.getOrPut(allocator, item.operands[1].label)).found_existing) return .compatibility;
             }
         }
+        // Only exact one-to-one pairs have survived linkOwners. Each
+        // endpoint has its own slot, written once by its body worker.
+        const calls = try allocator.alloc(effects.ExitPlan.CallProof, pairs);
+        @memset(calls, .{});
+        var next: usize = 0;
+        if (pairs != 0) for (plans) |*p| {
+            if (p.send) |*edge| {
+                edge.pair = &calls[next];
+                next += 1;
+            }
+        };
         moved = true;
-        return .{ .strict = .{ .issuer = metadata, .input = input, .plans = plans } };
+        return .{ .strict = .{ .issuer = metadata, .input = input, .plans = plans, .calls = calls } };
     }
 
     /// Called while the original collector and the sealed body still
@@ -197,15 +214,14 @@ pub const Selection = union(enum) {
                 // compare the plan slice here, never its old declarations.
                 if (!std.meta.eql(plan.plans, plan.issuer.exit_plans)) return error.WrongTextSchedule;
                 const starts = plan.issuer.function_starts.items;
-                if (result.annotated.len != plan.input.len or starts.len == 0 or
+                if (result.annotated.len != plan.input.len or starts.len == 0 or plan.plans.len != starts.len or
                     result.function_sigs.len != starts.len or result.const_decls.len != 0) return error.WrongTextAdmission;
                 for (result.function_sigs, starts, 0..) |*decl, start, i| {
                     if (decl.id != i or plan.issuer.sig_index_by_name.get(decl.name) != i)
                         return error.WrongTextDeclaration;
                     const end = if (i + 1 < starts.len) starts[i + 1] else plan.input.len;
                     if (start >= end or end > plan.input.len or (i == 0 and start != 0)) return error.WrongTextDeclaration;
-                    if (!plan.plans[i].checkOwner(plan.plans, plan.issuer.checked_receivers, decl, result.annotated[start..end]) or
-                        !plan.plans[i].checkLeaf(plan.issuer.checked_receivers, decl, result.annotated[start..end]))
+                    if (!plan.plans[i].checkLeaf(plan.issuer.checked_receivers, decl, result.annotated[start..end]))
                         return error.MissingTextReceiver;
                     for (plan.input[start..end], result.annotated[start..end], 0..) |*item, *annotation, j| {
                         // The typed walk localizes body operands. Recover
@@ -221,6 +237,12 @@ pub const Selection = union(enum) {
                         }
                         if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
                     }
+                }
+                // Only after the complete source and all typed bodies
+                // match. Discharge each dependency leaf first, regardless
+                // of declaration order or worker completion order.
+                for (plan.calls) |*pair| {
+                    if (!pair.verify(plan.issuer, plan.input, result)) return error.MissingTextReceiver;
                 }
                 return .{ .strict = .{
                     .input = plan.input,
@@ -856,9 +878,7 @@ test "text dispatch: strict scalar question requires a checked leaf and both rea
     }
 }
 
-test "text dispatch: one actual handoff to one releasing receiver forms a strict pair" {
-    const a = std.testing.allocator;
-    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+const DirectExamples = struct {
     const receive =
         \\@credit(^voucher: ptr) -> u32:
         \\    !voucher
@@ -870,6 +890,48 @@ test "text dispatch: one actual handoff to one releasing receiver forms a strict
         \\    balance = call @credit(^parcel)
         \\    return balance
     ;
+    const leaf =
+        \\@inspect_fee(&tag: ptr) -> u64:
+        \\    fee = load tag+0 as u64
+        \\    return fee
+    ;
+    const sender =
+        \\@export price_fee(value: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    store parcel+0, value as u64
+        \\    quoted = call @inspect_fee(&parcel)
+        \\    !parcel
+        \\    return quoted
+    ;
+};
+
+test "text dispatch: single-call summaries remain independent in either declaration order" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const d = DirectExamples;
+    for ([_][]const u8{
+        d.leaf ++ "\n\n" ++ d.send ++ "\n\n" ++ d.receive ++ "\n\n" ++ d.sender,
+        d.sender ++ "\n\n" ++ d.receive ++ "\n\n" ++ d.send ++ "\n\n" ++ d.leaf,
+    }) |source| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try std.testing.expect(out.admission == .strict);
+            try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
+}
+
+test "text dispatch: one actual handoff to one releasing receiver forms a strict pair" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const receive = DirectExamples.receive;
+    const send = DirectExamples.send;
     const extra =
         \\@export payment() -> u32:
         \\    payment_slip = alloc 8
@@ -897,19 +959,8 @@ test "text dispatch: one actual handoff to one releasing receiver forms a strict
 test "text dispatch: a single read borrows one initialized field and returns a number" {
     const a = std.testing.allocator;
     const verify = @import("free_annotated_slice.zig").verifyForEmission;
-    const leaf =
-        \\@inspect_fee(&tag: ptr) -> u64:
-        \\    fee = load tag+0 as u64
-        \\    return fee
-    ;
-    const sender =
-        \\@export price_fee(value: u64) -> u64:
-        \\    parcel = alloc 8
-        \\    store parcel+0, value as u64
-        \\    quoted = call @inspect_fee(&parcel)
-        \\    !parcel
-        \\    return quoted
-    ;
+    const leaf = DirectExamples.leaf;
+    const sender = DirectExamples.sender;
     const another =
         \\@export price_tax(tax: u64) -> u64:
         \\    invoice = alloc 8

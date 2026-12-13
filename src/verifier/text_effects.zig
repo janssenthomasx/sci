@@ -968,9 +968,23 @@ pub const ExitPlan = struct {
         target: ledger.Formal,
         ty: sig.PrimType,
         read_offset: ?u64 = null,
+        pair: ?*CallProof = null,
 
         fn reader(self: *const Link) ?Receivers.Read {
             return .{ .formal = self.target, .ty = self.ty, .offset = self.read_offset orelse return null };
+        }
+
+        // Lookup is only a prerequisite. Both kinds of transfer must
+        // name the same verified formal and match its declared effect.
+        // No alias, returned resource or retained-view summary here.
+        fn prechecked(self: *const Link, table: ?*const Receivers, decl: *const sig.FunctionSig) ?Receivers.Proof {
+            const checked = table orelse return null;
+            const proof = (checked.entries.get(decl.name) orelse return null) orelse return null;
+            const cap: isa.CapPrefix = if (self.read_offset != null) .borrow else .move;
+            if (decl.return_ty != self.ty or
+                !std.meta.eql(Receivers.pointerFormal(decl, cap) orelse return null, self.target)) return null;
+            const required: Receivers.Proof = if (self.reader()) |wanted| .{ .read = wanted } else .{ .owned = self.target };
+            return if (std.meta.eql(proof, required)) proof else null;
         }
     };
     pub fn readOnly(self: *const ExitPlan) bool {
@@ -1072,39 +1086,125 @@ pub const ExitPlan = struct {
         return true;
     }
 
-    /// Recheck evidence after worker joins and transfer of the typed
-    /// signatures. Do not read the old scope.decl allocation here.
-    pub fn checkOwner(self: *const ExitPlan, plans: []const ExitPlan, checked: ?*const Receivers, decl: *const sig.FunctionSig, body: []const regs.AnnotatedInstruction) bool {
-        if (self.send == null and self.receive == null) return true;
-        const edge = self.endpoint(plans, decl.id) orelse return false;
-        if (edge.ty != decl.return_ty or body.len != self.scope.input.len or body[0].delta.changes.len != 0) return false;
-        if (edge.reader()) |read| {
-            if (self.receive != null) {
-                const proof = Receivers.readProof(decl, body) orelse return false;
-                return std.meta.eql(proof.read, read) and ReadVisit.prechecked(checked, decl, edge);
+    /// One pair of disjoint, single-writer slots per already-linked call.
+    /// Workers never inspect their peer's progress. A checked declaration
+    /// preflight is not an exit, and a caller cannot certify its own leaf.
+    pub const CallProof = struct {
+        caller: ?End = null,
+        leaf: ?End = null,
+
+        const Disposition = enum { delivered, disposed, lent, read };
+        const End = struct {
+            issuer: *const anyopaque,
+            edge: *const Link,
+            role: Disposition,
+            // Shallow signature snapshot: the nested slices move with the
+            // final signatures. No worker-local ledger or annotation escapes.
+            signature: sig.FunctionSig,
+            input: []const isa.Instruction,
+            terminal: *const isa.Instruction,
+
+            fn matches(self: *const End, scope: Scope, edge: *const Link) bool {
+                return self.issuer == scope.issuer and self.edge == edge and
+                    std.meta.eql(self.signature, scope.decl.*) and std.meta.eql(self.input, scope.input) and
+                    scope.input.len != 0 and self.terminal == &scope.input[scope.input.len - 1];
             }
+
+            // Only after joining ALL workers and recovering each original
+            // instruction from the final, localized annotation stream.
+            fn bind(self: *const End, pair: *const CallProof, issuer: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) ?[]const regs.AnnotatedInstruction {
+                const id = self.signature.id;
+                const starts = issuer.function_starts.items;
+                if (id >= issuer.exit_plans.len or id >= starts.len or id >= result.function_sigs.len or self.edge.pair != pair) return null;
+                const plan = &issuer.exit_plans[id];
+                const edge = plan.endpoint(issuer.exit_plans, id) orelse return null;
+                if (plan.scope.issuer != @as(*const anyopaque, issuer) or self.signature.return_ty != edge.ty) return null;
+                const start = starts[id];
+                const end = if (id + 1 < starts.len) starts[id + 1] else input.len;
+                if (start >= end or end > input.len or end > result.annotated.len) return null;
+                const body = input[start..end];
+                // Never dereference plan.scope.decl after signature transfer.
+                if (!std.meta.eql(body, plan.scope.input) or !self.matches(.{
+                    .issuer = issuer,
+                    .decl = &result.function_sigs[id],
+                    .input = body,
+                }, edge) or result.annotated[start].delta.changes.len != 0) return null;
+                return result.annotated[start..end];
+            }
+        };
+
+        fn record(self: *CallProof, scope: Scope, edge: *const Link, role: Disposition, terminal: *const isa.Instruction) bool {
+            const inbound = role == .disposed or role == .read;
+            if (edge.pair != self or (edge.read_offset != null) != (role == .read or role == .lent) or
+                scope.decl.id != (if (inbound) edge.target.declaration else edge.caller) or
+                scope.input.len == 0 or terminal != &scope.input[scope.input.len - 1]) return false;
+            const slot = if (inbound) &self.leaf else &self.caller;
+            if (slot.* != null) return false;
+            slot.* = .{ .issuer = scope.issuer, .edge = edge, .role = role, .signature = scope.decl.*, .input = scope.input, .terminal = terminal };
+            return true;
+        }
+
+        // A by-value scalar is the only result in either contract. The
+        // exact typed leaf, original exit and declaration are the authority,
+        // not a serializable assertion by name or a schedule counter.
+        const Authority = struct {
+            verified: *const End,
+            effect: union(enum) { consumes, observes: Receivers.Read },
+
+            fn accepts(self: Authority, sender: *const End) bool {
+                const leaf = self.verified;
+                if (leaf.issuer != sender.issuer or leaf.edge != sender.edge or leaf.signature.id != leaf.edge.target.declaration or
+                    sender.signature.id != leaf.edge.caller or sender.signature.id == leaf.signature.id) return false;
+                return switch (self.effect) {
+                    .consumes => leaf.role == .disposed and sender.role == .delivered and leaf.edge.read_offset == null,
+                    .observes => |read| leaf.role == .read and sender.role == .lent and
+                        std.meta.eql(read, leaf.edge.reader() orelse return false),
+                };
+            }
+        };
+
+        fn certify(self: *const CallProof, issuer: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) ?Authority {
+            const leaf = if (self.leaf) |*end| end else return null;
+            const body = leaf.bind(self, issuer, input, result) orelse return null;
+            const target = &leaf.signature;
+            const prior = leaf.edge.prechecked(issuer.checked_receivers, target) orelse return null;
+            switch (prior) {
+                .read => |read| {
+                    if (!std.meta.eql(prior, Receivers.readProof(target, body) orelse return null)) return null;
+                    return .{ .verified = leaf, .effect = .{ .observes = read } };
+                },
+                .owned => |formal| {
+                    if (body.len != 3 or body[1].base.kind != .release or body[1].delta.changes.len != 1 or
+                        body[2].delta.changes.len != 0 or
+                        !std.meta.eql(prior, Receivers.ownedProof(target, formal, body) orelse return null)) return null;
+                    return .{ .verified = leaf, .effect = .consumes };
+                },
+                .returns_input, .scalar => return null,
+            }
+        }
+
+        pub fn verify(self: *const CallProof, issuer: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) bool {
+            const authority = self.certify(issuer, input, result) orelse return false;
+            const sender = if (self.caller) |*end| end else return false;
+            const body = sender.bind(self, issuer, input, result) orelse return false;
+            if (!authority.accepts(sender)) return false;
             const active = maskOf(.active);
             const consumed = maskOf(.consumed);
-            return body.len == 6 and body[1].base.kind == .alloc and body[2].base.kind == .store and
-                body[3].base.kind == .call and body[4].base.kind == .release and body[5].base.kind == .return_ and
-                ReadVisit.change(body[1], 1, 0, active) and body[2].delta.changes.len == 0 and
-                ReadVisit.change(body[3], 2, 0, active) and ReadVisit.change(body[4], 1, active, consumed) and
-                ReadVisit.change(body[5], 2, active, consumed);
+            switch (authority.effect) {
+                .observes => return body.len == 6 and body[1].base.kind == .alloc and body[2].base.kind == .store and
+                    body[3].base.kind == .call and body[4].base.kind == .release and body[5].base.kind == .return_ and
+                    ReadVisit.change(body[1], 1, 0, active) and body[2].delta.changes.len == 0 and
+                    ReadVisit.change(body[3], 2, 0, active) and ReadVisit.change(body[4], 1, active, consumed) and
+                    ReadVisit.change(body[5], 2, active, consumed),
+                .consumes => {
+                    if (body.len != 4 or body[1].base.kind != .alloc or body[2].base.kind != .call) return false;
+                    const alloc = body[1].delta.changes;
+                    return alloc.len == 1 and alloc[0].reg == 0 and alloc[0].before == 0 and
+                        Handoff.changed(alloc[0].after, body[2].delta.changes) and ReadVisit.change(body[3], 1, active, consumed);
+                },
+            }
         }
-        if (self.receive != null) {
-            const table = checked orelse return false;
-            const proof = (table.entries.get(decl.name) orelse return false) orelse return false;
-            if (body.len != 3 or body[1].base.kind != .release or body[1].delta.changes.len != 1 or
-                body[2].delta.changes.len != 0 or proof != .owned or !std.meta.eql(proof.owned, edge.target)) return false;
-            return std.meta.eql(proof, Receivers.ownedProof(decl, edge.target, body) orelse return false);
-        }
-        if (body.len != 4 or body[1].base.kind != .alloc or body[2].base.kind != .call) return false;
-        const alloc = body[1].delta.changes;
-        const terminal = body[3].delta.changes;
-        return alloc.len == 1 and alloc[0].reg == 0 and alloc[0].before == 0 and
-            Handoff.changed(alloc[0].after, body[2].delta.changes) and
-            terminal.len == 1 and terminal[0].reg == 1 and terminal[0].before == maskOf(.active) and terminal[0].after == maskOf(.consumed);
-    }
+    };
 
     fn returnedSymbol(metadata: *const regs.CollectResult, last: *const isa.Instruction) ?u32 {
         if (last.kind != .return_) return null;
@@ -1487,14 +1587,6 @@ pub const ReadVisit = struct {
             !std.mem.startsWith(u8, parsed.callee, "sys_") and @import("sax_trap_report.zig").builtinArgSpec(parsed.callee) == null;
     }
 
-    fn prechecked(checked: ?*const Receivers, decl: *const sig.FunctionSig, edge: *const ExitPlan.Link) bool {
-        const wanted = edge.reader() orelse return false;
-        const table = checked orelse return false;
-        const proof = (table.entries.get(decl.name) orelse return false) orelse return false;
-        return proof == .read and std.meta.eql(proof.read, wanted) and
-            std.meta.eql(Receivers.pointerFormal(decl, .borrow) orelse return false, wanted.formal);
-    }
-
     /// Called at the existing typed argument check. The destination is
     /// independent and cannot overwrite the borrowed root.
     pub fn matchesCall(self: ReadVisit, parsed: *const @import("../referee/call.zig").ParsedCall, decl: ?*const sig.FunctionSig, argument: ?u32, dest: ?u32) bool {
@@ -1733,7 +1825,7 @@ pub const ExitCoverage = struct {
         const scope = self.current(vb) orelse return error.WrongTextDeclaration;
         const connection = self.plan.endpoint(vb.metadata.exit_plans, scope.decl.id) orelse return error.WrongTextReceiver;
         if (connection.target.declaration >= vb.metadata.sigs.items.len or
-            !ReadVisit.prechecked(vb.metadata.checked_receivers, &vb.metadata.sigs.items[connection.target.declaration], connection))
+            connection.prechecked(vb.metadata.checked_receivers, &vb.metadata.sigs.items[connection.target.declaration]) == null)
             return error.MissingTextReceiver;
         const receiver = self.plan.receive != null;
         const dest: u32 = if (receiver) 1 else 2;
@@ -1783,11 +1875,8 @@ pub const ExitCoverage = struct {
         if (vb.state.len != (if (receiver) @as(usize, 1) else 2)) return error.WrongTextReceiver;
         const binding = @import("clear_borrow_ctx.zig").liveBinding(vb, 0);
         if (receiver) {
-            const table = vb.metadata.checked_receivers orelse return error.MissingTextReceiver;
-            const proof = (table.entries.get(scope.decl.name) orelse return error.MissingTextReceiver) orelse return error.MissingTextReceiver;
-            if (proof != .owned or !std.meta.eql(proof.owned, connection.target) or
-                !std.meta.eql(Receivers.formal(scope.decl) orelse return error.MissingTextReceiver, connection.target) or
-                binding.state != maskOf(.active) or binding.flags != 0 or binding.origins != null or binding.locks != 0 or
+            if (connection.prechecked(vb.metadata.checked_receivers, scope.decl) == null) return error.MissingTextReceiver;
+            if (binding.state != maskOf(.active) or binding.flags != 0 or binding.origins != null or binding.locks != 0 or
                 binding.interior_parent != null or binding.interior_first_child != null or binding.interior_root != null or
                 state.bindings.count() != 0 or state.resources.count() != 0) return error.WrongTextReceiver;
             _ = try state.apply(.{ .acquire = .{ .at = 0, .origin = .owned_parameter } });
@@ -2026,6 +2115,21 @@ pub const ExitCoverage = struct {
         } else if (!integers.localExit(vb, result, self.number)) return error.MissingLocalDischarge;
         if (!self.record(scope, .{ .discharge = drop, .terminal = raw, .result = result }))
             return error.WrongTextTerminal;
+        if (self.plan.link()) |connection| {
+            // Export only the disposition just proved by the actual
+            // terminal and local ledger, never a pointer into either.
+            const pair = connection.pair orelse return error.MissingTextReceiver;
+            const role: ExitPlan.CallProof.Disposition = if (self.read) |read|
+                (if (read.field == null) .read else .lent)
+            else if (self.completed) |handoff|
+                switch (handoff.token.origin) {
+                    .owned_parameter => .disposed,
+                    .heap => .delivered,
+                }
+            else
+                return error.MissingTextReceiver;
+            if (self.seal() == null or !pair.record(scope, connection, role, raw)) return error.WrongTextReceiver;
+        }
     }
 
     fn record(self: *ExitCoverage, scope: ExitPlan.Scope, row: Receipt) bool {
@@ -4035,6 +4139,62 @@ test "text dispatch: scalar question evidence is bound to its phase and one veri
     try expect(gate.record(scope, row) and gate.seal() != null);
 }
 
+test "text dispatch: leaf authority needs two exact exits from one issuer and one edge" {
+    const expect = testing.expect;
+    const Pair = ExitPlan.CallProof;
+    // Opaque sites, signatures and two separate verifier invocations.
+    var sites: [10]isa.Instruction = undefined;
+    var issuers = [_]u8{ 1, 1 };
+    const leaf = sig.FunctionSig{
+        .id = 0,
+        .name = "credit",
+        .params = &.{.{ .name = "voucher", .ty = .ptr, .cap = .move }},
+        .param_ids = &.{31},
+        .reg_ids = &.{31},
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .u32,
+        .return_cap = null,
+    };
+    var caller = leaf;
+    caller.id = 1;
+    caller.name = "deposit";
+    caller.params = &.{};
+    caller.param_ids = &.{};
+    caller.reg_ids = &.{ 32, 33 };
+    var pair: Pair = .{};
+    const edge = ExitPlan.Link{ .caller = caller.id, .target = Receivers.formal(&leaf).?, .ty = .u32, .pair = &pair };
+    const receiver = ExitPlan.Scope{ .issuer = &issuers[0], .decl = &leaf, .input = sites[0..3] };
+    const sender = ExitPlan.Scope{ .issuer = &issuers[0], .decl = &caller, .input = sites[3..7] };
+    try expect(!pair.record(sender, &edge, .disposed, &sites[6]));
+    try expect(!pair.record(sender, &edge, .lent, &sites[6]));
+    try expect(pair.record(sender, &edge, .delivered, &sites[6]));
+    try expect(pair.leaf == null and !pair.record(sender, &edge, .delivered, &sites[6]));
+    try expect(!pair.record(receiver, &edge, .disposed, &sites[1]));
+    try expect(pair.record(receiver, &edge, .disposed, &sites[2]));
+    const receipt = &pair.leaf.?;
+    const authority = Pair.Authority{ .verified = receipt, .effect = .consumes };
+    try expect(receipt.matches(receiver, &edge) and authority.accepts(&pair.caller.?));
+    try expect(!authority.accepts(receipt));
+    var twin = edge;
+    try expect(!receipt.matches(receiver, &twin));
+    var from_other = pair.caller.?;
+    from_other.edge = &twin;
+    try expect(!authority.accepts(&from_other));
+    from_other = pair.caller.?;
+    from_other.issuer = &issuers[1];
+    try expect(!authority.accepts(&from_other));
+    var other = receiver;
+    other.input = sites[7..10];
+    try expect(!receipt.matches(other, &edge));
+    var next = leaf;
+    next.param_ids = &.{34};
+    other = receiver;
+    other.decl = &next;
+    try expect(!receipt.matches(other, &edge));
+}
+
 test "text dispatch: a one-way handoff and a formal release need distinct bound receipts" {
     const expect = testing.expect;
     const T = ExitCoverage;
@@ -4081,7 +4241,7 @@ test "text dispatch: a one-way handoff and a formal release need distinct bound 
     try expect(connection == plans[1].endpoint(&plans, 1).?);
     var other_plans = plans;
     try expect(other_plans[0].endpoint(&other_plans, 0) == null);
-    try expect(!plans[0].checkOwner(&plans, null, &leaf, &.{}));
+    try expect(connection.prechecked(null, &leaf) == null);
 
     const book = try sender.apply(.{ .acquire = .{ .at = 0, .origin = .heap } });
     const formal = try receiver.apply(.{ .acquire = .{ .at = 0, .origin = .owned_parameter } });
@@ -4179,11 +4339,11 @@ test "text dispatch: a single read keeps the actual generation owed until its ow
     var checked: Receivers = .{};
     defer checked.deinit(testing.allocator);
     try checked.request(testing.allocator, leaf.name);
-    try expect(!ReadVisit.prechecked(&checked, &leaf, edge));
+    try expect(edge.prechecked(&checked, &leaf) == null);
     checked.entries.getPtr(leaf.name).?.* = .{ .owned = target };
-    try expect(!ReadVisit.prechecked(&checked, &leaf, edge));
+    try expect(edge.prechecked(&checked, &leaf) == null);
     checked.entries.getPtr(leaf.name).?.* = .{ .read = edge.reader().? };
-    try expect(ReadVisit.prechecked(&checked, &leaf, edge));
+    try expect(edge.prechecked(&checked, &leaf) != null);
 
     var domain: ledger.Session = .{};
     var sender = domain.start(testing.allocator);
