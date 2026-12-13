@@ -24,6 +24,7 @@ const RegStateChange = @import("reg_state_change.zig").RegStateChange;
 const RegStateDelta = @import("reg_state_change.zig").RegStateDelta;
 const SaxValidationContext = @import("reg_state_change.zig").SaxValidationContext;
 const VerifyBodyResult = @import("reg_state_change.zig").VerifyBodyResult;
+const VerifyBodyCtx = @import("verify_body_ctx.zig").VerifyBodyCtx;
 const captureLabelSnapshot = @import("const_trap.zig").captureLabelSnapshot;
 const consumeInteriorChildren = @import("snapshot_merge_state_in_scope.zig").consumeInteriorChildren;
 const consumeInteriorValue = @import("snapshot_merge_state_in_scope.zig").consumeInteriorValue;
@@ -327,6 +328,74 @@ pub const VerifierBufferPool = struct {
     }
 };
 
+/// A slot being its own origin is a claim, not proof that the caller
+/// still owns this view. A function-wide use or branch flag cannot
+/// settle a live obligation on the current path. Other front ends and
+/// nonordinary signatures retain their pre-existing exit policies.
+const CallerBorrow = enum {
+    unrelated,
+    legacy,
+    original,
+    outstanding,
+
+    fn classify(text: bool, signature: ?*const sig.FunctionSig, slot: usize, mask: u16, origin: ?u32, locks: u16, child: ?u32) CallerBorrow {
+        if ((mask & maskOf(.borrow_view)) == 0 or origin == null or origin.? != slot) return .unrelated;
+        if (!text) return .legacy;
+        const decl = signature orelse return .outstanding;
+        if (decl.kind != .normal or decl.is_ffi_wrapper) return .legacy;
+
+        const seeded = maskOf(.active) | maskOf(.borrow_view) | maskOf(.locked_read);
+        if (mask != seeded or locks != 1 or child != null) return .outstanding;
+        // Text collection lays out the formals first, in declaration order.
+        if (decl.params.len != decl.param_ids.len or slot >= decl.params.len or slot >= decl.reg_ids.len) return .outstanding;
+        if (decl.param_ids[slot] != decl.reg_ids[slot] or decl.params[slot].cap != .borrow) return .outstanding;
+        return .original;
+    }
+};
+
+pub const ExitKind = enum { ordinary, early };
+
+/// Use the same live register, declaration, lock count and child links
+/// at both exits. Keep the existing path-specific exceptions explicit.
+pub fn exitRegisterSettled(vb: *const VerifyBodyCtx, idx: usize, exit: ExitKind) bool {
+    const mask = vb.state[idx];
+    if (mask == 0 or mask == maskOf(.consumed) or mask == maskOf(.untracked)) return true;
+    if (exit == .early and (mask & (maskOf(.active) | maskOf(.locked_read) | maskOf(.locked_mut))) == 0) return true;
+
+    // Hard const data, ephemeral scalars and raw pointers carry no
+    // ownership. An immutable binding is NOT necessarily hard const.
+    const flags = vb.flags[idx];
+    if ((flags & (regFlagImmutable | regFlagEphemeralScalar | regFlagRawPointer)) != 0) return true;
+    if ((mask & maskOf(.borrow_view)) != 0) {
+        const origin = vb.origins[idx];
+        if (origin) |id| {
+            if (isConstData(vb.flags, id)) return true;
+            if (id < vb.flags.len and (vb.flags[id] & regFlagEphemeralScalar) != 0) return true;
+        }
+        // DEF-1012-BORROW-REBIND: a store can read a caller parameter
+        // without consuming it. Only its original state qualifies; a
+        // separate local borrow of an owner remains subject to the scan.
+        const proof = CallerBorrow.classify(
+            vb.metadata.text_borrow_params,
+            if (vb.current_sig) |*decl| decl else null,
+            idx,
+            mask,
+            origin,
+            vb.locks[idx],
+            vb.interior_first_child[idx],
+        );
+        switch (proof) {
+            .outstanding => return false,
+            .original => if (exit == .ordinary or flags == 0) return true,
+            .legacy => if (exit == .ordinary) return true,
+            .unrelated => {},
+        }
+    }
+    if (exit == .ordinary and (flags & regFlagBranchCondition) != 0) return true;
+    if (isStackAllocated(vb.flags, vb.origins, vb.state, @intCast(idx))) return true;
+    return idx < vb.consumed_in_function.len and vb.consumed_in_function[idx];
+}
+
 /// Scan one finished function's exit state for live owned registers.
 ///
 /// HOST-VERIFIER-SCOPE: this used to run only once, at the end of
@@ -336,70 +405,16 @@ pub const VerifierBufferPool = struct {
 /// parallel path). It is now called at every function boundary (see
 /// the `isDecl` arm) and at end of stream, so every function is
 /// checked. Returns the trap result on the first live register, or
-/// null when the function exits clean. `scope` is optional only so
-/// the check stays a no-op on streams without a scope; callers pass
-/// the finished function's scope.
-pub fn checkExitLeaks(
-    state: []const u16,
-    flags: []const u8,
-    origins: []const ?u32,
-    consumed_in_function: []const bool,
-    scope: ?*const FunctionRegScope,
-    metadata: *const CollectResult,
-    sax_context: ?SaxValidationContext,
-    location: inst.Instruction,
-    function_text: ?[]const u8,
-    is_ffi_wrapper: bool,
-) ?VerifyBodyResult {
-    for (state, 0..) |mask, idx| {
-        if (mask == 0 or mask == maskOf(.consumed) or mask == maskOf(.untracked)) continue;
-        // Only const data is exempt from the leak check; an immutable
-        // binding still owns its allocation and must be released.
-        if ((flags[idx] & regFlagImmutable) != 0) continue;
-        if ((flags[idx] & regFlagEphemeralScalar) != 0) continue;
-        // Raw pointers carry no ownership (release is a no-op for them);
-        // a live raw-pointer temp is never a leak, same as an ephemeral
-        // scalar temp.
-        if ((flags[idx] & regFlagRawPointer) != 0) continue;
-        // A borrow view of hard const data (@const) carries no ownership
-        // and its referent can never be retired while borrowed (const
-        // data is never locked, moved, or released); a live borrow of
-        // const data at function exit is never a leak, same as a live
-        // raw-pointer temp. A borrow view of an owned value is NOT
-        // exempted: the move path does not check borrow locks, so the
-        // exit scan on the view is the backstop that catches
-        // move-while-borrowed.
-        if ((mask & maskOf(.borrow_view)) != 0) {
-            const origin = origins[idx];
-            if (origin != null and isConstData(flags, origin.?)) continue;
-            // VERIFIER-BFULL (G6): a borrow view of a scalar origin
-            // owes nothing — the origin itself is freely droppable, so
-            // the view needs no explicit end. A view of an owned value
-            // is still scanned: the exit scan on the view is the
-            // backstop that catches move-while-borrowed.
-            if (origin != null and origin.? < flags.len and (flags[origin.?] & regFlagEphemeralScalar) != 0) continue;
-            // DEF-1012-BORROW-REBIND: a borrow parameter is a borrow view
-            // whose origin is itself — verify_body.zig seeds `origins[reg]
-            // = reg` and `locks[reg] = 1` for every cap=.borrow param. It
-            // borrows caller-owned data and holds no ownership of its own,
-            // so a live borrow param at function exit is not a MemoryLeak.
-            //
-            // The trigger shape (`let use_opts = opts; use_opts = opts;`)
-            // lowers to `store local+0, opts as ptr` twice. armAssign
-            // consumes the source borrow when it aliases, but `store` only
-            // reads it, so the original param register stays live (state
-            // Composite, actual_mask 19 = Active|Locked_Read|BorrowView)
-            // at exit and used to trap 1012. Retire just that self-origin
-            // borrow view here; owned registers (alloc / move params / `&x`
-            // views of owned values) keep their exit obligations and still
-            // trap. This is the accounting fix, not a corpus/gen-side dodge.
-            if (origin != null and origin.? == @as(u32, @intCast(idx))) continue;
-        }
-        if ((flags[idx] & regFlagBranchCondition) != 0) continue;
-        if (isStackAllocated(flags, origins, state, @intCast(idx))) continue;
-        if (idx < consumed_in_function.len and consumed_in_function[idx]) continue;
-        const leak_name = scope.?.nameOf(&metadata.symbols, @intCast(idx)) orelse metadata.symbols.lookupName(scope.?.globalId(@intCast(idx)));
-        if (sax_context) |ctx| {
+/// null when the function exits clean.
+pub fn checkExitLeaks(vb: *const VerifyBodyCtx, location: inst.Instruction) ?VerifyBodyResult {
+    for (vb.state, 0..) |mask, idx| {
+        if (exitRegisterSettled(vb, idx, .ordinary)) continue;
+        const scope = &vb.current_scope.?;
+        const metadata = vb.metadata;
+        const function_text = vb.current_function_text;
+        const is_ffi_wrapper = vb.current_is_ffi_wrapper;
+        const leak_name = scope.nameOf(&metadata.symbols, @intCast(idx)) orelse metadata.symbols.lookupName(scope.globalId(@intCast(idx)));
+        if (vb.sax_context) |ctx| {
             if (is_ffi_wrapper and function_text != null and std.mem.containsAtLeast(u8, function_text.?, 1, "destroy")) {
                 return saxReport(ctx, .sax_state_leak, location, leak_name, null, mask, "live state remains at component teardown", null);
             }
@@ -415,4 +430,39 @@ pub fn checkExitLeaks(
 /// reports, so the trap kind alone classifies it.
 pub fn isExitLeakReport(report: trap.TrapReport) bool {
     return report.trap == .memory_leak or report.trap == .sax_state_leak;
+}
+
+test "text try: only the declared caller borrow in its entry state qualifies" {
+    const expect = std.testing.expect;
+    const seeded = maskOf(.active) | maskOf(.locked_read) | maskOf(.borrow_view);
+    var params = [_]sig.ParamSpec{.{ .name = "catalog", .ty = .i32, .nominal = "Catalog", .cap = .borrow }};
+    var decl: sig.FunctionSig = .{
+        .id = 0,
+        .name = "quote",
+        .kind = .normal,
+        .params = &params,
+        .return_cap = null,
+        .return_ty = .i64,
+        .entry_inst_idx = 0,
+        .is_ffi_wrapper = false,
+        .param_ids = &.{11},
+        .reg_ids = &.{ 11, 12 },
+    };
+    const check = CallerBorrow.classify;
+    try expect(check(true, &decl, 0, seeded, 0, 1, null) == .original);
+    try expect(check(true, &decl, 0, maskOf(.active), 0, 1, null) == .unrelated);
+    try expect(check(true, &decl, 0, seeded | maskOf(.owns_children), 0, 1, null) == .outstanding);
+    try expect(check(true, &decl, 0, seeded, 1, 1, null) == .unrelated);
+    try expect(check(true, &decl, 0, seeded, null, 1, null) == .unrelated);
+    try expect(check(true, &decl, 0, seeded, 0, 2, null) == .outstanding);
+    try expect(check(true, &decl, 0, seeded, 0, 1, 1) == .outstanding);
+    try expect(check(true, &decl, 1, seeded, 1, 1, null) == .outstanding);
+    try expect(check(true, null, 0, seeded, 0, 1, null) == .outstanding);
+    decl.param_ids = &.{12};
+    try expect(check(true, &decl, 0, seeded, 0, 1, null) == .outstanding);
+    decl.param_ids = &.{11};
+    params[0].cap = .move;
+    try expect(check(true, &decl, 0, seeded, 0, 1, null) == .outstanding);
+    params[0].cap = .by_value;
+    try expect(check(true, &decl, 0, seeded, 0, 1, null) == .outstanding);
 }

@@ -218,7 +218,7 @@ pub fn verifyBody(
 
     const current_is_bodyless_extern = vb.current_sig != null and vb.current_sig.?.kind == .external and !vb.body_seen;
     if (check_exit_leaks and !vb.fatal_terminated and !current_is_bodyless_extern) {
-        if (checkExitLeaks(vb.state, vb.flags, vb.origins, vb.consumed_in_function, if (vb.current_scope) |*s| s else null, metadata, sax_context, instructions[instructions.len - 1], vb.current_function_text, vb.current_is_ffi_wrapper)) |trap_result| {
+        if (checkExitLeaks(&vb, instructions[instructions.len - 1])) |trap_result| {
             if (vb.deferred_exit_leak == null) {
                 vb.deferred_exit_leak = switch (trap_result) {
                     .trap => |report| report,
@@ -468,7 +468,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
         // is the previous function's terminator (the instruction
         // just before this declaration).
         if (vb.check_exit_leaks and vb.body_seen and vb.terminated and !vb.fatal_terminated) {
-            if (checkExitLeaks(vb.state, vb.flags, vb.origins, vb.consumed_in_function, if (vb.current_scope) |*s| s else null, vb.metadata, vb.sax_context, vb.instructions[inst_idx - 1], vb.current_function_text, vb.current_is_ffi_wrapper)) |trap_result| {
+            if (checkExitLeaks(vb, vb.instructions[inst_idx - 1])) |trap_result| {
                 // TRAP-PRECEDENCE: defer, do not return yet (see
                 // deferred_exit_leak above). The first exit leak in
                 // stream order is kept; any trap raised by a later

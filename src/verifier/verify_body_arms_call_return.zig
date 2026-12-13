@@ -9,6 +9,7 @@ const builtinGrantRequirement = @import("sax_trap_report.zig").builtinGrantRequi
 const builtinReturnCap = @import("sax_trap_report.zig").builtinReturnCap;
 const callPrefixMatchesParam = @import("sax_trap_report.zig").callPrefixMatchesParam;
 const clearBorrow = @import("clear_borrow_ctx.zig").clearBorrow;
+const exitRegisterSettled = @import("clear_borrow_ctx.zig").exitRegisterSettled;
 const constTrap = @import("const_trap.zig").constTrap;
 const consumeInteriorValue = @import("snapshot_merge_state_in_scope.zig").consumeInteriorValue;
 const hasActiveBorrowRefs = @import("const_trap.zig").hasActiveBorrowRefs;
@@ -25,7 +26,6 @@ const parseInstructionCallForLocalizedVerifier = @import("sax_trap_report.zig").
 const readCheck = @import("collect_metadata.zig").readCheck;
 const readCheckAllowRaw = @import("sax_trap_report.zig").readCheckAllowRaw;
 const regFlagEphemeralScalar = @import("reg_state_change.zig").regFlagEphemeralScalar;
-const regFlagImmutable = @import("reg_state_change.zig").regFlagImmutable;
 const regFlagRawPointer = @import("reg_state_change.zig").regFlagRawPointer;
 const resolveScopedRegId = @import("sax_trap_report.zig").resolveScopedRegId;
 const saxReport = @import("sax_trap_report.zig").saxReport;
@@ -258,18 +258,6 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
     return null;
 }
 
-// The original caller still owns a declared read borrow at a fallible
-// exit, just as at normal function exit. Require the precise entry state
-// *and* the matching declaration, not merely a borrow_view bit. Text
-// collection lays out the formals first, in declaration order.
-fn isCallerBorrowAtTry(decl: *const sig.FunctionSig, slot: usize, mask: u16, origin: ?u32, locks: u16, child: ?u32) bool {
-    const seeded = maskOf(.active) | maskOf(.borrow_view) | maskOf(.locked_read);
-    if (mask != seeded or origin == null or origin.? != slot or locks != 1 or child != null) return false;
-    if (decl.kind != .normal or decl.is_ffi_wrapper or decl.params.len != decl.param_ids.len) return false;
-    return slot < decl.params.len and slot < decl.reg_ids.len and
-        decl.param_ids[slot] == decl.reg_ids[slot] and decl.params[slot].cap == .borrow;
-}
-
 pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
     const src_id = item.operands[1].reg;
     const dst_id = item.operands[0].reg;
@@ -280,38 +268,8 @@ pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier
         return trapReport(.fallible_contract_mismatch, item, vb.current_function_text, vb.current_is_ffi_wrapper, src_name, maskOf(.fallible), src_mask, "? can only be applied to fallible return values", null);
     }
 
-    for (vb.state, 0..) |mask, idx| {
-        if (idx == src_idx) continue;
-        if (mask == 0 or mask == maskOf(.consumed) or mask == maskOf(.untracked)) continue;
-        if ((mask & maskOf(.active)) == 0 and (mask & maskOf(.locked_read)) == 0 and (mask & maskOf(.locked_mut)) == 0) continue;
-        // Only const data is exempt from the leak check; an
-        // immutable binding still owns its allocation and must be
-        // released.
-        if ((vb.flags[idx] & regFlagImmutable) != 0) continue;
-        if ((vb.flags[idx] & regFlagEphemeralScalar) != 0) continue;
-        // Raw pointers carry no ownership (release is a no-op for
-        // them); a live raw-pointer temp is never a leak, same as
-        // an ephemeral scalar temp.
-        if ((vb.flags[idx] & regFlagRawPointer) != 0) continue;
-        // Same const-borrow exemption as the function-exit scan
-        // (checkExitLeaks): a live borrow view of @const data is
-        // never a leak; a borrow view of an owned value is not
-        // exempted, so the scan stays the backstop for
-        // move-while-borrowed.
-        if ((mask & maskOf(.borrow_view)) != 0) {
-            const origin = vb.origins[idx];
-            if (origin != null and isConstData(vb.flags, origin.?)) continue;
-            // VERIFIER-BFULL (G6): same scalar-origin exemption as
-            // the function-exit scan (checkExitLeaks).
-            if (origin != null and origin.? < vb.flags.len and (vb.flags[origin.?] & regFlagEphemeralScalar) != 0) continue;
-            if (vb.metadata.text_borrow_params and vb.flags[idx] == 0) {
-                if (vb.current_sig) |*decl| {
-                    if (isCallerBorrowAtTry(decl, idx, mask, origin, vb.locks[idx], vb.interior_first_child[idx])) continue;
-                }
-            }
-        }
-        if (isStackAllocated(vb.flags, vb.origins, vb.state, @intCast(idx))) continue;
-        if (idx < vb.consumed_in_function.len and vb.consumed_in_function[idx]) continue;
+    for (0..vb.state.len) |idx| {
+        if (idx == src_idx or exitRegisterSettled(vb, idx, .early)) continue;
         const src_name = vb.current_scope.?.nameOf(&vb.metadata.symbols, src_id) orelse vb.metadata.symbols.lookupName(vb.current_scope.?.globalId(src_id)) orelse "";
         return trapReport(.early_return_leak, item, vb.current_function_text, vb.current_is_ffi_wrapper, src_name, maskOf(.fallible), src_mask, "early return would leak live registers", null);
     }
@@ -434,37 +392,4 @@ pub fn armVaArg(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifi
 pub fn armVaEnd(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
     if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags)) |tr| return tr;
     return null;
-}
-
-test "text try: only the declared caller borrow in its entry state qualifies" {
-    const expect = std.testing.expect;
-    const seeded = maskOf(.active) | maskOf(.locked_read) | maskOf(.borrow_view);
-    var params = [_]sig.ParamSpec{.{ .name = "catalog", .ty = .i32, .nominal = "Catalog", .cap = .borrow }};
-    var decl: sig.FunctionSig = .{
-        .id = 0,
-        .name = "quote",
-        .kind = .normal,
-        .params = &params,
-        .return_cap = null,
-        .return_ty = .i64,
-        .entry_inst_idx = 0,
-        .is_ffi_wrapper = false,
-        .param_ids = &.{11},
-        .reg_ids = &.{ 11, 12 },
-    };
-    try expect(isCallerBorrowAtTry(&decl, 0, seeded, 0, 1, null));
-    try expect(!isCallerBorrowAtTry(&decl, 0, maskOf(.active), 0, 1, null));
-    try expect(!isCallerBorrowAtTry(&decl, 0, seeded | maskOf(.owns_children), 0, 1, null));
-    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, 1, 1, null));
-    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, null, 1, null));
-    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, 0, 2, null));
-    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, 0, 1, 1));
-    try expect(!isCallerBorrowAtTry(&decl, 1, seeded, 1, 1, null));
-    decl.param_ids = &.{12};
-    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, 0, 1, null));
-    decl.param_ids = &.{11};
-    params[0].cap = .move;
-    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, 0, 1, null));
-    params[0].cap = .by_value;
-    try expect(!isCallerBorrowAtTry(&decl, 0, seeded, 0, 1, null));
 }
