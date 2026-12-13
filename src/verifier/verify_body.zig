@@ -935,6 +935,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
                 else => trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "local ownership transition lacks matching evidence", null),
             };
         };
+        if (joins.exits) |*gate| try gate.committedSender(vb, &vb.instructions[inst_idx], step, delta.changes);
         event.* = try joins.step(vb, &vb.instructions[inst_idx], &item, step, previous_field);
     }
     try vb.annotated.append(.{

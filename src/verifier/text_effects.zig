@@ -966,6 +966,7 @@ pub const ExitPlan = struct {
     const Link = struct {
         caller: ?u32 = null,
         ordinal: u1 = 0,
+        point: ?Point = null, // Only an actual caller has a local site.
         target: ledger.Formal,
         ty: sig.PrimType,
         read_offset: ?u64 = null,
@@ -982,18 +983,11 @@ pub const ExitPlan = struct {
             call: usize,
             end: usize,
 
-            fn at(view: bool, ordinal: u1) Point {
-                const header: u32 = @intFromBool(view);
-                const root = header + 2 * @as(u32, ordinal);
-                const width: usize = if (view) 4 else 2;
-                const begin = 1 + width * ordinal;
-                return .{ .root = root, .result = root + 1, .begin = begin, .call = begin + 1 + header, .end = begin + width };
+            // The final edge also owns the function's scalar return.
+            fn limit(self: Point, len: usize) usize {
+                return if (self.end == len - 1) len else self.end;
             }
         };
-
-        fn site(self: *const Link) Point {
-            return Point.at(self.read_offset != null, self.ordinal);
-        }
 
         fn agrees(self: *const Link, leaf: *const Link) bool {
             return leaf.caller == null and self.ty == leaf.ty and self.read_offset == leaf.read_offset and
@@ -1076,47 +1070,72 @@ pub const ExitPlan = struct {
             return .{ .scope = scope, .receive = .{ .target = target, .ty = decl.return_ty, .read_offset = field.offset } };
         }
         if (decl.params.len > 1) return null;
-        const view = decl.params.len == 1;
-        const first = Link.Point.at(view, 0);
-        const count: usize = if (first.end == scope.input.len - 1) 1 else if (Link.Point.at(view, 1).end == scope.input.len - 1) 2 else return null;
-        if (decl.reg_ids.len != decl.params.len + count * 2 or
-            returnedSymbol(metadata, &body[body.len - 1]) != decl.reg_ids[decl.reg_ids.len - 1]) return null;
-        for (decl.reg_ids, 0..) |id, i| if (std.mem.indexOfScalar(u32, decl.reg_ids[0..i], id) != null) return null;
+        var cursor = CallerCursor{ .scope = scope, .local = decl.params.len };
         var plan = ExitPlan{ .scope = scope };
-        for (0..count) |i| {
-            const edge = try directSite(metadata, scope, @intCast(i)) orelse return null;
-            if (i == 0) {
+        while (cursor.next < scope.input.len - 1) {
+            if (plan.following != null) return null;
+            const edge = try directSite(metadata, &cursor, @intFromBool(plan.send != null)) orelse return null;
+            if (plan.send == null) {
                 plan.send = edge;
             } else {
                 if (!std.meta.eql(plan.send.?.target, edge.target) or plan.send.?.read_offset != edge.read_offset) return null;
                 plan.following = edge;
             }
         }
+        if (plan.send == null or cursor.local != decl.reg_ids.len or
+            returnedSymbol(metadata, &body[body.len - 1]) != decl.reg_ids[cursor.local - 1]) return null;
         return plan;
     }
 
-    fn directSite(metadata: *const regs.CollectResult, scope: Scope, ordinal: u1) !?Link {
-        const decl = scope.decl;
+    // Normalize once from the declaration and the real stream. The
+    // ordinal orders receipts; it cannot predict a slot or instruction.
+    const CallerCursor = struct {
+        scope: Scope,
+        next: usize = 1,
+        local: usize,
+
+        fn take(self: *CallerCursor) ?*const isa.Instruction {
+            if (self.next >= self.scope.input.len - 1) return null;
+            defer self.next += 1;
+            return &self.scope.input[self.next];
+        }
+
+        fn define(self: *CallerCursor, op: isa.Operand) ?u32 {
+            const ids = self.scope.decl.reg_ids;
+            if (op != .reg or self.local >= ids.len or ids[self.local] != op.reg or
+                std.mem.indexOfScalar(u32, ids[0..self.local], op.reg) != null) return null;
+            defer self.local += 1;
+            return @intCast(self.local);
+        }
+    };
+
+    fn directSite(metadata: *const regs.CollectResult, cursor: *CallerCursor, ordinal: u1) !?Link {
+        const decl = cursor.scope.decl;
         const view = decl.params.len == 1;
-        const point = Link.Point.at(view, ordinal);
-        const body = scope.input[point.begin..point.end];
-        const owner = decl.reg_ids[point.root];
-        const result = decl.reg_ids[point.result];
-        const call = scope.input[point.call];
-        if (!heap(&body[0], owner) or call.kind != .call) return null;
+        const begin = cursor.next;
+        const alloc = cursor.take() orelse return null;
+        const root = cursor.define(alloc.operands[0]) orelse return null;
+        const owner = decl.reg_ids[root];
+        if (!heap(alloc, owner)) return null;
         var read_offset: ?u64 = null;
         if (view) {
-            const value = body[1].operands[2];
-            const field = FieldShape.decode(&body[1]) orelse return null;
-            if (body[1].kind != .store or !drops(&body[3], owner) or field.root != owner or
-                field.ty != decl.return_ty or !field.fits(body[0].operands[1].imm_u64) or
+            const store = cursor.take() orelse return null;
+            const value = store.operands[2];
+            const field = FieldShape.decode(store) orelse return null;
+            if (store.kind != .store or field.root != owner or
+                field.ty != decl.return_ty or !field.fits(alloc.operands[1].imm_u64) or
                 parameter(decl.params[0]) != .scalar or decl.params[0].ty != field.ty or
                 decl.param_ids.len != 1 or decl.param_ids[0] != decl.reg_ids[0] or value != .text or
                 !regs.isIdentLike(value.text) or metadata.symbols.findId(value.text) != decl.param_ids[0]) return null;
             read_offset = field.offset;
         }
+        const call_index = cursor.next;
+        const call = (cursor.take() orelse return null).*;
+        if (call.kind != .call or (view and !drops(cursor.take() orelse return null, owner))) return null;
         const ops = call.operands;
-        if (ops[0] != .reg or ops[0].reg != result or ops[1] != .text or ops[2] != .none or ops[3] != .none) return null;
+        const dest = cursor.define(ops[0]) orelse return null;
+        const result = decl.reg_ids[dest];
+        if (ops[1] != .text or ops[2] != .none or ops[3] != .none) return null;
         const allocator = metadata.sigs.allocator;
         var parsed = @import("sax_trap_report.zig").parseInstructionCallForVerifier(allocator, &metadata.symbols, call) catch |err| {
             if (err == error.OutOfMemory) return err;
@@ -1135,7 +1154,14 @@ pub const ExitPlan = struct {
         const to = &metadata.sigs.items[i];
         if (to.return_ty != decl.return_ty) return null;
         const target = Receivers.pointerFormal(to, if (view) .borrow else .move) orelse return null;
-        return .{ .caller = decl.id, .ordinal = ordinal, .target = target, .ty = decl.return_ty, .read_offset = read_offset };
+        return .{
+            .caller = decl.id,
+            .ordinal = ordinal,
+            .target = target,
+            .ty = decl.return_ty,
+            .read_offset = read_offset,
+            .point = .{ .root = root, .result = dest, .begin = begin, .call = call_index, .end = cursor.next },
+        };
     }
 
     // These are depth-one edges, never chains or recursive calls. Sharing
@@ -1144,17 +1170,22 @@ pub const ExitPlan = struct {
         for (plans, 0..) |*plan, i| {
             if (plan.following != null and plan.send == null) return false;
             const leaf = if (plan.receive) |*r| r else continue;
-            if (plan.send != null or plan.following != null or leaf.caller != null or leaf.target.declaration != i) return false;
+            if (plan.send != null or plan.following != null or leaf.caller != null or leaf.point != null or leaf.target.declaration != i) return false;
             leaf.leaf = null;
         }
         for (plans, 0..) |*plan, i| if (plan.send) |*edge| {
             const target = edge.target.declaration;
+            const first = edge.point orelse return false;
+            if (first.begin != 1 or edge.ordinal != 0) return false;
+            const final = if (plan.following) |second| second.point orelse return false else first;
+            if (plan.scope.input.len == 0 or final.end != plan.scope.input.len - 1) return false;
             if ((edge.caller orelse return false) != i or target >= plans.len or target == i) return false;
             const receiver = if (plans[target].receive) |*v| v else return false;
             if (!edge.agrees(receiver) or plan.scope.issuer != plans[target].scope.issuer) return false;
             edge.leaf = receiver;
             if (plan.following) |*second| {
-                if (edge.ordinal != 0 or second.ordinal != 1 or second.caller != edge.caller or !second.agrees(receiver)) return false;
+                const last = second.point orelse return false;
+                if (first.end != last.begin or second.ordinal != 1 or second.caller != edge.caller or !second.agrees(receiver)) return false;
                 second.leaf = receiver;
             }
             receiver.leaf = receiver;
@@ -1174,7 +1205,46 @@ pub const ExitPlan = struct {
     /// after all workers have joined, and signs each internal leaf once.
     pub const CallProof = struct {
         finished: ?End = null,
+        trace: Trace = .{},
         final: union(enum) { pending, signed: Authority, claimed: Claim } = .pending,
+
+        // Store the actual committed changes, not a recipe for what
+        // reparsing a caller might predict. The largest admitted window
+        // has five actions (including a zero-delta store) and four edits.
+        const Trace = struct {
+            edge: ?*const Link = null,
+            sizes: [5]u8 = undefined,
+            edits: [4]regs.RegStateChange = undefined,
+            steps: usize = 0,
+            used: usize = 0,
+
+            fn append(self: *Trace, edge: *const Link, input: []const isa.Instruction, raw: *const isa.Instruction, changes: []const regs.RegStateChange) bool {
+                const point = edge.point orelse return false;
+                if (input.len == 0 or point.end >= input.len or self.steps >= self.sizes.len or
+                    changes.len > self.edits.len - self.used or (self.edge != null and self.edge != edge)) return false;
+                const index = point.begin + self.steps;
+                if (index >= point.limit(input.len) or raw != &input[index]) return false;
+                self.edge = edge;
+                self.sizes[self.steps] = @intCast(changes.len);
+                @memcpy(self.edits[self.used..][0..changes.len], changes);
+                self.used += changes.len;
+                self.steps += 1;
+                return true;
+            }
+
+            fn matches(self: *const Trace, edge: *const Link, body: []const regs.AnnotatedInstruction) bool {
+                const point = edge.point orelse return false;
+                if (self.edge != edge or point.end >= body.len or point.begin + self.steps != point.limit(body.len)) return false;
+                var n: usize = 0;
+                for (self.sizes[0..self.steps], body[point.begin..][0..self.steps]) |size, item| {
+                    const changes = item.delta.changes;
+                    if (size != changes.len or size > self.used - n) return false;
+                    for (self.edits[n..][0..size], changes) |saved, actual| if (!std.meta.eql(saved, actual)) return false;
+                    n += size;
+                }
+                return n == self.used;
+            }
+        };
 
         const Disposition = enum { delivered, disposed, lent, read };
         // Namespaced by this batch's exact sender. Numerical root IDs
@@ -1187,7 +1257,7 @@ pub const ExitPlan = struct {
 
             fn capture(edge: *const Link, state: *const ledger.Ledger, owner: ledger.Ref, root: ledger.ResourceId) ?Actual {
                 if (edge.caller == null or owner.domain != state.session or
-                    owner.place != edge.site().root or !state.resources.contains(root)) return null;
+                    owner.place != (edge.point orelse return null).root or !state.resources.contains(root)) return null;
                 return .{ .edge = edge, .root = root, .generation = owner.generation };
             }
         };
@@ -1297,29 +1367,6 @@ pub const ExitPlan = struct {
             }
         }
 
-        fn matchesSender(authority: *const Authority, edge: *const Link, body: []const regs.AnnotatedInstruction, last: bool) bool {
-            const active = maskOf(.active);
-            const consumed = maskOf(.consumed);
-            const point = edge.site();
-            if (point.end >= body.len or body[point.begin].base.kind != .alloc or
-                body[point.call].base.kind != .call or body[point.call].base.operands[0] != .reg or
-                body[point.call].base.operands[0].reg != point.result) return false;
-            if (last and (body.len != point.end + 1 or body[point.end].base.kind != .return_ or
-                !ReadVisit.change(body[point.end], point.result, active, consumed))) return false;
-            const alloc = body[point.begin];
-            switch (authority.effect) {
-                .observes => return edge.read_offset != null and body[point.begin + 1].base.kind == .store and
-                    body[point.call + 1].base.kind == .release and ReadVisit.change(alloc, point.root, 0, active) and
-                    body[point.begin + 1].delta.changes.len == 0 and ReadVisit.change(body[point.call], point.result, 0, active) and
-                    ReadVisit.change(body[point.call + 1], point.root, active, consumed),
-                .consumes => {
-                    const delta = alloc.delta.changes;
-                    return edge.read_offset == null and delta.len == 1 and delta[0].reg == point.root and delta[0].before == 0 and
-                        Handoff.changed(point, delta[0].after, body[point.call].delta.changes);
-                },
-            }
-        }
-
         pub fn resolve(slots: []CallProof, issuer: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) bool {
             var next: usize = 0;
             for (issuer.exit_plans) |*plan| for (0..plan.endpointCount()) |i| {
@@ -1340,7 +1387,7 @@ pub const ExitPlan = struct {
                 const authority = &leaf.final.signed;
                 const plan = &issuer.exit_plans[sender.signature.id];
                 const claim = authority.claim(sender) orelse return false;
-                if (!matchesSender(authority, sender.edge, body, @as(usize, sender.edge.ordinal) + 1 == plan.endpointCount())) return false;
+                if (!slot.trace.matches(sender.edge, body)) return false;
                 if (sender.edge.ordinal != 0) {
                     const prior = (plan.link() orelse return false).proof orelse return false;
                     if (prior.final != .claimed or !claim.follows(prior.final.claimed)) return false;
@@ -1528,15 +1575,14 @@ pub const ExitPlan = struct {
             decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return null;
         const scope = Scope{ .issuer = metadata, .input = input, .decl = decl };
         if (decl.return_fallible) return fallibleDomain(metadata, scope);
-        if (input.len == 3 and input[1].kind == .release and Receivers.formal(decl) != null or
-            input.len > 2 and input[2].kind == .call or
-            input.len == 3 and input[1].kind == .load and Receivers.pointerFormal(decl, .borrow) != null or
-            input.len > 3 and input[3].kind == .call) return directPair(metadata, scope);
         var rest = input[1..];
         const entry = block(&rest) orelse return null;
         const last = &entry[entry.len - 1];
         if (last.kind == .return_) {
             if (rest.len != 0) return null;
+            if (Receivers.formal(decl) != null or Receivers.pointerFormal(decl, .borrow) != null)
+                return directPair(metadata, scope);
+            for (entry) |item| if (item.kind == .call) return directPair(metadata, scope);
             const calculation = if (entry.len >= 2 and entry[entry.len - 2].kind == .op) blk: {
                 if (decl.params.len != 0 or decl.return_ty != .i64 or decl.return_nominal != null or
                     (decl.return_cap orelse .by_value) != .by_value) return null;
@@ -1628,14 +1674,14 @@ pub const ExitPlan = struct {
             if (!receiver) {
                 if (cursor == 2 * self.endpointCount()) return .{ .terminal = &body[body.len - 1] };
                 const edge = self.linkAt(cursor / 2) orelse return null;
-                const point = edge.site();
+                const point = edge.point orelse return null;
                 if (edge.read_offset != null) return .{ .reading = .{
                     .release = cursor % 2 == 1,
-                    .source = &body[point.call + cursor % 2],
+                    .source = &body[if (cursor % 2 == 0) point.call else point.end - 1],
                 } };
                 return .{ .owner = .{
                     .phase = if (cursor % 2 == 0) .local else .delivered,
-                    .source = &body[point.begin + cursor % 2],
+                    .source = &body[if (cursor % 2 == 0) point.begin else point.call],
                 } };
             }
             if (self.readOnly()) {
@@ -1721,7 +1767,7 @@ const Handoff = struct {
         if (self.token.origin != .heap or self.edge.caller != evidence.scope or
             !std.meta.eql(self, evidence.one_way orelse return error.MissingProof) or
             !self.token.endedAt(state, self.edge.target)) return error.MissingProof;
-        const point = self.edge.site();
+        const point = self.edge.point orelse return error.MissingProof;
         if (self.token.ref.place != point.root or point.result >= after.len or after[point.root] != maskOf(.consumed) or
             after[point.result] != maskOf(.active) or !changed(point, self.before, changes)) return error.UnexpectedChange;
     }
@@ -1759,7 +1805,7 @@ pub const ReadVisit = struct {
         const contract = self.edge.reader() orelse return false;
         if (!self.result.current(state, scope) or self.result.ty != contract.ty) return false;
         if (self.field) |field| {
-            const point = self.edge.site();
+            const point = self.edge.point orelse return false;
             const width = @as(u32, self.edge.ordinal) + 1;
             return self.edge.caller == scope and field.scope == scope and field.owner.place == point.root and self.result.at == point.result and
                 contract.offset == field.offset and contract.ty == field.ty and field.current(state) and
@@ -1970,6 +2016,37 @@ pub const ExitCoverage = struct {
         return .{ .issuer = vb.metadata, .decl = actual, .input = rest[0..self.plan.scope.input.len] };
     }
 
+    // LocalPlan.commit has already verified calls, stores and the scalar
+    // result against their typed deltas. Only the two local resource
+    // actions also need an exact delta here. Capture before advancing
+    // the real edge cursor; never certify by scanning the syntax again.
+    pub fn committedSender(self: *const ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan, changes: []const regs.RegStateChange) !void {
+        if (self.plan.send == null) return;
+        const scope = self.current(vb) orelse return error.WrongTextDeclaration;
+        if (!std.meta.eql(scope, self.plan.scope)) return error.WrongTextDeclaration;
+        const index = if (action == .scalar_result) self.plan.endpointCount() - 1 else self.cursor / 2;
+        const connection = self.plan.endpointAt(vb.metadata.exit_plans, scope.decl.id, index) orelse return error.WrongTextSender;
+        const point = connection.point orelse return error.WrongTextSender;
+        const slot = connection.proof orelse return error.MissingTextSender;
+        if (slot.finished != null or slot.final != .pending) return error.WrongTextSender;
+        const ok = switch (action) {
+            .action => |op| changes.len == 1 and changes[0].reg == point.root and
+                point.root < vb.state.len and changes[0].after == vb.state[point.root] and switch (op) {
+                .acquire => |owner| owner.at == point.root and changes[0].before == 0 and
+                    (connection.read_offset == null or changes[0].after == maskOf(.active)),
+                .release => |ref| ref.place == point.root and changes[0].before == maskOf(.active) and
+                    changes[0].after == maskOf(.consumed),
+                else => false,
+            },
+            .inspect => |read| read.edge == connection,
+            .delivered => |sent| sent.edge == connection,
+            .scalar_access => |access| access.op == .write and access.op.write.owner.place == point.root,
+            .scalar_result => |value| value.source == .binding and value.source.binding.at == point.result,
+            else => false,
+        };
+        if (!ok or !slot.trace.append(connection, scope.input, raw, changes)) return error.WrongTextSender;
+    }
+
     /// Called only after ScalarAccess.confirm has observed the actual
     /// fresh-to-computed delta. No expression or value is re-evaluated.
     pub fn computed(self: *ExitCoverage, vb: *const Context, raw: *const isa.Instruction, issued: Calculated) !void {
@@ -1990,9 +2067,8 @@ pub const ExitCoverage = struct {
             connection.prechecked(vb.metadata.checked_receivers, &vb.metadata.sigs.items[connection.target.declaration]) == null)
             return error.MissingTextReceiver;
         const receiver = self.plan.receive != null;
-        const point = connection.site();
-        const dest: u32 = if (receiver) 1 else point.result;
-        if (vb.state.len != (if (receiver) @as(usize, 2) else 1 + 2 * self.plan.endpointCount()) or
+        const dest: u32 = if (receiver) 1 else (connection.point orelse return error.WrongTextSender).result;
+        if (vb.state.len != scope.decl.reg_ids.len or dest >= vb.state.len or
             item.operands[0] != .reg or item.operands[0].reg != dest)
             return error.MissingTextReceiver;
         const state = &vb.local_owners;
@@ -2002,6 +2078,7 @@ pub const ExitCoverage = struct {
                 previous != null or !@import("clear_borrow_ctx.zig").originalReadView(vb, 0)) return error.WrongTextReceiver;
         } else {
             const field = previous orelse return error.MissingTextSender;
+            const point = connection.point orelse return error.MissingTextSender;
             const owner = localOwner(state, scope.decl, @import("clear_borrow_ctx.zig").liveBinding(vb, point.root)) orelse return error.MissingTextSender;
             if (item.kind != .call or !field.owner.same(owner) or !IntegerFacts.typed(vb, 0, .active) or
                 vb.state[point.root] != maskOf(.active) or !vb.alloc_size_known[point.root] or field.extent != vb.alloc_size[point.root])
@@ -2039,20 +2116,20 @@ pub const ExitCoverage = struct {
         const connection = self.plan.endpointAt(vb.metadata.exit_plans, scope.decl.id, self.cursor / 2) orelse return error.WrongTextReceiver;
         const receiver = self.plan.receive != null;
         const state = &vb.local_owners;
-        const point = connection.site();
-        if (vb.state.len != (if (receiver) @as(usize, 1) else 2 * self.plan.endpointCount())) return error.WrongTextReceiver;
-        const binding = @import("clear_borrow_ctx.zig").liveBinding(vb, point.root);
+        const at: u32 = if (receiver) 0 else (connection.point orelse return error.WrongTextSender).root;
+        if (vb.state.len != scope.decl.reg_ids.len or at >= vb.state.len) return error.WrongTextReceiver;
+        const binding = @import("clear_borrow_ctx.zig").liveBinding(vb, at);
         if (receiver) {
             if (connection.prechecked(vb.metadata.checked_receivers, scope.decl) == null) return error.MissingTextReceiver;
             if (binding.state != maskOf(.active) or binding.flags != 0 or binding.origins != null or binding.locks != 0 or
                 binding.interior_parent != null or binding.interior_first_child != null or binding.interior_root != null or
                 state.bindings.count() != 0 or state.resources.count() != 0) return error.WrongTextReceiver;
             _ = try state.apply(.{ .acquire = .{ .at = 0, .origin = .owned_parameter } });
-        } else if (localOwner(state, scope.decl, binding) == null or !IntegerFacts.typed(vb, point.result, .fresh))
+        } else if (localOwner(state, scope.decl, binding) == null or !IntegerFacts.typed(vb, connection.point.?.result, .fresh))
             return error.MissingTextSender;
-        const token = ledger.Ledger.Single.captureAt(state, if (receiver) .owned_parameter else .heap, point.root) orelse return error.MissingLocalDischarge;
+        const token = ledger.Ledger.Single.captureAt(state, if (receiver) .owned_parameter else .heap, at) orelse return error.MissingLocalDischarge;
         const step = ExitPlan.Event{ .owner = .{ .phase = if (receiver) .formal else .local, .source = raw } };
-        if (!self.advance(scope, step, null, .{ .endpoint = .{ .edge = connection, .token = token, .before = vb.state[point.root] } }))
+        if (!self.advance(scope, step, null, .{ .endpoint = .{ .edge = connection, .token = token, .before = vb.state[at] } }))
             return error.WrongTextReceiver;
     }
 
@@ -2282,12 +2359,12 @@ pub const ExitCoverage = struct {
         if (self.cursor % 2 != 0 or count == 0 or count > self.plan.endpointCount() or
             (returned and count != self.plan.endpointCount()) or state.exit() != .settled or
             state.resources.count() != count or state.bindings.count() != count) return error.MissingLocalDischarge;
-        if (self.plan.readOnly() and (!IntegerFacts.typed(vb, 0, .active) or !state.resourcesReleased(1, 2 * count)))
+        if (self.plan.readOnly() and (!IntegerFacts.typed(vb, 0, .active) or !state.resourcesReleased(vb.current_sig.?.params.len, vb.state.len)))
             return error.MissingLocalDischarge;
         var previous: ?Drop = null;
         for (0..count) |index| {
             const connection = self.plan.linkAt(index) orelse return error.WrongTextSender;
-            const point = connection.site();
+            const point = connection.point orelse return error.WrongTextSender;
             if (point.result >= vb.state.len or vb.state[point.root] != maskOf(.consumed) or
                 !IntegerFacts.typed(vb, point.result, if (returned and index + 1 == count) .returned else .active))
                 return error.MissingLocalDischarge;
@@ -2402,7 +2479,7 @@ pub const ExitCoverage = struct {
                 proof.token.ref.domain != row.result.domain or connection.ty != row.result.ty) return false;
             if (self.plan.receive != null) {
                 if (row.result.source != .decimal or !row.result.matches(row.terminal.operands[0])) return false;
-            } else if (row.result.source != .binding or row.result.source.binding.at != connection.site().result or
+            } else if (row.result.source != .binding or row.result.source.binding.at != (connection.point orelse return false).result or
                 row.result.source.binding.calculated != null) return false;
         }
         self.receipts[i] = row;
@@ -3030,7 +3107,7 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
         .call => if (evidence.argument == null) {
             const sender = evidence.one_way orelse return .{ .boundary = why };
             if (sender.edge.caller != evidence.scope or
-                !std.meta.eql(sender.token, ledger.Ledger.Single.captureAt(state, .heap, sender.edge.site().root) orelse return error.MissingProof))
+                !std.meta.eql(sender.token, ledger.Ledger.Single.captureAt(state, .heap, (sender.edge.point orelse return error.MissingProof).root) orelse return error.MissingProof))
                 return error.MissingProof;
             return .{ .delivered = sender };
         },
@@ -4359,6 +4436,49 @@ test "text dispatch: scalar question evidence is bound to its phase and one veri
     try expect(gate.record(scope, row) and gate.seal() != null);
 }
 
+// Explicitly supplied test positions. Production positions are resolved
+// only by CallerCursor from a declaration in this compilation.
+const TestSites = struct {
+    const first = ExitPlan.Link.Point{ .root = 0, .result = 1, .begin = 1, .call = 2, .end = 3 };
+    const second = ExitPlan.Link.Point{ .root = 2, .result = 3, .begin = 3, .call = 4, .end = 5 };
+    const read = ExitPlan.Link.Point{ .root = 1, .result = 2, .begin = 1, .call = 3, .end = 5 };
+};
+
+test "text dispatch: successive calls require the exact ordered committed deltas" {
+    const expect = testing.expect;
+    const Trace = ExitPlan.CallProof.Trace;
+    const link = ExitPlan.Link{ .caller = 1, .target = .{ .declaration = 3, .symbol = 44 }, .ty = .u64, .point = TestSites.read, .read_offset = 0 };
+    var other = link;
+    var input: [6]isa.Instruction = undefined;
+    var foreign: [6]isa.Instruction = undefined;
+    var body: [6]regs.AnnotatedInstruction = undefined;
+    var edits = [_]regs.RegStateChange{
+        .{ .reg = 1, .before = 0, .after = maskOf(.active) },
+        .{ .reg = 2, .before = 0, .after = maskOf(.active) },
+        .{ .reg = 1, .before = maskOf(.active), .after = maskOf(.consumed) },
+        .{ .reg = 2, .before = maskOf(.active), .after = maskOf(.consumed) },
+    };
+    body[1].delta = .{ .changes = edits[0..1] };
+    body[2].delta = regs.emptyRegStateDelta();
+    for (3..6) |i| body[i].delta = .{ .changes = edits[i - 2 .. i - 1] };
+    var trace: Trace = .{};
+    for (1..6) |i| {
+        const row = body[i].delta.changes;
+        try expect(!trace.matches(&link, &body));
+        try expect(!trace.append(&link, &input, &foreign[i], row));
+        try expect(!trace.append(&link, &input, &input[i - 1], row));
+        try expect(trace.append(&link, &input, &input[i], row));
+    }
+    try expect(trace.matches(&link, &body) and !trace.matches(&other, &body));
+    try expect(!trace.append(&link, &input, &input[5], edits[3..]));
+    // No references into a worker's mutable delta storage survive.
+    std.mem.swap(regs.RegStateChange, &edits[0], &edits[1]);
+    try expect(!trace.matches(&link, &body));
+    std.mem.swap(regs.RegStateChange, &edits[0], &edits[1]);
+    std.mem.swap(regs.RegStateDelta, &body[1].delta, &body[2].delta);
+    try expect(!trace.matches(&link, &body));
+}
+
 test "text dispatch: leaf authority issues independent claims even for equal local serials" {
     const expect = testing.expect;
     const Pair = ExitPlan.CallProof;
@@ -4391,8 +4511,8 @@ test "text dispatch: leaf authority issues independent claims even for equal loc
     var second: Pair = .{};
     var formal = ExitPlan.Link{ .target = Receivers.formal(&leaf).?, .ty = .u32, .proof = &callee };
     formal.leaf = &formal;
-    const edge = ExitPlan.Link{ .caller = caller.id, .target = formal.target, .ty = .u32, .leaf = &formal, .proof = &first };
-    const sibling = ExitPlan.Link{ .caller = another.id, .target = formal.target, .ty = .u32, .leaf = &formal, .proof = &second };
+    const edge = ExitPlan.Link{ .caller = caller.id, .point = TestSites.first, .target = formal.target, .ty = .u32, .leaf = &formal, .proof = &first };
+    const sibling = ExitPlan.Link{ .caller = another.id, .point = TestSites.first, .target = formal.target, .ty = .u32, .leaf = &formal, .proof = &second };
     const receiver = ExitPlan.Scope{ .issuer = &issuers[0], .decl = &leaf, .input = sites[0..3] };
     const sender = ExitPlan.Scope{ .issuer = &issuers[0], .decl = &caller, .input = sites[3..7] };
     const peer = ExitPlan.Scope{ .issuer = &issuers[0], .decl = &another, .input = sites[7..] };
@@ -4480,7 +4600,7 @@ test "text dispatch: a one-way handoff and a formal release need distinct bound 
     sites[2].operands[0] = .{ .text = "3" };
     var plans = [_]ExitPlan{
         .{ .scope = .{ .issuer = &sites, .input = sites[0..3], .decl = &leaf }, .receive = .{ .target = target, .ty = .u32 } },
-        .{ .scope = .{ .issuer = &sites, .input = sites[3..], .decl = &caller }, .send = .{ .caller = caller.id, .target = other, .ty = .u32 } },
+        .{ .scope = .{ .issuer = &sites, .input = sites[3..], .decl = &caller }, .send = .{ .caller = caller.id, .point = TestSites.first, .target = other, .ty = .u32 } },
     };
     try expect(!ExitPlan.linkOwners(plans[0..1]));
     try expect(!ExitPlan.linkOwners(&plans));
@@ -4555,15 +4675,16 @@ test "text dispatch: successive calls bind distinct resources to both typed posi
     var book = session.start(testing.allocator);
     defer book.deinit();
     const target = ledger.Formal{ .declaration = 9, .symbol = 44 };
-    const first = ExitPlan.Link{ .target = target, .ty = .u32, .caller = 2 };
+    const first = ExitPlan.Link{ .target = target, .ty = .u32, .caller = 2, .point = TestSites.first };
     var second = first;
     second.ordinal = 1;
+    second.point = TestSites.second;
     var claims: [2]Proof.Claim = undefined;
     var settled: [2]ledger.Ledger.Single = undefined;
     // Opaque identities for two separately issued effect summaries.
     var summaries: [2]Proof.Authority = undefined;
     for ([_]*const ExitPlan.Link{ &first, &second }, 0..) |endpoint, i| {
-        const point = endpoint.site();
+        const point = endpoint.point.?;
         try expect(point.call == 2 + i * 2 and point.result == 1 + i * 2);
         const ref = (try book.apply(.{ .acquire = .{ .at = point.root, .origin = .heap } })).?;
         const duty = ledger.Ledger.Single.captureAt(&book, .heap, point.root).?;
@@ -4618,7 +4739,7 @@ test "text dispatch: a single read keeps the actual generation owed until its ow
     var sites: [9]isa.Instruction = undefined;
     var plans = [_]ExitPlan{
         .{ .scope = .{ .issuer = &sites, .input = sites[0..3], .decl = &leaf }, .receive = .{ .target = target, .ty = .u64, .read_offset = 0 } },
-        .{ .scope = .{ .issuer = &sites, .input = sites[3..], .decl = &caller }, .send = .{ .caller = caller.id, .target = target, .ty = .u64 } },
+        .{ .scope = .{ .issuer = &sites, .input = sites[3..], .decl = &caller }, .send = .{ .caller = caller.id, .point = TestSites.read, .target = target, .ty = .u64 } },
     };
     try expect(!ExitPlan.linkOwners(&plans));
     plans[1].send.?.read_offset = 8;
