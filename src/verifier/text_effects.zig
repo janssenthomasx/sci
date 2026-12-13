@@ -1,0 +1,308 @@
+//! Internal inventory for ordinary text. One rule per flattened instruction;
+//! a rule can require additional proof. Classification is not a verdict.
+//! Stage 1 only: the live verifier and generators do not consume this yet.
+const std = @import("std");
+const isa = @import("../common/instruction.zig");
+const sig = @import("../common/signature.zig");
+const text = @import("../flattener/line_classifier.zig");
+const mapInstKind = @import("../flattener/renderwithtokenreplacements.zig").mapInstKind;
+const ledger = @import("ownership_ledger.zig");
+
+pub const Rule = enum {
+    function,
+    foreign_declaration,
+    other_declaration,
+    join,
+    acquire,
+    frame,
+    read,
+    write,
+    take,
+    read_write,
+    no_resource,
+    lend,
+    handoff,
+    into_container,
+    end_or_release,
+    copy_or_move,
+    operation,
+    projection,
+    jump,
+    branch,
+    call,
+    indirect_call,
+    success_or_early_exit,
+    normal_exit,
+    abnormal_exit,
+    unsupported_boundary,
+};
+
+/// No default. Extending the ISA must first select an explicit rule here.
+/// Never equate an absent transfer with an absence of access obligations.
+pub fn rule(kind: isa.InstKind) Rule {
+    return switch (kind) {
+        .func_decl, .export_decl => .function,
+        .ffi_wrapper_decl, .extern_decl => .foreign_declaration,
+        .test_decl, .gpu_decl => .other_declaration,
+        .label => .join,
+        .alloc => .acquire,
+        .stack_alloc => .frame,
+        .load, .atomic_load => .read,
+        .store, .atomic_store, .memset => .write,
+        .take => .take,
+        .cmpxchg, .atomic_rmw, .memcpy, .memmove => .read_write,
+        .fence => .no_resource, // ordering is still checked separately
+        .borrow => .lend,
+        .move_ => .handoff,
+        .transfer => .into_container,
+        .release => .end_or_release,
+        .assign => .copy_or_move,
+        .op => .operation,
+        .ptr_add => .projection,
+        .jmp => .jump,
+        .br, .br_null => .branch,
+        .call => .call,
+        .call_indirect => .indirect_call,
+        .try_, .early_return => .success_or_early_exit,
+        .return_ => .normal_exit,
+        .panic, .panic_msg => .abnormal_exit,
+        .raw_cast, .assume_safe, .assume_borrow, .native, .va_start, .va_arg, .va_end => .unsupported_boundary,
+    };
+}
+
+pub const Operation = enum { typed_operands, conversion, preserve_origin };
+
+pub fn operation(kind: isa.OpKind) Operation {
+    return switch (kind) {
+        .add, .sub, .mul, .sdiv, .udiv, .srem, .urem, .neg => .typed_operands,
+        .@"and", .@"or", .xor, .shl, .lshr, .ashr, .not => .typed_operands,
+        .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge => .typed_operands,
+        .div, .rem, .gt, .lt, .shr => .typed_operands,
+        .fadd, .fsub, .fmul, .fdiv, .fneg => .typed_operands,
+        .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le, .fcmp_gt, .fcmp_ge => .typed_operands,
+        .add_v128, .sub_v128, .mul_v128, .shuffle_v128, .extract_lane, .insert_lane => .typed_operands,
+        .trunc, .zext, .sext, .fptosi, .sitofp, .uitofp, .fptrunc, .fpext => .conversion,
+        .bitcast => .preserve_origin,
+    };
+}
+
+pub const Parameter = enum { scalar, owner, incoming_loan, unsupported_boundary };
+
+/// Scalar status is proved, not presumed from a missing ledger binding.
+pub fn parameter(p: sig.ParamSpec) Parameter {
+    return switch (p.cap) {
+        .by_value => if (p.nominal == null and sig.isScalarPrimType(p.ty)) .scalar else .owner,
+        .borrow => .incoming_loan,
+        .move => .owner,
+        .raw => .unsupported_boundary,
+    };
+}
+
+pub const Line = union(enum) {
+    emitted: isa.InstKind,
+    directive,
+    expand_first,
+    constant,
+};
+
+/// Inventory only. The flattener remains authoritative for encoding. A
+/// directive is not an instruction or a licence to skip its expansion.
+pub fn classifyLine(kind: text.LineKind, form: ?text.InstructionForm) !Line {
+    if (kind != .instruction and form != null) return error.UnexpectedForm;
+    return switch (kind) {
+        .blank_or_comment, .version, .def, .import_decl, .loc_hint, .npm_bind => .directive,
+        .const_decl => .constant,
+        .macro_start, .macro_end, .rep_start, .rep_end, .if_start, .else_, .if_end, .expand => .expand_first,
+        .func_decl => .{ .emitted = .func_decl },
+        .ffi_wrapper_decl => .{ .emitted = .ffi_wrapper_decl },
+        .extern_decl => .{ .emitted = .extern_decl },
+        .export_decl => .{ .emitted = .export_decl },
+        .test_decl => .{ .emitted = .test_decl },
+        .gpu_decl => .{ .emitted = .gpu_decl },
+        .label => .{ .emitted = .label },
+        .native => .{ .emitted = .native },
+        .instruction => .{ .emitted = try instruction(form orelse return error.MissingForm) },
+        .unknown => error.UnknownLine,
+    };
+}
+
+fn instruction(form: text.InstructionForm) !isa.InstKind {
+    // Reject the sentinel before any conversion to a backend tag.
+    return switch (form) {
+        .unknown => error.UnknownForm,
+        .alloc, .stack_alloc, .load, .store => mapInstKind(form),
+        .atomic_load, .atomic_store, .cmpxchg, .atomic_rmw, .fence => mapInstKind(form),
+        .borrow, .move_, .release, .assign, .op, .ptr_add => mapInstKind(form),
+        .jmp, .br, .br_null => mapInstKind(form),
+        .call, .call_indirect, .try_, .panic, .panic_msg, .return_, .take => mapInstKind(form),
+        .raw_cast, .assume_safe, .assume_borrow => mapInstKind(form),
+        .va_start, .va_arg, .va_end => mapInstKind(form),
+        .transfer, .memcpy, .memset, .memmove => mapInstKind(form),
+    };
+}
+
+fn place(operand: isa.Operand) !ledger.Place {
+    return if (operand == .reg) operand.reg else error.MissingPlace;
+}
+
+/// Project a verified local operand shape into the ledger's action type.
+/// Null is reserved for the explicit no-resource rule. Control flow,
+/// contracts, access/type checks and external boundaries have named proof
+/// requirements and cannot be mistaken for a successful empty transition.
+pub fn localAction(
+    state: *const ledger.Ledger,
+    item: *const isa.Instruction,
+    scope: ?u32,
+) !?ledger.Action {
+    const ops = item.operands;
+    switch (rule(item.kind)) {
+        .no_resource => return null,
+        .acquire => return .{ .acquire = .{ .at = try place(ops[0]), .origin = .heap } },
+        .lend => {
+            const source = try place(ops[1]);
+            const current = state.current(source) orelse return error.MissingBinding;
+            if (ops[2] != .text or ops[3] != .cap_prefix or ops[3].cap_prefix != .borrow) return error.MissingBorrowMode;
+            const access: ledger.Access = if (std.mem.eql(u8, ops[2].text, "read")) .shared else if (std.mem.eql(u8, ops[2].text, "mut")) .exclusive else return error.MissingBorrowMode;
+            return .{ .lend = .{
+                .from = current.ref,
+                .to = try place(ops[0]),
+                .access = access,
+                .scope = scope orelse return error.MissingScope,
+            } };
+        },
+        .copy_or_move => {
+            if (ops[1] != .reg) return error.NeedsValueProof;
+            const current = state.current(ops[1].reg) orelse return error.NeedsValueProof;
+            if (current.is_loan) return error.NeedsAliasProof;
+            return .{ .move = .{ .from = current.ref, .to = try place(ops[0]) } };
+        },
+        .end_or_release => {
+            const current = state.current(try place(ops[0])) orelse return error.NeedsValueProof;
+            return if (current.is_loan) .{ .end = current.ref } else .{ .release = current.ref };
+        },
+        .operation => return switch (operation(item.op_kind orelse return error.MissingOperation)) {
+            .typed_operands, .conversion => error.NeedsValueProof,
+            .preserve_origin => error.NeedsAliasProof,
+        },
+        .frame, .projection => return error.NeedsAliasProof,
+        .read, .write, .read_write, .take => return error.NeedsAccessProof,
+        .handoff, .into_container => return error.NeedsReceiver,
+        .function, .call, .indirect_call => return error.NeedsContract,
+        .jump, .branch, .join, .normal_exit, .success_or_early_exit => return error.NeedsSuccessors,
+        .abnormal_exit, .foreign_declaration, .other_declaration, .unsupported_boundary => return error.UnsupportedBoundary,
+    }
+}
+
+const testing = std.testing;
+
+test "text inventory: text forms cover the ISA with one explicit early-exit alias" {
+    const kinds = std.meta.tags(isa.InstKind);
+    var seen: [kinds.len]bool = @splat(false);
+    for (std.meta.tags(text.LineKind)) |kind| {
+        if (kind == .instruction) continue;
+        if (kind == .unknown) {
+            try testing.expectError(error.UnknownLine, classifyLine(kind, null));
+            continue;
+        }
+        const line = try classifyLine(kind, null);
+        if (line == .emitted) seen[@backingInt(line.emitted)] = true;
+    }
+    try testing.expectError(error.MissingForm, classifyLine(.instruction, null));
+    for (std.meta.tags(text.InstructionForm)) |form| {
+        if (form == .unknown) {
+            try testing.expectError(error.UnknownForm, classifyLine(.instruction, form));
+            continue;
+        }
+        const kind = (try classifyLine(.instruction, form)).emitted;
+        try testing.expect(!seen[@backingInt(kind)]);
+        seen[@backingInt(kind)] = true;
+        if (form == .try_) {
+            try testing.expectEqual(isa.InstKind.early_return, kind);
+        } else try testing.expectEqualStrings(@tagName(form), @tagName(kind));
+    }
+    for (kinds) |kind| {
+        try testing.expectEqual(kind != .try_, seen[@backingInt(kind)]);
+        try testing.expectEqual(kind == .fence, rule(kind) == .no_resource);
+    }
+    try testing.expectEqual(rule(.early_return), rule(.try_));
+    try testing.expectEqual(Rule.success_or_early_exit, rule(.early_return));
+    try testing.expectEqual(Rule.normal_exit, rule(.return_));
+    try testing.expectEqual(Rule.abnormal_exit, rule(.panic));
+    try testing.expectEqual(Rule.abnormal_exit, rule(.panic_msg));
+    try testing.expectEqual(Rule.read_write, rule(.memcpy));
+    try testing.expectEqual(Rule.read_write, rule(.memmove));
+    try testing.expectEqual(Rule.write, rule(.memset));
+}
+
+test "text inventory: typed operations and formal capabilities do not grant implicit copies" {
+    for (std.meta.tags(isa.OpKind)) |op| {
+        try testing.expectEqual(op == .bitcast, operation(op) == .preserve_origin);
+    }
+    const plain = sig.ParamSpec{ .name = "count", .ty = .i32, .cap = .by_value };
+    var wrapped = plain;
+    wrapped.nominal = "Ticket";
+    try testing.expectEqual(Parameter.scalar, parameter(plain));
+    try testing.expectEqual(Parameter.owner, parameter(wrapped));
+    try testing.expectEqual(Parameter.owner, parameter(.{ .name = "item", .ty = .ptr, .cap = .move }));
+    try testing.expectEqual(Parameter.incoming_loan, parameter(.{ .name = "view", .ty = .ptr, .cap = .borrow }));
+    try testing.expectEqual(Parameter.unsupported_boundary, parameter(.{ .name = "external", .ty = .ptr, .cap = .raw }));
+}
+
+test "text inventory: ordinary flattened local actions select exactly one ledger transition" {
+    const source =
+        \\@export route_by_assign(weight: u64) -> ^ptr:
+        \\    parcel = alloc 8
+        \\    store parcel+0, weight as u64
+        \\    label = &parcel
+        \\    observed = load label+0 as u64
+        \\    !label
+        \\    !observed
+        \\    delivery = parcel
+        \\    return delivery
+        \\
+        \\@export route_by_release(weight: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    store parcel+0, weight as u64
+        \\    label = &parcel
+        \\    measured = load label+0 as u64
+        \\    !label
+        \\    !measured
+        \\    !parcel
+        \\    return weight
+    ;
+    const Expected = enum { declaration, acquire, access, lend, end, value, move, release, exit };
+    const steps = [_]Expected{
+        .declaration, .acquire, .access, .lend, .access, .end, .value, .move,    .exit,
+        .declaration, .acquire, .access, .lend, .access, .end, .value, .release, .exit,
+    };
+    var flat = try @import("../flattener.zig").flatten(testing.allocator, source);
+    defer flat.deinit(testing.allocator);
+    try testing.expectEqual(steps.len, flat.instructions.len);
+    for (0..2) |i| {
+        var session: ledger.Session = .{};
+        var state = session.start(testing.allocator);
+        defer state.deinit();
+        const start = 9 * i;
+        for (steps[start..][0..9], flat.instructions[start..][0..9]) |expected, *item| {
+            const parsed = text.classifyLine(item.raw_text);
+            const line = try classifyLine(parsed.kind, parsed.inst_form);
+            try testing.expectEqual(item.kind, line.emitted);
+            const result = localAction(&state, item, 1);
+            switch (expected) {
+                .declaration => try testing.expectError(error.NeedsContract, result),
+                .access => try testing.expectError(error.NeedsAccessProof, result),
+                .value => try testing.expectError(error.NeedsValueProof, result),
+                .exit => try testing.expectError(error.NeedsSuccessors, result),
+                .acquire, .lend, .end, .move, .release => {
+                    const action = (try result) orelse return error.TestUnexpectedResult;
+                    try testing.expectEqualStrings(@tagName(expected), @tagName(action));
+                    _ = try state.apply(action);
+                    try testing.expectEqual(@as(usize, if (expected == .release) 0 else 1), state.outstanding());
+                },
+            }
+        }
+        // This is the local projection, NOT a whole-function approval:
+        // a returned owner still needs the separate exit proof.
+        if (i == 0) try testing.expectError(error.UnsettledDuty, state.checkExit()) else try state.checkExit();
+    }
+}

@@ -106,6 +106,16 @@ pub const Ledger = struct {
         return result;
     }
 
+    pub const Current = struct { ref: Ref, is_loan: bool };
+
+    /// Resolve the current generation. This does not grant disposal rights;
+    /// apply() rechecks the reference and the selected action atomically.
+    pub fn current(self: *const Ledger, at: Place) ?Current {
+        const cell = self.bindings.get(at) orelse return null;
+        if (cell != .live) return null;
+        return .{ .ref = cell.live.ref, .is_loan = cell.live.loan != null };
+    }
+
     fn binding(self: *const Ledger, ref: Ref) !Binding {
         const cell = self.bindings.get(ref.place) orelse return error.MissingBinding;
         if (cell != .live or !cell.live.ref.same(ref)) return error.StaleBinding;

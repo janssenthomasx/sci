@@ -169,4 +169,5 @@ test "text release: ending local views, retiring owners and leaving scalars alon
 
 test {
     _ = @import("verifier/ownership_ledger.zig");
+    _ = @import("verifier/text_effects.zig");
 }
