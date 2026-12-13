@@ -1,4 +1,4 @@
-//! Only closed, explicit forward regions of ordinary text. The sparse
+//! Explicit forward regions and single-block loops in ordinary text. The sparse
 //! register snapshot remains responsible for type compatibility; its
 //! choice of a first predecessor is never a proof of object identity.
 const std = @import("std");
@@ -18,7 +18,39 @@ pub fn destinations(item: *const isa.Instruction) [2]?u32 {
     };
 }
 
+// Structural eligibility only. Each local action must still have a
+// complete plan and agree with the actual typed update during the walk.
+fn straight(items: []const isa.Instruction) []const isa.Instruction {
+    for (items, 0..) |*item, i| switch (effects.rule(item.kind)) {
+        .acquire, .lend, .end_or_release, .copy_or_move, .no_resource => {},
+        else => return items[i..],
+    };
+    return &.{};
+}
+
+const Linear = struct {
+    head: u32,
+    done: u32,
+
+    fn identify(items: []const isa.Instruction) ?Linear {
+        const entry = straight(items);
+        if (entry.len < 2 or entry[0].kind != .jmp or entry[1].kind != .label) return null;
+        const head = entry[1].operands[1].label;
+        if (entry[0].operands[1].label != head) return null;
+        const tail = straight(entry[2..]);
+        if (tail.len < 2 or tail[0].kind != .br or tail[1].kind != .label) return null;
+        const done = tail[1].operands[1].label;
+        const a = tail[0].operands[1].label;
+        const b = tail[0].operands[3].label;
+        if (head == done or !((a == head and b == done) or (b == head and a == done))) return null;
+        const exit = straight(tail[2..]);
+        if (exit.len != 1 or exit[0].kind != .return_) return null;
+        return .{ .head = head, .done = done };
+    }
+};
+
 pub const Blocks = struct {
+    linear: ?Linear = null,
     targets: std.AutoHashMapUnmanaged(u32, ledger.Incoming) = .empty,
     next_question: ?effects.ScalarPair = null,
 
@@ -40,8 +72,10 @@ pub const Blocks = struct {
         if (decl.return_fallible and ((decl.return_cap orelse .by_value) != .by_value or decl.return_nominal != null or
             !@import("../common/signature.zig").isScalarPrimType(decl.return_ty))) return;
         for (decl.params) |p| if (effects.parameter(p) != .scalar) return;
+        var count: usize = 0;
         for (body) |*item| {
             if (effects.site(item.kind) == .declaration) break;
+            count += 1;
             // Only a straight-line fallible declaration is in scope.
             if (decl.return_fallible) switch (effects.rule(item.kind)) {
                 .join, .branch, .jump => return,
@@ -52,6 +86,13 @@ pub const Blocks = struct {
                 const entry = try self.targets.getOrPut(vb.allocator, target);
                 if (!entry.found_existing) entry.value_ptr.* = .{};
                 entry.value_ptr.expected += 1;
+            }
+        }
+        if (self.targets.count() == 2 and vb.backedge_labels.count() != 0) {
+            if (Linear.identify(body[0..count])) |loop| {
+                if (vb.backedge_labels.contains(loop.head) and !vb.backedge_labels.contains(loop.done) and
+                    self.targets.getPtr(loop.head).?.expected == 2 and self.targets.getPtr(loop.done).?.expected == 1)
+                    self.linear = loop;
             }
         }
         // A fresh scalar-input body starts with no incoming duties, even
@@ -81,10 +122,21 @@ pub const Blocks = struct {
                 else => return invalidate(vb),
             },
         }
+        // Validate the entire backedge before either arm can be forwarded,
+        // even when the exit is the first successor.
+        if (vb.local_owners.trial != null) {
+            const loop = self.linear orelse return invalidate(vb);
+            if (item.kind != .br or !vb.defined_labels.contains(loop.head)) return invalidate(vb);
+            const pending = self.targets.getPtr(loop.head) orelse return invalidate(vb);
+            const typed = vb.labels.getPtr(loop.head) orelse return invalidate(vb);
+            if (!agrees(vb, &vb.local_owners, typed) or !pending.closeTrial(&vb.local_owners)) return invalidate(vb);
+        }
         for (destinations(item)) |slot| {
             const target = slot orelse continue;
             const pending = self.targets.getPtr(target) orelse continue;
-            if (vb.backedge_labels.contains(target) or vb.defined_labels.contains(target)) continue;
+            if (vb.defined_labels.contains(target)) continue;
+            if (vb.backedge_labels.contains(target) and
+                (self.linear == null or self.linear.?.head != target or item.kind != .jmp)) continue;
             const typed = vb.labels.getPtr(target) orelse continue;
             if (agrees(vb, &vb.local_owners, typed)) try pending.observe(&vb.local_owners);
         }
@@ -97,11 +149,23 @@ pub const Blocks = struct {
     /// Called only after the regular label check and register restoration.
     /// Missing, mismatched or incomplete facts leave restartProjection's
     /// explicit unknown state, never a fabricated release or handoff.
-    pub fn enter(self: *Blocks, vb: *Context, target: u32, terminated: bool) void {
+    pub fn enter(self: *Blocks, vb: *Context, target: u32, terminated: bool) !void {
+        const typed = vb.labels.getPtr(target) orelse return;
+        if (self.linear != null and self.linear.?.head == target) {
+            if (!terminated or !vb.backedge_labels.contains(target)) return;
+            const header = self.targets.getPtr(target) orelse return;
+            var trial = (try header.beginTrial()) orelse return;
+            if (!agrees(vb, &trial, typed)) {
+                trial.deinit();
+                return;
+            }
+            vb.local_owners.deinit();
+            vb.local_owners = trial;
+            return;
+        }
         const removed = self.targets.fetchRemove(target) orelse return;
         var pending = removed.value;
         defer pending.deinit();
-        const typed = vb.labels.getPtr(target) orelse return;
         var common = pending.take(terminated, vb.backedge_labels.contains(target)) orelse return;
         if (!agrees(vb, &common, typed)) {
             common.deinit();

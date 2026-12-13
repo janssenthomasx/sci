@@ -473,11 +473,37 @@ pub const CheckedStore = struct {
 /// in this verification session, not a line or an allocation identifier.
 pub const LocalEvidence = struct {
     previous_store: ?CheckedStore = null,
+    loop_decl: ?*const sig.FunctionSig = null,
     result: ?ResultSite = null,
     argument: ?ArgumentSite = null,
     scope: ?u32 = null,
     origins: []const ?u32 = &.{},
     locks: []const u16 = &.{},
+
+    // A loop-control assignment may preserve the projection only for
+    // actual by-value integer parameters, never an arbitrary unbound slot.
+    fn controlType(self: LocalEvidence, state: *const ledger.Ledger, masks: []const u16, flags: []const u8, at: u32) ?sig.PrimType {
+        const decl = self.loop_decl orelse return null;
+        if (self.scope != decl.id or at >= decl.params.len or at >= decl.param_ids.len or at >= decl.reg_ids.len) return null;
+        if (decl.param_ids[at] != decl.reg_ids[at] or parameter(decl.params[at]) != .scalar) return null;
+        if (at >= masks.len or at >= flags.len or at >= self.origins.len or at >= self.locks.len) return null;
+        if (state.current(at) != null or masks[at] != maskOf(.active) or self.origins[at] != null or self.locks[at] != 0) return null;
+        if (flags[at] & ~regs.regFlagBranchCondition != regs.regFlagEphemeralScalar) return null;
+        return switch (decl.params[at].ty) {
+            .i1, .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64 => decl.params[at].ty,
+            else => null,
+        };
+    }
+
+    fn scalarControl(self: LocalEvidence, state: *const ledger.Ledger, item: *const isa.Instruction, masks: []const u16, flags: []const u8) bool {
+        if (item.operands[0] != .reg) return false;
+        const dst = self.controlType(state, masks, flags, item.operands[0].reg) orelse return false;
+        return switch (item.operands[1]) {
+            .reg => |src| self.controlType(state, masks, flags, src) == dst,
+            .imm_i64, .imm_u64, .imm_int => true,
+            else => false,
+        };
+    }
 
     pub fn checkRoot(self: LocalEvidence, masks: []const u16, at: u32, count: u32, mode: ?ledger.Access) !void {
         if (at >= masks.len or at >= self.origins.len or at >= self.locks.len) return error.MissingPlace;
@@ -661,6 +687,8 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
             }
         },
         .copy_or_move => {
+            // The typed assignment must also leave the state delta empty.
+            if (state.trial != null and evidence.scalarControl(state, item, before, flags)) return .no_resource;
             // Select only direct, known local heap owners. Do not infer
             // an owner from a register spelling, a mask or a missing token.
             const op = item.operands[1];

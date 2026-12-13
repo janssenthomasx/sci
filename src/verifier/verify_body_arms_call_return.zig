@@ -580,3 +580,43 @@ test "text dispatch: a checked fallible scalar leaf preserves both independent e
         }
     }
 }
+
+test "text dispatch: both loop branch orders carry one owner through a complete invariant" {
+    const a = std.testing.allocator;
+    const prefix =
+        \\@export route_by_rounds(again: u8, next_flag: u8, weight: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    jmp L_ROUND
+        \\L_ROUND:
+        \\    ticket = &parcel
+        \\    !ticket
+        \\    page = alloc 8
+        \\    !page
+        \\    again = next_flag
+        \\
+    ;
+    const tail =
+        \\L_DONE:
+        \\    !parcel
+        \\    return weight
+    ;
+    for ([_][]const u8{
+        prefix ++ "    next_flag = 0\n    br again -> L_ROUND, L_DONE\n" ++ tail,
+        prefix ++ "    next_flag = 1\n    br again -> L_DONE, L_ROUND\n" ++ tail,
+    }) |source| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            counted_values.store(0, .monotonic);
+            const result = try @import("free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+            var owned = switch (result) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer owned.deinit(a);
+            // No complete receipt at L_DONE means the local projection
+            // remains unverified and cannot contribute to this counter.
+            try std.testing.expectEqual(1, counted_values.load(.monotonic));
+        }
+    }
+}

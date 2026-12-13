@@ -698,7 +698,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         if (updateLabel(item, &vb.labels, vb.state, vb.origins, vb.locks, vb.flags, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, vb.interior_root, vb.interior_offset, vb.interior_offset_known, vb.alloc_size, vb.alloc_size_known, vb.allocator, vb.current_function_text, vb.current_is_ffi_wrapper)) |tr| {
             return tr;
         }
-        joins.enter(vb, item.operands[1].label, terminated);
+        try joins.enter(vb, item.operands[1].label, terminated);
         // MEM-EXT: the snapshot has now been restored into the live state.
         // A label with no backward edge can never be branched to again past
         // this point in the linear scan, so retain nothing for it; otherwise
@@ -745,6 +745,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     const returns = @import("verify_body_arms_call_return.zig");
     const operand: returns.ReturnOperand = if (item.kind == .return_) returns.resolveReturn(vb, &item) else .literal;
     const evidence = text_effects.LocalEvidence{
+        .loop_decl = if (vb.local_owners.trial != null) &vb.current_sig.? else null,
         .previous_store = previous_store,
         .result = if (operand == .binding and vb.isOrdinaryTextBody())
             text_effects.ResultSite.capture(

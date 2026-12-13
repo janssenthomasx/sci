@@ -8,6 +8,7 @@ pub const Place = u32; // Resolved local place, not an object identity.
 pub const ResourceId = enum(u64) { _ };
 const Generation = enum(u64) { _ };
 const LoanId = enum(u64) { _ };
+const LoopId = enum(u64) { _ };
 pub const Origin = enum { heap, owned_parameter };
 // Check a particular binding at handoff. Store the resource, never its
 // current place: responsibility follows a subsequent move of the receiver.
@@ -98,6 +99,9 @@ pub const Ledger = struct {
     bindings: std.AutoHashMapUnmanaged(Place, Cell) = .empty,
     resources: std.AutoHashMapUnmanaged(ResourceId, Resource) = .empty,
     incomplete: bool = false,
+    // An induction hypothesis can validate local actions only. It is
+    // neither an exit proof nor an incoming edge for another block.
+    trial: ?LoopId = null,
 
     pub fn deinit(self: *Ledger) void {
         self.bindings.deinit(self.allocator);
@@ -111,6 +115,7 @@ pub const Ledger = struct {
         var result = self.session.start(self.allocator);
         errdefer result.deinit();
         result.incomplete = self.incomplete;
+        result.trial = self.trial;
         result.bindings = try self.bindings.clone(self.allocator);
         result.resources = try self.resources.clone(self.allocator);
         return result;
@@ -178,6 +183,7 @@ pub const Ledger = struct {
         if (self.bindings.count() != 0) self.bindings.clearRetainingCapacity();
         if (self.resources.count() != 0) self.resources.clearRetainingCapacity();
         self.incomplete = true;
+        self.trial = null;
     }
 
     fn binding(self: *const Ledger, ref: Ref) !Binding {
@@ -313,6 +319,7 @@ pub const Ledger = struct {
     /// A return observes this path without mutating it. Diagnostics use
     /// the lowest current place, never hash iteration or function history.
     pub fn exit(self: *const Ledger) Exit {
+        if (self.trial != null) return .unverified;
         var first: ?Ref = null;
         var it = self.resources.valueIterator();
         while (it.next()) |r| {
@@ -363,7 +370,7 @@ pub const Forward = struct {
         var viewed = false;
         for (self.edges) |edge| {
             const state = edge orelse return error.MissingEvidence;
-            if (state.session != first.session or state.incomplete) return error.MissingEvidence;
+            if (state.session != first.session or state.incomplete or state.trial != null) return error.MissingEvidence;
             const cell = state.bindings.get(place) orelse {
                 absent = true;
                 continue;
@@ -406,7 +413,7 @@ pub const Forward = struct {
 /// are not projected as evidence of a release in another block. Previous
 /// incompleteness or any unmodelled recipient forbids this projection.
 fn liveCopy(from: *const Ledger) !Ledger {
-    if (from.incomplete) return error.MissingEvidence;
+    if (from.incomplete or from.trial != null) return error.MissingEvidence;
     var result = from.session.start(from.allocator);
     errdefer result.deinit();
     var duties = from.resources.iterator();
@@ -434,6 +441,7 @@ pub const Incoming = struct {
     expected: usize = 0,
     seen: usize = 0,
     common: ?Ledger = null,
+    trial: ?LoopId = null,
 
     pub fn deinit(self: *Incoming) void {
         if (self.common) |*state| state.deinit();
@@ -453,7 +461,7 @@ pub const Incoming = struct {
     }
 
     fn matches(first: *const Ledger, edge: *const Ledger) bool {
-        if (edge.incomplete or first.session != edge.session) return false;
+        if (edge.incomplete or edge.trial != null or first.session != edge.session) return false;
         const pair = Forward{ .edges = &.{ first, edge } };
         var live: usize = 0;
         var entries = edge.bindings.iterator();
@@ -477,7 +485,39 @@ pub const Incoming = struct {
         return count == first.resources.count();
     }
 
+    /// A single preheader and exactly one backedge. Keep the preheader
+    /// immutable. Both copies share an issuer, never a binding by name.
+    pub fn beginTrial(self: *Incoming) !?Ledger {
+        if (self.expected != 2 or self.seen != 1 or self.trial != null) return null;
+        const head = if (self.common) |*h| h else return null;
+        if (head.resources.count() == 0) return null;
+        const id = try head.session.issue(LoopId);
+        var body = try head.fork();
+        body.trial = id;
+        self.trial = id;
+        return body;
+    }
+
+    /// One-shot discharge. A new acquisition at an old slot cannot stand
+    /// in for the carried object. All other iteration-local duties must
+    /// have settled, not merely disappeared from the register snapshot.
+    pub fn closeTrial(self: *Incoming, body: *Ledger) bool {
+        const id = self.trial orelse return false;
+        defer self.deinit();
+        if (self.expected != 2 or self.seen != 1 or body.trial != id or body.incomplete) return false;
+        const head = if (self.common) |*h| h else return false;
+        // Borrow the candidate maps for equality checks only. Do not
+        // publish the candidate itself, even on an unsuccessful match.
+        var candidate = body.*;
+        candidate.trial = null;
+        checkBackedge(head, &candidate) catch return false;
+        if (!matches(head, &candidate)) return false;
+        body.trial = null;
+        return true;
+    }
+
     pub fn take(self: *Incoming, terminated: bool, backedge: bool) ?Ledger {
+        if (self.trial != null) return null;
         if (!terminated or backedge or self.expected == 0 or self.seen != self.expected) return null;
         const result = self.common orelse return null;
         self.common = null;
@@ -489,7 +529,7 @@ pub const Incoming = struct {
 /// loan evidence in both directions. Local resources acquired and settled
 /// within an iteration do not contribute. No fixed point or address guess.
 pub fn checkBackedge(head: *const Ledger, tail: *const Ledger) !void {
-    if (head.session != tail.session or head.incomplete or tail.incomplete) return error.UnprovedLoop;
+    if (head.session != tail.session or head.incomplete or tail.incomplete or head.trial != null or tail.trial != null) return error.UnprovedLoop;
     const states = [_]?*const Ledger{ head, tail };
     const view = Forward{ .edges = &states };
     for ([_]*const Ledger{ head, tail }) |state| {
@@ -814,4 +854,51 @@ test "text ledger: each value exit observes its own current duties without settl
     try std.testing.expectEqual(1, try start.directCount(original));
     other.restartProjection();
     try std.testing.expect(other.exit() == .unverified);
+}
+
+test "text ledger: linear backedges confirm only a complete original projection once" {
+    var session: Session = .{};
+    var initial = session.start(testing.allocator);
+    defer initial.deinit();
+    const owner = try acquire(&initial, 1);
+    const id = initial.localHeap(1).?;
+    var extra = Incoming{ .expected = 3 };
+    defer extra.deinit();
+    try extra.observe(&initial);
+    try testing.expect(try extra.beginTrial() == null);
+
+    for ([_]enum { balanced, replaced, pending, incomplete, loan }{ .balanced, .replaced, .pending, .incomplete, .loan }) |kind| {
+        var incoming = Incoming{ .expected = 2 };
+        defer incoming.deinit();
+        try incoming.observe(&initial);
+        var trial = (try incoming.beginTrial()).?;
+        defer trial.deinit();
+        try testing.expect(try incoming.beginTrial() == null);
+        try testing.expect(trial.exit() == .unverified);
+        var outside = Incoming{ .expected = 1 };
+        defer outside.deinit();
+        try outside.observe(&trial);
+        try testing.expect(outside.take(true, false) == null);
+
+        const view = try readView(&trial, owner, 2);
+        if (kind != .loan) _ = try trial.apply(.{ .end = view });
+        const local = try acquire(&trial, 3);
+        if (kind != .pending) _ = try trial.apply(.{ .release = local });
+        if (kind == .replaced) {
+            _ = try trial.apply(.{ .release = owner });
+            _ = try acquire(&trial, owner.place);
+            try testing.expect(trial.localHeap(owner.place).? != id);
+        }
+        if (kind == .incomplete) trial.incomplete = true;
+        try testing.expectEqual(kind == .balanced, incoming.closeTrial(&trial));
+        try testing.expect(!incoming.closeTrial(&trial));
+        if (kind == .balanced) {
+            try testing.expectEqual(id, trial.localHeap(owner.place).?);
+            try testing.expectEqual(1, trial.outstanding());
+            try testing.expect(trial.exit().owed.same(owner));
+            _ = try trial.apply(.{ .release = owner });
+            try trial.checkExit();
+        } else try testing.expect(trial.exit() == .unverified);
+        try testing.expect(initial.exit().owed.same(owner));
+    }
 }
