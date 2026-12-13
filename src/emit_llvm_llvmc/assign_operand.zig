@@ -18,6 +18,7 @@ const CDebugVar = @import("sa_llvmc_free.zig").CDebugVar;
 const CFuncKind = @import("sa_llvmc_free.zig").CFuncKind;
 const CFunction = @import("sa_llvmc_free.zig").CFunction;
 const CInstruction = @import("sa_llvmc_free.zig").CInstruction;
+const COp = @import("sa_llvmc_free.zig").COp;
 const COperand = @import("sa_llvmc_free.zig").COperand;
 const CParam = @import("sa_llvmc_free.zig").CParam;
 const CType = @import("sa_llvmc_free.zig").CType;
@@ -71,6 +72,10 @@ pub fn assignOperand(state: *BuildState, base: inst.Instruction) !COperand {
 }
 
 pub fn lowerInstruction(allocator: std.mem.Allocator, state: *BuildState, body_item: referee.AnnotatedInstruction) !?CInstruction {
+    return lowerForInput(allocator, state, body_item, false);
+}
+
+fn lowerForInput(allocator: std.mem.Allocator, state: *BuildState, body_item: referee.AnnotatedInstruction, text_extensions: bool) !?CInstruction {
     const base = body_item.base;
     const none = COperand{ .kind = .none, .reg = 0, .i64_value = 0, .u64_value = 0, .f64_value = 0, .ty = .void, .name = null };
     const default_ordering: CAtomicOrdering = .seq_cst;
@@ -100,7 +105,14 @@ pub fn lowerInstruction(allocator: std.mem.Allocator, state: *BuildState, body_i
         .op => blk: {
             const opcode = base.op_kind orelse return error.InvalidOperand;
             if (inst.isTypeConversionOpKind(opcode)) {
-                break :blk .{ .op = conversionOp(opcode), .dst = try state.regSlot(base.operands[0].reg), .operand0 = try state.operand(base.operands[1]), .operand1 = none, .operand2 = none, .ty = try opConversionTy(base), .binary_op = .add, .label = null, .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = true, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32) };
+                // For a typed register the spelling of the extension, not
+                // the signedness of its declaration, determines the high bits.
+                const op = if (text_extensions and base.operands[1] == .reg) switch (opcode) {
+                    .zext => COp.text_zext,
+                    .sext => COp.text_sext,
+                    else => conversionOp(opcode),
+                } else conversionOp(opcode);
+                break :blk .{ .op = op, .dst = try state.regSlot(base.operands[0].reg), .operand0 = try state.operand(base.operands[1]), .operand1 = none, .operand2 = none, .ty = try opConversionTy(base), .binary_op = .add, .label = null, .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = true, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32) };
             }
             if (opcode == .fneg) {
                 break :blk .{ .op = .op, .dst = try state.regSlot(base.operands[0].reg), .operand0 = .{ .kind = .imm_f64, .reg = 0, .i64_value = 0, .u64_value = 0, .f64_value = 0.0, .ty = .f64, .name = null }, .operand1 = try state.operand(base.operands[1]), .operand2 = none, .ty = .f64, .binary_op = try binaryOp(opcode), .label = null, .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = true, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32) };
@@ -288,6 +300,8 @@ pub fn emitJobBackingAllocator(parent_allocator: std.mem.Allocator, worker_count
 
 pub fn emitWorker(comptime VerifiedType: type, context_ptr: *anyopaque) void {
     const context: *ParallelEmitContext(VerifiedType) = @ptrCast(@alignCast(context_ptr));
+    const text_extensions = std.mem.endsWith(u8, context.source_path, ".sa") and
+        !context.options.wasm_compat and context.options.target_triple == null;
     while (true) {
         const task_idx = context.next_task.fetchAdd(1, .monotonic);
         if (task_idx >= context.tasks.len) return;
@@ -354,7 +368,7 @@ pub fn emitWorker(comptime VerifiedType: type, context_ptr: *anyopaque) void {
             const body = context.verified.annotated[task.start_idx + 1 .. task.end_idx];
             var state = BuildState.init(a, &context.verified.symbols, fsig, functionUsesGlobalRegIds(fsig, body), context.verified.function_sigs, context.function_sig_index, context.shared_tables, context.anon_string_names);
             for (body, task.start_idx + 1..) |body_item, annotated_idx| {
-                if (lowerInstruction(a, &state, body_item) catch |err| {
+                if (lowerForInput(a, &state, body_item, text_extensions) catch |err| {
                     job.err = err;
                     return;
                 }) |ci| {

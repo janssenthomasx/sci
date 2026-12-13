@@ -53,7 +53,7 @@ typedef enum { SA_F_NORMAL=0, SA_F_EXTERNAL=1, SA_F_EXPORTED=2, SA_F_TEST=3 } Sa
 #define SA_CAP_BORROW 1
 #define SA_CAP_MOVE 2
 #define SA_CAP_RAW 3
-typedef enum { SA_OP_NONE=0, SA_OP_LABEL=1, SA_OP_ALLOC=2, SA_OP_STACK_ALLOC=3, SA_OP_LOAD=4, SA_OP_STORE=5, SA_OP_BINOP=6, SA_OP_PTR_ADD=7, SA_OP_JMP=8, SA_OP_BR=9, SA_OP_CALL=10, SA_OP_RET=11, SA_OP_PANIC=12, SA_OP_PANIC_MSG=13, SA_OP_ATOMIC_LOAD=14, SA_OP_ATOMIC_STORE=15, SA_OP_ATOMIC_RMW=16, SA_OP_CMPXCHG=17, SA_OP_FENCE=18, SA_OP_TRY=19, SA_OP_CALL_INDIRECT=20, SA_OP_ASSIGN=21, SA_OP_RELEASE=22, SA_OP_TAKE=23, SA_OP_VA_START=24, SA_OP_VA_ARG=25, SA_OP_VA_END=26, SA_OP_BITCAST=27, SA_OP_MEMCPY=28, SA_OP_MEMSET=29, SA_OP_MEMMOVE=30 } SaOp;
+typedef enum { SA_OP_NONE=0, SA_OP_LABEL=1, SA_OP_ALLOC=2, SA_OP_STACK_ALLOC=3, SA_OP_LOAD=4, SA_OP_STORE=5, SA_OP_BINOP=6, SA_OP_PTR_ADD=7, SA_OP_JMP=8, SA_OP_BR=9, SA_OP_CALL=10, SA_OP_RET=11, SA_OP_PANIC=12, SA_OP_PANIC_MSG=13, SA_OP_ATOMIC_LOAD=14, SA_OP_ATOMIC_STORE=15, SA_OP_ATOMIC_RMW=16, SA_OP_CMPXCHG=17, SA_OP_FENCE=18, SA_OP_TRY=19, SA_OP_CALL_INDIRECT=20, SA_OP_ASSIGN=21, SA_OP_RELEASE=22, SA_OP_TAKE=23, SA_OP_VA_START=24, SA_OP_VA_ARG=25, SA_OP_VA_END=26, SA_OP_BITCAST=27, SA_OP_MEMCPY=28, SA_OP_MEMSET=29, SA_OP_MEMMOVE=30, SA_OP_TEXT_ZEXT=31, SA_OP_TEXT_SEXT=32 } SaOp;
 typedef enum { SA_OPER_NONE=0, SA_OPER_REG=1, SA_OPER_IMM_I64=2, SA_OPER_IMM_U64=3, SA_OPER_CONST_PTR=4, SA_OPER_IMM_F64=5 } SaOperandKind;
 typedef enum { SA_BIN_ADD=0, SA_BIN_SUB=1, SA_BIN_MUL=2, SA_BIN_SDIV=3, SA_BIN_UDIV=4, SA_BIN_SREM=5, SA_BIN_UREM=6, SA_BIN_AND=7, SA_BIN_OR=8, SA_BIN_XOR=9, SA_BIN_SHL=10, SA_BIN_LSHR=11, SA_BIN_ASHR=12, SA_BIN_EQ=13, SA_BIN_NE=14, SA_BIN_SLT=15, SA_BIN_SLE=16, SA_BIN_SGT=17, SA_BIN_SGE=18, SA_BIN_ULT=19, SA_BIN_ULE=20, SA_BIN_UGT=21, SA_BIN_UGE=22, SA_BIN_FADD=23, SA_BIN_FSUB=24, SA_BIN_FMUL=25, SA_BIN_FDIV=26, SA_BIN_FCMP_EQ=27, SA_BIN_FCMP_NE=28, SA_BIN_FCMP_LT=29, SA_BIN_FCMP_LE=30, SA_BIN_FCMP_GT=31, SA_BIN_FCMP_GE=32 } SaBinaryOp;
 typedef enum { SA_ATOMIC_RELAXED=0, SA_ATOMIC_ACQUIRE=1, SA_ATOMIC_RELEASE=2, SA_ATOMIC_ACQ_REL=3, SA_ATOMIC_SEQ_CST=4 } SaAtomicOrdering;
@@ -1040,6 +1040,23 @@ static LLVMValueRef coerce(EmitCtx *e, LLVMValueRef v, SaType from, SaType to) {
     if (from_bits < to_bits) return type_is_signed_int(from) ? LLVMBuildSExt(e->builder, v, dst, "sext") : LLVMBuildZExt(e->builder, v, dst, "zext");
     if (from_bits > to_bits) return LLVMBuildTrunc(e->builder, v, dst, "trunc");
     return v;
+}
+
+static int type_is_fixed_int(SaType ty) {
+    return type_is_signed_int(ty) || ty == SA_T_U8 || ty == SA_T_U16 || ty == SA_T_U32 || ty == SA_T_U64;
+}
+
+/* The private lowering tags preserve explicit extension direction only
+ * for widening fixed-width integers. Implicit assignment, i1, same-width
+ * conversion and narrowing still use the existing coercion rules. */
+static LLVMValueRef coerce_assignment(EmitCtx *e, SaOp op, LLVMValueRef v, SaType from, SaType to) {
+    if ((op == SA_OP_TEXT_ZEXT || op == SA_OP_TEXT_SEXT) &&
+        type_is_fixed_int(from) && type_is_fixed_int(to) && type_bits(from) < type_bits(to)) {
+        LLVMTypeRef dst = type_of(e, to);
+        return op == SA_OP_TEXT_ZEXT ? LLVMBuildZExt(e->builder, v, dst, "zext")
+                                     : LLVMBuildSExt(e->builder, v, dst, "sext");
+    }
+    return coerce(e, v, from, to);
 }
 
 /* DEF-12: true bitcast (bit-pattern reinterpretation), the native
@@ -2191,6 +2208,8 @@ if (reg_store(e, regs, reg_count, in->dst, LLVMBuildCall2(e->builder, LLVMGlobal
                 if (in->operand0.kind == SA_OPER_REG && in->operand0.reg < reg_count && regs[in->operand0.reg].prov_root != UINT_MAX) regs[in->dst].prov_root = regs[in->operand0.reg].prov_root;
                 break;
             }
+            case SA_OP_TEXT_ZEXT:
+            case SA_OP_TEXT_SEXT:
             case SA_OP_ASSIGN: {
                 if (in->dst >= reg_count) { free(regs); free(labels); return fail_body(e, f, in, i, "assign destination out of range"); }
                 if (operand_value(e, &in->operand0, regs, reg_count, &v0, &t0)) { free(regs); free(labels); return fail_body(e, f, in, i, "assign operand unavailable"); }
@@ -2206,7 +2225,7 @@ if (reg_store(e, regs, reg_count, in->dst, LLVMBuildCall2(e->builder, LLVMGlobal
                 if (dst_fallible) {
                     if (reg_store(e, regs, reg_count, in->dst, v0, t0, dst_fallible, dst_indirect)) { free(regs); free(labels); return 1; }
                 } else {
-                    if (reg_store(e, regs, reg_count, in->dst, coerce(e, v0, t0, dst_ty), dst_ty, dst_fallible, dst_indirect)) { free(regs); free(labels); return 1; }
+                    if (reg_store(e, regs, reg_count, in->dst, coerce_assignment(e, in->op, v0, t0, dst_ty), dst_ty, dst_fallible, dst_indirect)) { free(regs); free(labels); return 1; }
                 }
                 regs[in->dst].is_malloc = (t0 == SA_T_PTR) ? src_is_malloc : 0;
                 if (regs[in->dst].is_malloc && in->operand0.kind == SA_OPER_REG && in->operand0.reg < reg_count) regs[in->dst].prov_root = regs[in->operand0.reg].prov_root;
