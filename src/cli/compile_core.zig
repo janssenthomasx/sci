@@ -326,22 +326,10 @@ fn compileFor(
 
     const verifier = @import("compile.zig").SourceVerifier.text;
     const content_hash = verifier.digest(&flat, options.default_immutable);
-    // For native builds, markers measure reuse only. After transforms the
-    // current text verifier must produce the actual annotations, symbols
-    // and signatures. Other consumers retain their existing fast path.
+    // All ordinary text consumers need this request's real verification
+    // result. A marker carries neither the current obligations nor their
+    // annotations; use it for metrics and to avoid rewriting the marker.
     const verdict_hit = incr_verify.isVerified(content_hash, "build-exe");
-    if (consumer == .general and verdict_hit) {
-        const trusted = try trustedSabVerifyOk(allocator, &flat);
-        const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
-        if (memory_metrics) |*memory| {
-            memory.recordAfterVerify();
-            try writeMemoryStageSampleForOptions(options, "after_verify", memory.after_verify_rss_bytes, memory.after_flatten_rss_bytes);
-            memory.recordEnd();
-        }
-        var metrics = computeCompileMetrics(&flat, &trusted, if (options.profile) .{ .load_ns = load_ns, .setup_ns = setup_ns, .flatten_ns = flatten_ns, .verify_ns = verify_ns, .total_ns = if (total_start) |start| elapsedNs(start) else null } else null, memory_metrics);
-        metrics.cache = .{ .kind = "verdict", .hit = true };
-        return .{ .ok = .{ .flat = flat, .verified = trusted, .metrics = metrics } };
-    }
     const verified = try verifier.verify(allocator, &flat, .{ .jobs = options.jobs, .package_grants = package_grants, .stage_reporter = verifier_stage_reporter, .default_immutable = options.default_immutable });
     const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
     if (memory_metrics) |*memory| {
