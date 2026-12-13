@@ -133,7 +133,7 @@ pub const Selection = union(enum) {
                 return error.WrongTextDeclaration;
             if (decl.id != i or decl.kind != kind or metadata.sig_index_by_name.get(decl.name) != i)
                 return error.WrongTextDeclaration;
-            if (!try effects.directDomain(metadata.sigs.allocator, decl, input[start + 1 .. end])) return .compatibility;
+            if (!try effects.directDomain(metadata, decl, input[start + 1 .. end])) return .compatibility;
         }
         return .{ .strict = .{ .issuer = metadata, .input = input } };
     }
@@ -455,6 +455,37 @@ test "text dispatch: direct heap leaves use one real discharge per function" {
     const literal = "@main() -> i32:\n    return 0\n";
     const fee = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n";
     for ([_][]const u8{ basic ++ rate ++ literal, rate ++ basic, basic ++ fee, fee ++ rate }, [_]bool{ true, true, false, false }) |source, strict| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try std.testing.expectEqual(strict, out.admission == .strict);
+            if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
+}
+
+test "text dispatch: direct integer locals and a released heap share a strict leaf" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const shipment =
+        \\@export route_by_copy(weight: u64) -> u64:
+        \\    copy = weight
+        \\    parcel = alloc 8
+        \\    store parcel+0, copy as u64
+        \\    quote = load parcel+0 as u64
+        \\    total = quote
+        \\    !parcel
+        \\    return total
+        \\
+    ;
+    const quantity = "@export quantity(value: i32) -> i32:\n    count = value\n    return count\n";
+    const fee = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n";
+    for ([_][]const u8{ shipment ++ quantity, quantity ++ shipment, shipment ++ fee, fee ++ shipment }, [_]bool{ true, true, false, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {

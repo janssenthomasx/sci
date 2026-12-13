@@ -473,6 +473,34 @@ pub const CheckedStore = struct {
     }
 };
 
+/// Static operand shape shared by preselection and typed capture. The
+/// latter must still supply the current owner, extent and store proof.
+const FieldShape = struct {
+    root: u32,
+    offset: u64,
+    ty: sig.PrimType,
+
+    fn decode(item: *const isa.Instruction) ?FieldShape {
+        const base: usize = switch (item.kind) {
+            .load => 1,
+            .store => 0,
+            else => return null,
+        };
+        const ops = item.operands;
+        if (ops[base] != .reg or ops[base + 1] != .imm_u64 or ops[3] != .ty) return null;
+        return .{
+            .root = ops[base].reg,
+            .offset = ops[base + 1].imm_u64,
+            .ty = sig.primTypeFromTag(ops[3].ty) orelse return null,
+        };
+    }
+
+    fn fits(self: FieldShape, extent: u64) bool {
+        const width = IntegerBinding.width(self.ty) orelse return false;
+        return self.offset <= extent and width <= extent - self.offset and self.offset % width == 0;
+    }
+};
+
 /// An initialized integer field is a property of this binding generation,
 /// not of its address, byte count or register. Only the next instruction
 /// can consume it; it is never stored in the CFG or the emitted program.
@@ -713,47 +741,65 @@ pub const ScalarResult = struct {
 /// slots. Keep just static producer classes, never a second liveness or
 /// ownership ledger. Only commit and the final local discharge can prove
 /// the order, loan counts, actual consumption and return value.
-pub fn directDomain(allocator: std.mem.Allocator, decl: *const sig.FunctionSig, body: []const isa.Instruction) !bool {
+pub fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, body: []const isa.Instruction) !bool {
     if (body.len == 0 or decl.is_variadic or decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return false;
     if (decl.kind != .normal and decl.kind != .exported) return false;
     const last = &body[body.len - 1];
-    const formal: ?u32 = switch (decl.params.len) {
-        0 => if (ScalarResult.literalDomain(decl, last)) null else return false,
-        1 => blk: {
-            // Single unchanged fixed-integer formal, not a derived value.
+    const allocator = metadata.sigs.allocator;
+    // Only one declared numeric type, with no conversions or rebinding.
+    const Producer = union(enum) { heap: u64, direct_view, integer };
+    var defs: std.AutoHashMapUnmanaged(u32, Producer) = .empty;
+    defer defs.deinit(allocator);
+    switch (decl.params.len) {
+        0 => if (!ScalarResult.literalDomain(decl, last)) return false,
+        1 => {
             const p = decl.params[0];
             if (body.len == 1 or last.kind != .return_ or parameter(p) != .scalar or IntegerBinding.width(p.ty) == null or
                 decl.return_fallible or decl.return_nominal != null or (decl.return_cap orelse .by_value) != .by_value or
                 decl.return_ty != p.ty or decl.param_ids.len != 1 or decl.reg_ids.len == 0 or
                 decl.param_ids[0] != decl.reg_ids[0]) return false;
             for (last.operands[1..]) |op| if (op != .none) return false;
-            switch (last.operands[0]) {
-                .text => |name| if (!std.mem.eql(u8, name, p.name)) return false,
-                .reg => |id| if (id != decl.param_ids[0]) return false,
-                else => return false,
-            }
-            break :blk decl.param_ids[0];
+            try defs.put(allocator, decl.param_ids[0], .integer);
         },
         else => return false,
-    };
-    const Producer = enum { heap, direct_view };
-    var defs: std.AutoHashMapUnmanaged(u32, Producer) = .empty;
-    defer defs.deinit(allocator);
-    for (body[0 .. body.len - 1]) |*item| {
+    }
+    for (body[0 .. body.len - 1], 0..) |*item, i| {
         const ops = item.operands;
-        if (ops[0] != .reg or ops[0].reg == formal) return false;
+        if (ops[0] != .reg) return false;
         const producer: Producer = switch (rule(item.kind)) {
             .acquire => if (ops[1] == .imm_u64 and ops[1].imm_u64 > 0 and ops[2] == .none and ops[3] == .none)
-                .heap
+                .{ .heap = ops[1].imm_u64 }
             else
                 return false,
-            .lend => if (ops[1] == .reg and defs.get(ops[1].reg) == .heap and borrowAccess(ops) != null)
+            .lend => if (ops[1] == .reg and (defs.get(ops[1].reg) orelse return false) == .heap and borrowAccess(ops) != null)
                 .direct_view
             else
                 return false,
+            .copy_or_move => blk: {
+                if (item.kind != .assign or ops[1] != .reg or ops[2] != .none or ops[3] != .none) return false;
+                if ((defs.get(ops[1].reg) orelse return false) != .integer) return false;
+                break :blk .integer;
+            },
+            .write, .read => blk: {
+                const field = FieldShape.decode(item) orelse return false;
+                const base = defs.get(field.root) orelse return false;
+                if (base != .heap or field.ty != decl.return_ty or !field.fits(base.heap)) return false;
+                // Only adjacent, explicitly typed stores and loads of the
+                // same field. The live action compares the generation too.
+                if (item.kind == .store) {
+                    if (body[i + 1].kind != .load or ops[2] != .text or !regs.isIdentLike(ops[2].text)) return false;
+                    const value = metadata.symbols.findId(ops[2].text) orelse return false;
+                    if ((defs.get(value) orelse return false) != .integer) return false;
+                    continue;
+                }
+                if (i == 0 or body[i - 1].kind != .store) return false;
+                const prior = FieldShape.decode(&body[i - 1]) orelse return false;
+                if (!std.meta.eql(prior, field)) return false;
+                break :blk .integer;
+            },
             .end_or_release => {
                 for (ops[1..]) |op| if (op != .none) return false;
-                if (!defs.contains(ops[0].reg)) return false;
+                if ((defs.get(ops[0].reg) orelse return false) == .integer) return false;
                 continue;
             },
             else => return false,
@@ -761,6 +807,14 @@ pub fn directDomain(allocator: std.mem.Allocator, decl: *const sig.FunctionSig, 
         const def = try defs.getOrPut(allocator, ops[0].reg);
         if (def.found_existing) return false;
         def.value_ptr.* = producer;
+    }
+    if (decl.params.len != 0) {
+        const result = switch (last.operands[0]) {
+            .reg => |id| id,
+            .text => |name| metadata.symbols.findId(name) orelse return false,
+            else => return false,
+        };
+        if ((defs.get(result) orelse return false) != .integer) return false;
     }
     return true;
 }
@@ -792,7 +846,49 @@ pub const IntegerFacts = struct {
         return value;
     }
 
-    const Expected = enum { fresh, active, computed };
+    // Check every slot against its actual producer. Equal table sizes
+    // cannot distinguish overlapping or stale evidence from a partition.
+    fn partition(self: *const IntegerFacts, state: *const ledger.Ledger, decl: *const sig.FunctionSig, returned: ?u32) bool {
+        const first = decl.params.len;
+        const limit = decl.reg_ids.len;
+        if (!state.resourcesReleased(first, limit)) return false;
+        if (returned) |slot| {
+            if (slot >= limit or state.bindings.contains(slot)) return false;
+        }
+        var locals: usize = 0;
+        for (0..limit) |slot| {
+            const at: u32 = @intCast(slot);
+            if (state.bindings.contains(at)) {
+                if (self.locals.contains(at)) return false;
+                continue;
+            }
+            const value = self.lookup(state, decl, at) orelse return false;
+            if (value.ty != decl.return_ty) return false;
+            if (slot >= first) locals += 1;
+        }
+        return locals == self.locals.count() and state.bindings.count() == limit - first - locals;
+    }
+
+    /// Called after typed return consumption and before invalidation.
+    /// An unreturned integer stays a value; it never needs a fake release.
+    pub fn localExit(self: *const IntegerFacts, vb: *const Context, terminal: ScalarResult) bool {
+        const decl = if (vb.current_sig) |*sig_ptr| sig_ptr else return false;
+        const state = &vb.local_owners;
+        if (terminal.domain != state.session or terminal.scope != decl.id or terminal.ty != decl.return_ty) return false;
+        const returned: ?u32 = switch (terminal.source) {
+            .decimal => null,
+            .binding => |bound| if (bound.calculated == null) bound.at else return false,
+        };
+        if (!self.partition(state, decl, returned)) return false;
+        for (0..decl.reg_ids.len) |slot| {
+            const at: u32 = @intCast(slot);
+            if (state.bindings.contains(at)) continue;
+            if (!typed(vb, at, if (returned == at) .returned else .active)) return false;
+        }
+        return true;
+    }
+
+    const Expected = enum { fresh, active, returned, computed };
 
     fn accepts(slot: regs.LabelStateChange, expected: Expected) bool {
         if (slot.locks != 0 or slot.origins != null or slot.interior_parent != null or
@@ -800,6 +896,7 @@ pub const IntegerFacts = struct {
         return switch (expected) {
             .fresh => slot.state == 0 and slot.flags == 0,
             .active => slot.state == maskOf(.active) and slot.flags == regs.regFlagEphemeralScalar,
+            .returned => slot.state == maskOf(.consumed) and slot.flags == regs.regFlagEphemeralScalar,
             .computed => slot.state == maskOf(.untracked) and slot.flags == 0,
         };
     }
@@ -852,17 +949,13 @@ pub const ScalarAccess = struct {
             const dest = facts.result(vb, ops[0].reg, source.ty, if (phase == .before) .fresh else .active) orelse return null;
             return .{ .scalar = dest, .op = .{ .copy = source } };
         }
-        if ((item.kind != .load and item.kind != .store) or ops[3] != .ty) return null;
-        const ty = sig.primTypeFromTag(ops[3].ty) orelse return null;
-        const width = IntegerBinding.width(ty) orelse return null;
+        const shape = FieldShape.decode(item) orelse return null;
+        const ty = shape.ty;
         const read = item.kind == .load;
-        const base: usize = @intFromBool(read);
-        if (ops[base] != .reg or ops[base + 1] != .imm_u64) return null;
-        const root = ops[base].reg;
-        const offset = ops[base + 1].imm_u64;
+        const root = shape.root;
         if (root >= vb.state.len or !vb.alloc_size_known[root]) return null;
         const extent = vb.alloc_size[root];
-        if (offset > extent or width > extent - offset or offset % width != 0) return null;
+        if (!shape.fits(extent)) return null;
         const decl = if (vb.current_sig) |*d| d else return null;
         const live = @import("clear_borrow_ctx.zig").liveBinding;
         const state = &vb.local_owners;
@@ -873,7 +966,7 @@ pub const ScalarAccess = struct {
             .owner = owner,
             .token = state.localHeap(root) orelse return null,
             .extent = extent,
-            .offset = offset,
+            .offset = shape.offset,
             .ty = ty,
         };
         if (!field.current(state)) return null;
@@ -1365,6 +1458,57 @@ test "text dispatch: integer copies need a named source and a fresh typed destin
     try testing.expect(facts.lookup(&state, &decl, 1) == null);
     _ = try state.apply(.{ .release = holder });
     try state.checkExit();
+}
+
+test "text dispatch: the local exit partition covers exact slots rather than matching totals" {
+    const expect = testing.expect;
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    var facts: IntegerFacts = .{};
+    defer facts.deinit(testing.allocator);
+    var decl = sig.FunctionSig{
+        .id = 35,
+        .name = "measure",
+        .params = &.{.{ .name = "amount", .ty = .i32, .cap = .by_value }},
+        .param_ids = &.{16},
+        .reg_ids = &.{ 16, 17, 18, 19 },
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .i32,
+        .return_cap = null,
+    };
+    const owner = (try state.apply(.{ .acquire = .{ .at = 2, .origin = .heap } })).?;
+    const source = IntegerBinding.formal(&state, &decl, 0).?;
+    const copy = IntegerBinding.named(&state, &decl, 1, source.ty).?;
+    const read = IntegerBinding.named(&state, &decl, 3, source.ty).?;
+    try facts.remember(testing.allocator, copy);
+    try facts.remember(testing.allocator, read);
+    try expect(!facts.partition(&state, &decl, 3));
+    _ = try state.apply(.{ .release = owner });
+    try expect(facts.partition(&state, &decl, 3));
+    try expect(facts.partition(&state, &decl, 0));
+    try expect(!facts.partition(&state, &decl, 2));
+    // A missing scalar and a double-classified place keep the same
+    // aggregate counts as the proved state. Neither is admissible.
+    try expect(facts.locals.remove(3));
+    try expect(!facts.partition(&state, &decl, 1));
+    try facts.remember(testing.allocator, IntegerBinding.named(&state, &decl, 2, source.ty).?);
+    try expect(!facts.partition(&state, &decl, 1));
+    try expect(facts.locals.remove(2));
+    try facts.remember(testing.allocator, read);
+    decl.return_ty = .u32;
+    try expect(!facts.partition(&state, &decl, 3));
+    decl.return_ty = .i32;
+    decl.reg_ids = &.{ 16, 17, 18, 20 };
+    try expect(!facts.partition(&state, &decl, 3));
+    var scalar = regs.LabelStateChange{ .reg = 1, .state = maskOf(.active), .flags = regs.regFlagEphemeralScalar, .locks = 0 };
+    try expect(!IntegerFacts.accepts(scalar, .returned));
+    scalar.state = maskOf(.consumed);
+    try expect(IntegerFacts.accepts(scalar, .returned) and !IntegerFacts.accepts(scalar, .active));
+    scalar.flags = 0;
+    try expect(!IntegerFacts.accepts(scalar, .returned));
 }
 
 test "text dispatch: integer fields retain the actual owner only with matching typed evidence" {

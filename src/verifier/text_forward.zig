@@ -207,8 +207,8 @@ pub const Blocks = struct {
                 // Observe this function's precise terminal state before
                 // invalidating the block. A handoff can settle the ordinary
                 // walk but cannot discharge a strict local leaf.
-                const discharged = settled and plan == .scalar_result and vb.current_sig != null and
-                    vb.local_owners.localsReleased(vb.current_sig.?.params.len, vb.current_sig.?.reg_ids.len);
+                const discharged = settled and plan == .scalar_result and self.targets.count() == 0 and
+                    vb.defined_labels.count() == 0 and self.integers.localExit(vb, plan.scalar_result);
                 invalidate(vb);
                 if (discharged) return .locally_released;
                 return if (settled) .settled else .needs;
