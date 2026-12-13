@@ -171,3 +171,46 @@ test {
     _ = @import("verifier/ownership_ledger.zig");
     _ = @import("verifier/text_effects.zig");
 }
+
+test "text dispatch: ordinary block reads and writes reach checked executable steps" {
+    const std = @import("std");
+    const a = std.testing.allocator;
+    const source =
+        \\@export route_by_blocks(fill: u8) -> u64:
+        \\    first = alloc 8
+        \\    second = alloc 8
+        \\    count = 8
+        \\    memset first, fill, count
+        \\    memcpy second, first, 8
+        \\    memmove first, second, count
+        \\    amount = load first+0 as u64
+        \\    !second
+        \\    !first
+        \\    return amount
+    ;
+    const expected = [_]@import("common/instruction.zig").InstKind{ .memset, .memcpy, .memmove };
+    for ([_]usize{ 1, 2 }) |jobs| {
+        var flat = try @import("flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        const result = try @import("verifier/free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+        var owned = switch (result) {
+            .ok => |ok| ok,
+            .trap => return error.TestUnexpectedResult,
+        };
+        defer owned.deinit(a);
+        var count: usize = 0;
+        for (owned.annotated) |item| {
+            switch (item.base.kind) {
+                .memcpy, .memmove, .memset => {
+                    try std.testing.expect(count < expected.len);
+                    try std.testing.expectEqual(expected[count], item.base.kind);
+                    try std.testing.expectEqual(1, item.gas_step_cost);
+                    try std.testing.expectEqual(0, item.delta.changes.len);
+                    count += 1;
+                },
+                else => {},
+            }
+        }
+        try std.testing.expectEqual(expected.len, count);
+    }
+}

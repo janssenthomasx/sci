@@ -118,12 +118,38 @@ pub fn armStore(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifi
     return null;
 }
 
+/// Validate the localized operand shape before the existing address arms
+/// use it. The flattener represents a register count and fill value as
+/// .reg, just like the two addresses. Check all scalar reads before any
+/// write-side loan upgrade. This is not a proof of the dynamic byte range.
+fn checkTextBlockInputs(vb: *const VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) ?VerifyBodyResult {
+    if (!vb.isOrdinaryTextBody()) return null;
+    const addresses: usize = if (item.kind == .memset) 1 else 2;
+    for (item.operands[0..addresses], 0..) |op, i| {
+        if (op != .reg or op.reg >= vb.state.len) {
+            return trapReport(.forbidden_syntax, item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[i], null, null, "block operation requires a resolved address register", null);
+        }
+    }
+    for (item.operands[addresses..3], addresses..) |op, i| {
+        switch (op) {
+            .reg => |id| {
+                if (id >= vb.state.len) return trapReport(.unknown_register, item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[i], null, null, "block input is not a local register", null);
+                if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[i], id, vb.state, vb.flags)) |tr| return tr;
+            },
+            .imm_int, .imm_u64, .imm_i64 => {},
+            else => return trapReport(.forbidden_syntax, item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[i], null, null, "block input requires an integer or a register", null),
+        }
+    }
+    return null;
+}
+
 /// Bulk byte copy `memcpy <dst>, <src>, <n>`: writes n bytes through dst
 /// and reads n bytes through src. No ownership moves (both are pointers,
 /// the byte count is a scalar). Verifier effect mirrors a store into dst
 /// plus a read of src, including the locked_read -> locked_mut upgrade
 /// that store performs on a borrow-view destination.
 pub fn armMemcpy(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
+    if (checkTextBlockInputs(vb, item, classified)) |tr| return tr;
     if (writeCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags, vb.origins, vb.locks)) |tr| return tr;
     if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[1], item.operands[1].reg, vb.state, vb.flags)) |tr| return tr;
     const dst_idx: usize = @intCast(item.operands[0].reg);
@@ -143,6 +169,7 @@ pub fn armMemcpy(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
 /// that store performs on a borrow-view destination; a register-held val is
 /// read-checked like store's value operand.
 pub fn armMemset(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
+    if (checkTextBlockInputs(vb, item, classified)) |tr| return tr;
     if (writeCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags, vb.origins, vb.locks)) |tr| return tr;
     const dst_idx: usize = @intCast(item.operands[0].reg);
     if ((vb.state[dst_idx] & maskOf(.borrow_view)) != 0) {

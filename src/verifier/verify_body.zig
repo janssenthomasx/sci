@@ -17,7 +17,8 @@ const computeFunctionConsumedRegs = @import("snapshot_merge_state_in_scope.zig")
 const diffState = @import("clear_borrow_ctx.zig").diffState;
 const freeAnnotated = @import("clear_borrow_ctx.zig").freeAnnotated;
 const isDecl = @import("const_trap.zig").isDecl;
-const isExecKind = @import("const_trap.zig").isExecKind;
+const legacyIsExecKind = @import("const_trap.zig").isExecKind;
+const text_effects = @import("text_effects.zig");
 const localizeInstructionRegs = @import("sax_trap_report.zig").localizeInstructionRegs;
 const maskOf = @import("reg_state_change.zig").maskOf;
 const regFlagEphemeralScalar = @import("reg_state_change.zig").regFlagEphemeralScalar;
@@ -469,7 +470,10 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
     var item = raw_item;
     const classified = vb.classified_lines[inst_idx];
 
-    if (isDecl(item.kind)) {
+    const site = if (vb.metadata.text_borrow_params) text_effects.site(item.kind) else null;
+    const declaration = if (site) |s| s == .declaration else isDecl(item.kind);
+    const label = if (site) |s| s == .label else item.kind == .label;
+    if (declaration) {
         if (vb.body_seen and !vb.terminated and vb.current_function_text != null) {
             // ROUTE-B (S4 trap 1014): see trailingLoopExitUnreachable.
             // `inst_idx -| 1` is the just-finished function's last
@@ -658,12 +662,12 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
         return null;
     }
 
-    if (vb.fatal_terminated and item.kind != .label) {
+    if (vb.fatal_terminated and !label) {
         return null;
     }
 
     if (vb.terminated) {
-        if (!isDecl(item.kind) and item.kind != .label) {
+        if (!label) {
             return trapReport(.fallthrough_forbidden, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "basic blocks must end with jmp, br, br_null, or return", "insert an explicit terminator before the next declaration");
         }
         vb.terminated = false;
@@ -676,7 +680,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
         }
     }
 
-    if (item.kind == .label) {
+    if (label) {
         vb.last_seen_label = item.operands[1].label;
         vb.heap_sites.boundary = inst_idx;
         if (vb.defined_labels.contains(item.operands[1].label)) {
@@ -706,7 +710,10 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
         return null;
     }
 
-    if (!isExecKind(item.kind)) {
+    // Only normal and exported text bodies use the closed partition.
+    // Other verification modes keep their existing independent contract.
+    const executable = if (vb.isOrdinaryTextBody()) site == .execute else legacyIsExecKind(item.kind);
+    if (!executable) {
         try vb.annotated.append(.{
             .base = item,
             .delta = .{ .changes = &.{} },
@@ -858,7 +865,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
     try vb.annotated.append(.{
         .base = item,
         .delta = delta,
-        .gas_step_cost = if (isExecKind(item.kind)) 1 else 0,
+        .gas_step_cost = 1,
     });
     return null;
 }

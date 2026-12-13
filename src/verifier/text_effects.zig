@@ -1,6 +1,7 @@
 //! Internal inventory for ordinary text. One rule per flattened instruction;
 //! a rule can require additional proof. Classification is not a verdict.
-//! Stage 1 only: the live verifier and generators do not consume this yet.
+//! Ordinary text uses the dispatch partition below. The ledger projection
+//! still requires further proofs and is not a generator input.
 const std = @import("std");
 const isa = @import("../common/instruction.zig");
 const sig = @import("../common/signature.zig");
@@ -67,6 +68,22 @@ pub fn rule(kind: isa.InstKind) Rule {
         .return_ => .normal_exit,
         .panic, .panic_msg => .abnormal_exit,
         .raw_cast, .assume_safe, .assume_borrow, .native, .va_start, .va_arg, .va_end => .unsupported_boundary,
+    };
+}
+
+pub const Site = enum { declaration, label, execute };
+
+/// Ordinary text body dispatch and instruction accounting share this
+/// partition. An unsupported *ledger* boundary is still executable: it
+/// must reach its own verifier arm, never a successful empty annotation.
+pub fn site(kind: isa.InstKind) Site {
+    return switch (rule(kind)) {
+        .function, .foreign_declaration, .other_declaration => .declaration,
+        .join => .label,
+        .acquire, .frame, .read, .write, .take, .read_write, .no_resource => .execute,
+        .lend, .handoff, .into_container, .end_or_release, .copy_or_move => .execute,
+        .operation, .projection, .jump, .branch, .call, .indirect_call => .execute,
+        .success_or_early_exit, .normal_exit, .abnormal_exit, .unsupported_boundary => .execute,
     };
 }
 
@@ -220,10 +237,19 @@ test "text inventory: text forms cover the ISA with one explicit early-exit alia
             try testing.expectEqual(isa.InstKind.early_return, kind);
         } else try testing.expectEqualStrings(@tagName(form), @tagName(kind));
     }
+    var declarations: usize = 0;
+    var executable: usize = 0;
     for (kinds) |kind| {
+        switch (site(kind)) {
+            .declaration => declarations += 1,
+            .label => try testing.expectEqual(isa.InstKind.label, kind),
+            .execute => executable += 1,
+        }
         try testing.expectEqual(kind != .try_, seen[@backingInt(kind)]);
         try testing.expectEqual(kind == .fence, rule(kind) == .no_resource);
     }
+    try testing.expectEqual(std.meta.tags(sig.FunctionKind).len, declarations);
+    try testing.expectEqual(kinds.len, executable + declarations + 1);
     try testing.expectEqual(rule(.early_return), rule(.try_));
     try testing.expectEqual(Rule.success_or_early_exit, rule(.early_return));
     try testing.expectEqual(Rule.normal_exit, rule(.return_));
