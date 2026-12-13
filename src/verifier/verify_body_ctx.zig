@@ -15,6 +15,7 @@ const VerifierBufferPool = @import("clear_borrow_ctx.zig").VerifierBufferPool;
 pub const VerifyBodyCtx = struct {
     // Only the currently verified region, never a whole-body approval.
     local_owners: @import("ownership_ledger.zig").Ledger,
+    checked_store: ?@import("text_effects.zig").CheckedStore = null,
     snapshot_scratch: []u16,
     sig_index: usize,
     state: []u16,

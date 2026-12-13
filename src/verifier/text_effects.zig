@@ -169,7 +169,7 @@ fn place(operand: isa.Operand) !ledger.Place {
 pub fn localAction(
     state: *const ledger.Ledger,
     item: *const isa.Instruction,
-    scope: ?u32,
+    evidence: LocalEvidence,
 ) !?ledger.Action {
     const ops = item.operands;
     switch (rule(item.kind)) {
@@ -184,7 +184,7 @@ pub fn localAction(
                 .from = current.ref,
                 .to = try place(ops[0]),
                 .access = access,
-                .scope = scope orelse return error.MissingScope,
+                .scope = evidence.scope orelse return error.MissingScope,
             } };
         },
         .copy_or_move => {
@@ -203,7 +203,12 @@ pub fn localAction(
         },
         .frame, .projection => return error.NeedsAliasProof,
         .read, .write, .read_write, .take => return error.NeedsAccessProof,
-        .handoff, .into_container => return error.NeedsReceiver,
+        .handoff => return error.NeedsReceiver,
+        .into_container => {
+            const pair = evidence.previous_store orelse return error.NeedsReceiver;
+            if (!pair.matches(item)) return error.NeedsReceiver;
+            return .{ .handoff = .{ .from = pair.from, .recipient = .{ .container = pair.into } } };
+        },
         .function, .call, .indirect_call => return error.NeedsContract,
         .jump, .branch, .join, .normal_exit, .success_or_early_exit => return error.NeedsSuccessors,
         .abnormal_exit, .foreign_declaration, .other_declaration, .unsupported_boundary => return error.UnsupportedBoundary,
@@ -213,16 +218,43 @@ pub fn localAction(
 const regs = @import("reg_state_change.zig");
 const maskOf = regs.maskOf;
 
+/// One typed pointer store already checked by the ordinary address and
+/// value arms. The witness is consumed by the very next instruction.
+/// This records a register-level relation, not a heap layout or drop plan.
+pub const CheckedStore = struct {
+    into: ledger.Ref,
+    from: ledger.Ref,
+
+    pub fn capture(state: *const ledger.Ledger, item: *const isa.Instruction, value: u32, flags: []const u8) ?CheckedStore {
+        const ops = item.operands;
+        if (item.kind != .store or ops[0] != .reg or ops[2] != .text or ops[3] != .ty or
+            sig.primTypeFromTag(ops[3].ty) != .ptr) return null;
+        const dest = ops[0].reg;
+        if (dest >= flags.len or value >= flags.len or flags[dest] != 0 or flags[value] != 0) return null;
+        const parent = state.localHeap(dest) orelse return null;
+        const child = state.localHeap(value) orelse return null;
+        if (parent == child) return null;
+        return .{ .into = state.current(dest).?.ref, .from = state.current(value).?.ref };
+    }
+
+    fn matches(self: CheckedStore, item: *const isa.Instruction) bool {
+        const ops = item.operands;
+        return item.kind == .transfer and ops[0] == .reg and ops[1] == .reg and
+            ops[0].reg == self.into.place and ops[1].reg == self.from.place;
+    }
+};
+
 /// The typed arm maintains these slices in place. Check them both before
 /// and after the instruction: a second reader changes only a count, so a
 /// mask delta alone does not suffice. A scope is a resolved declaration
 /// in this verification session, not a line or an allocation identifier.
-pub const LoanEvidence = struct {
+pub const LocalEvidence = struct {
+    previous_store: ?CheckedStore = null,
     scope: ?u32 = null,
     origins: []const ?u32 = &.{},
     locks: []const u16 = &.{},
 
-    fn checkRoot(self: LoanEvidence, masks: []const u16, at: u32, count: u32, mode: ?ledger.Access) !void {
+    fn checkRoot(self: LocalEvidence, masks: []const u16, at: u32, count: u32, mode: ?ledger.Access) !void {
         if (at >= masks.len or at >= self.origins.len or at >= self.locks.len) return error.MissingPlace;
         if (self.origins[at] != null or self.locks[at] != count) return error.MissingEvidence;
         const mask = masks[at] & ~maskOf(.immutable);
@@ -235,14 +267,14 @@ pub const LoanEvidence = struct {
         } else if (mask != maskOf(.locked_read) or mode == .exclusive) return error.MissingEvidence;
     }
 
-    fn checkView(self: LoanEvidence, masks: []const u16, at: u32, parent: ?u32) !void {
+    fn checkView(self: LocalEvidence, masks: []const u16, at: u32, parent: ?u32) !void {
         if (at >= masks.len or at >= self.origins.len or at >= self.locks.len) return error.MissingPlace;
         if (self.origins[at] != parent or self.locks[at] != 0) return error.MissingEvidence;
         const required = if (parent == null) 0 else maskOf(.active) | maskOf(.borrow_view);
         if (masks[at] != required) return error.MissingEvidence;
     }
 
-    fn ended(self: LoanEvidence, state: *const ledger.Ledger, after: []const u16, ref: ledger.Ref) !void {
+    fn ended(self: LocalEvidence, state: *const ledger.Ledger, after: []const u16, ref: ledger.Ref) !void {
         const root = try state.directParent(ref, self.scope);
         const prior = try state.directCount(root);
         try self.checkView(after, ref.place, null);
@@ -272,7 +304,7 @@ pub const LocalPlan = union(enum) {
     /// Commit a local transition only if the completed, typed register
     /// update agrees at both ends. On disagreement there is no annotation,
     /// ledger fallback, or continuation to another instruction.
-    pub fn commit(self: LocalPlan, evidence: LoanEvidence, state: *ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
+    pub fn commit(self: LocalPlan, evidence: LocalEvidence, state: *ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
         switch (self) {
             .no_resource => if (changes.len != 0) return error.UnexpectedChange,
             .action => |a| {
@@ -291,7 +323,16 @@ pub const LocalPlan = union(enum) {
                         try evidence.checkView(after, op.to, op.from.place);
                     },
                     .end => |ref| try evidence.ended(state, after, ref),
-                    .handoff => return error.MissingProof,
+                    .handoff => |op| {
+                        const to = op.recipient orelse return error.MissingProof;
+                        if (to != .container) return error.MissingProof;
+                        const pair = evidence.previous_store orelse return error.MissingProof;
+                        if (!pair.into.same(to.container) or !pair.from.same(op.from)) return error.StaleBinding;
+                        const dest = to.container.place;
+                        if (dest >= after.len or after[dest] != (maskOf(.active) | maskOf(.owns_children)))
+                            return error.MissingDestination;
+                        try expectConsumed(after, op.from.place);
+                    },
                 }
                 _ = try state.apply(a);
             },
@@ -316,7 +357,7 @@ pub const LocalPlan = union(enum) {
     }
 };
 
-pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, before: []const u16, flags: []const u8, evidence: LoanEvidence) !LocalPlan {
+pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, before: []const u16, flags: []const u8, evidence: LocalEvidence) !LocalPlan {
     const why = rule(item.kind);
     switch (why) {
         .no_resource, .acquire => {},
@@ -359,6 +400,13 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
             // The existing immutable assignment is a copy, not a move.
             if (regs.isImmutableConst(before, flags, op.reg)) return .{ .needs = why };
         },
+        .into_container => {
+            // No matching store means this transfer is still outside the
+            // proved set. A matching pair MUST pass both generation checks
+            // at commit; never retry it as an unresolved handoff.
+            const pair = evidence.previous_store orelse return .{ .needs = why };
+            if (!pair.matches(item)) return .{ .needs = why };
+        },
         .call, .indirect_call => return .{ .boundary = why },
         .unsupported_boundary => switch (item.kind) {
             .native, .assume_safe, .assume_borrow => return .{ .boundary = why },
@@ -366,7 +414,7 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
         },
         else => return .{ .needs = why },
     }
-    const action = try localAction(state, item, evidence.scope);
+    const action = try localAction(state, item, evidence);
     if (action) |a| return .{ .action = a };
     if (why != .no_resource) return error.MissingProof;
     return .no_resource;
@@ -516,7 +564,7 @@ test "text inventory: ordinary flattened local actions select exactly one ledger
             const parsed = text.classifyLine(item.raw_text);
             const line = try classifyLine(parsed.kind, parsed.inst_form);
             try testing.expectEqual(item.kind, line.emitted);
-            const result = localAction(&state, item, 1);
+            const result = localAction(&state, item, .{ .scope = 1 });
             switch (expected) {
                 .declaration => try testing.expectError(error.NeedsContract, result),
                 .access => try testing.expectError(error.NeedsAccessProof, result),
@@ -548,7 +596,7 @@ test "text dispatch: typed local loans carry one duty across sibling and exclusi
     const id = state.localHeap(0).?;
     var origins = [_]?u32{ null, 0, null };
     var locks = [_]u16{ 1, 0, 0 };
-    const evidence = LoanEvidence{ .scope = 31, .origins = &origins, .locks = &locks };
+    const evidence = LocalEvidence{ .scope = 31, .origins = &origins, .locks = &locks };
     const first = LocalPlan{ .action = .{ .lend = .{ .from = root, .to = 1, .access = .shared, .scope = 31 } } };
     const second = LocalPlan{ .action = .{ .lend = .{ .from = root, .to = 2, .access = .shared, .scope = 31 } } };
     var different = evidence;
@@ -591,4 +639,56 @@ test "text dispatch: typed local loans carry one duty across sibling and exclusi
     try testing.expectEqual(1, state.outstanding());
     _ = try state.apply(.{ .release = root });
     try state.checkExit();
+}
+
+test "text dispatch: only a matching checked store plans a container receipt" {
+    const source =
+        \\@export route_by_transfer(weight: u64) -> ^ptr:
+        \\    box = alloc 8
+        \\    item = alloc 8
+        \\    store item+0, weight as u64
+        \\    ticket = &item
+        \\    measured = load ticket+0 as u64
+        \\    !ticket
+        \\    !measured
+        \\    store box+0, item as ptr
+        \\    transfer box, item
+        \\    return box
+    ;
+    var flat = try @import("../flattener.zig").flatten(testing.allocator, source);
+    defer flat.deinit(testing.allocator);
+    try testing.expectEqual(11, flat.instructions.len);
+    const store = &flat.instructions[8];
+    const transfer = &flat.instructions[9];
+    const box = try place(flat.instructions[1].operands[0]);
+    const item = try place(flat.instructions[2].operands[0]);
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    _ = try state.apply(.{ .acquire = .{ .at = box, .origin = .heap } });
+    _ = try state.apply(.{ .acquire = .{ .at = item, .origin = .heap } });
+    const end = @as(usize, @max(box, item)) + 1;
+    const masks = try testing.allocator.alloc(u16, end);
+    defer testing.allocator.free(masks);
+    const flags = try testing.allocator.alloc(u8, end);
+    defer testing.allocator.free(flags);
+    @memset(flags, 0);
+    @memset(masks, 0);
+    masks[item] = maskOf(.active);
+    masks[box] = maskOf(.active);
+    const known = CheckedStore.capture(&state, store, item, flags) orelse return error.TestUnexpectedResult;
+    const evidence = LocalEvidence{ .previous_store = known };
+    const absent = try planLocal(&state, transfer, masks, flags, .{});
+    try testing.expect(absent == .needs and absent.needs == .into_container);
+    const plan = try planLocal(&state, transfer, masks, flags, evidence);
+    try testing.expect(plan == .action and plan.action == .handoff);
+    masks[item] = maskOf(.consumed);
+    try testing.expectError(error.MissingDestination, plan.commit(evidence, &state, masks, &.{}));
+    try testing.expectEqual(2, state.outstanding());
+    masks[box] |= maskOf(.owns_children);
+    try testing.expectError(error.MissingProof, plan.commit(.{}, &state, masks, &.{}));
+    try testing.expectEqual(2, state.outstanding());
+    try plan.commit(evidence, &state, masks, &.{});
+    try testing.expect(state.receivedAt(box) and state.current(item) == null);
+    try testing.expectEqual(1, state.outstanding());
 }

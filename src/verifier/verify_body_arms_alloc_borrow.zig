@@ -112,6 +112,9 @@ pub fn armStore(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifi
         if (vb.current_scope) |scope| {
             if (resolveScopedRegId(&scope, &vb.metadata.symbols, item.operands[2].text)) |value_id| {
                 if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, item.operands[2].text, value_id, vb.state, vb.flags)) |tr| return tr;
+                if (vb.isOrdinaryTextBody()) {
+                    vb.checked_store = @import("text_effects.zig").CheckedStore.capture(&vb.local_owners, &item, value_id, vb.flags);
+                }
             }
         }
     }
@@ -396,6 +399,8 @@ pub fn armTransfer(vb: *VerifyBodyCtx, item: inst.Instruction, classified: class
     // the function-exit leak check is satisfied without an
     // opaque emitter-side marker.
     if (consumeSourceValue(vb, item, classified.parts[1], item.operands[1].reg, .explicit)) |tr| return tr;
+    // Separate from the local ledger's exact receiver, retain the
+    // existing register annotation for downstream consumers.
     // Record the obligation on the container with a single
     // `owns_children` bit. This is deliberately a boolean, not a
     // count: deep-drop pairing is NOT implemented and is not

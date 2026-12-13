@@ -470,6 +470,10 @@ test "text try: collect ordinary return state before a new block, not twice at t
 
 fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usize) !?VerifyBodyResult {
     var item = raw_item;
+    // Single-use adjacency evidence, even across skipped or non-body
+    // instructions. No stale store can follow a label or declaration.
+    const previous_store = vb.checked_store;
+    vb.checked_store = null;
     const classified = vb.classified_lines[inst_idx];
 
     const site = if (vb.metadata.text_borrow_params) text_effects.site(item.kind) else null;
@@ -734,7 +738,8 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
     const snapshot_before = vb.snapshot_scratch[0..vb.state.len];
     @memcpy(snapshot_before, vb.state);
 
-    const evidence = text_effects.LoanEvidence{
+    const evidence = text_effects.LocalEvidence{
+        .previous_store = previous_store,
         .scope = if (vb.current_sig) |*decl| decl.id else null,
         .origins = vb.origins,
         .locks = vb.locks,

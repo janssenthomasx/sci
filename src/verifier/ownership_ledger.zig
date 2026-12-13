@@ -9,7 +9,10 @@ pub const ResourceId = enum(u64) { _ };
 const Generation = enum(u64) { _ };
 const LoanId = enum(u64) { _ };
 pub const Origin = enum { heap, owned_parameter };
-pub const Recipient = enum { caller, callee, container };
+// Check a particular binding at handoff. Store the resource, never its
+// current place: responsibility follows a subsequent move of the receiver.
+pub const Recipient = union(enum) { caller, callee, container: Ref };
+pub const RecordedRecipient = union(enum) { caller, callee, container: ResourceId };
 pub const Access = enum { shared, exclusive };
 
 /// One stable issuer per verification domain, shared by every fork, never
@@ -34,7 +37,7 @@ pub const Ref = struct {
     place: Place,
     generation: Generation,
 
-    fn same(self: Ref, rhs: Ref) bool {
+    pub fn same(self: Ref, rhs: Ref) bool {
         return self.domain == rhs.domain and self.place == rhs.place and self.generation == rhs.generation;
     }
 };
@@ -44,13 +47,14 @@ pub const Duty = union(enum) {
     // A local projection ended without a receiver proof. This is an
     // outstanding obligation, not a release or a verified handoff.
     pending: Ref,
-    handed: Recipient,
+    handed: RecordedRecipient,
     released,
 };
 
 const Resource = struct {
     origin: Origin,
     duty: Duty,
+    received: bool = false,
     loans: u32 = 0,
     exclusive: bool = false,
     // Distinguish two equally sized sets of outstanding loans conservatively.
@@ -130,6 +134,12 @@ pub const Ledger = struct {
         const r = self.resources.get(b.root) orelse return null;
         if (r.origin != .heap or r.duty != .local or !r.duty.local.same(b.ref)) return null;
         return b.root;
+    }
+
+    /// The external owns_children bit alone is not a receipt.
+    pub fn receivedAt(self: *const Ledger, at: Place) bool {
+        const id = self.localHeap(at) orelse return false;
+        return self.resources.get(id).?.received;
     }
 
     /// Read facts for a direct heap-root view. Merely having the same
@@ -220,7 +230,22 @@ pub const Ledger = struct {
             },
             .handoff => |h| {
                 const to = h.recipient orelse return error.MissingRecipient;
-                try self.settle(h.from, .{ .handed = to });
+                const recorded: RecordedRecipient = switch (to) {
+                    .caller => .caller,
+                    .callee => .callee,
+                    .container => |receiver| blk: {
+                        const target = try self.owner(receiver);
+                        if (target == try self.owner(h.from)) return error.SameResource;
+                        break :blk .{ .container = target };
+                    },
+                };
+                try self.settle(h.from, .{ .handed = recorded });
+                if (recorded == .container) {
+                    self.resources.getPtr(recorded.container).?.received = true;
+                    // This proves a direct recipient, not a recursive drop
+                    // or a join with a potentially different set of children.
+                    self.incomplete = true;
+                }
             },
             .release => |ref| try self.settle(ref, .released),
             .lend => |l| {
@@ -408,7 +433,7 @@ test "text ledger: U2 receiver proof precedes a whole move and handoff is not re
     _ = try state.apply(.{ .handoff = .{ .from = next, .recipient = .caller } });
     const r = state.resources.get(id).?;
     try testing.expectEqual(Origin.owned_parameter, r.origin);
-    try testing.expectEqual(Recipient.caller, r.duty.handed);
+    try testing.expect(r.duty.handed == .caller);
     try state.checkExit();
 }
 
@@ -565,4 +590,38 @@ test "text ledger: an unproved recipient cannot settle a reusable place" {
     try testing.expect(first != state.localHeap(1).?);
     try testing.expectError(error.StaleBinding, state.owner(original));
     try testing.expectError(error.UnsettledDuty, branch.checkExit());
+}
+
+test "text ledger: an exact receiving owner keeps a duty through a local move" {
+    var session: Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const box = try acquire(&state, 0);
+    const item = try acquire(&state, 1);
+    const parent_id = state.localHeap(0).?;
+    const item_id = state.localHeap(1).?;
+    const plan = Action{ .handoff = .{ .from = item, .recipient = .{ .container = box } } };
+    const ticket = try readView(&state, box, 2);
+    try testing.expectError(error.BorrowConflict, state.apply(plan));
+    try testing.expect(!state.receivedAt(0));
+    try testing.expectEqual(item_id, state.localHeap(1).?);
+    _ = try state.apply(.{ .end = ticket });
+    var other = try state.fork();
+    defer other.deinit();
+    _ = try other.apply(.{ .move = .{ .from = box, .to = 3 } });
+    _ = try acquire(&other, 0);
+    try testing.expectError(error.StaleBinding, other.apply(plan));
+    try testing.expect(!other.receivedAt(0) and !other.receivedAt(3));
+    try testing.expectEqual(item_id, other.localHeap(1).?);
+
+    _ = try state.apply(plan);
+    try testing.expect(state.current(1) == null and state.receivedAt(0));
+    try testing.expectEqual(parent_id, state.resources.get(item_id).?.duty.handed.container);
+    try testing.expectEqual(1, state.outstanding());
+    const next = (try state.apply(.{ .move = .{ .from = box, .to = 3 } })).?;
+    try testing.expect(!state.receivedAt(0) and state.receivedAt(3));
+    try testing.expectEqual(parent_id, state.localHeap(3).?);
+    try testing.expectError(error.UnsettledDuty, state.checkExit());
+    _ = try state.apply(.{ .handoff = .{ .from = next, .recipient = .caller } });
+    try testing.expectError(error.MissingEvidence, state.checkExit());
 }
