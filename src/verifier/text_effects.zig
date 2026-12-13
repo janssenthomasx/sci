@@ -344,18 +344,32 @@ pub const Receivers = struct {
 /// are fresh, distinct and local to the checked scalar-input declaration.
 pub const ScalarPair = struct {
     scope: u32,
+    input: u32,
+    target: ledger.Formal,
     source: u32,
     payload: u32,
 
-    pub fn capture(caller: *const sig.FunctionSig, input: u32, checked: *const Receivers, callee: *const sig.FunctionSig, source: u32, payload: u32) ?ScalarPair {
+    pub fn direct(parsed: *const @import("../referee/call.zig").ParsedCall) bool {
+        return !parsed.is_indirect and parsed.args.len == 1 and parsed.args[0].prefix == .by_value and
+            !std.mem.startsWith(u8, parsed.callee, "sys_") and @import("sax_trap_report.zig").builtinArgSpec(parsed.callee) == null;
+    }
+
+    // Structural expectation only. It cannot substitute for the separate
+    // receiver proof checked at the actual call site below.
+    fn contract(caller: *const sig.FunctionSig, input: u32, callee: *const sig.FunctionSig, source: u32, payload: u32) ?ScalarPair {
         if (caller.id == callee.id or !caller.return_fallible or source == payload) return null;
         if ((caller.return_cap orelse .by_value) != .by_value or caller.return_nominal != null or caller.return_ty != callee.return_ty) return null;
         if (input >= caller.params.len or input >= caller.param_ids.len or input >= caller.reg_ids.len) return null;
         if (caller.param_ids[input] != caller.reg_ids[input] or parameter(caller.params[input]) != .scalar or caller.params[input].ty != callee.return_ty) return null;
         for ([_]u32{ source, payload }) |id| if (id < caller.params.len or id >= caller.reg_ids.len) return null;
+        return .{ .scope = caller.id, .input = input, .target = Receivers.scalar(callee) orelse return null, .source = source, .payload = payload };
+    }
+
+    pub fn capture(caller: *const sig.FunctionSig, input: u32, checked: *const Receivers, callee: *const sig.FunctionSig, source: u32, payload: u32) ?ScalarPair {
+        const pair = contract(caller, input, callee, source, payload) orelse return null;
         const proof = (checked.entries.get(callee.name) orelse return null) orelse return null;
-        if (proof != .scalar or !std.meta.eql(proof.scalar, Receivers.scalar(callee) orelse return null)) return null;
-        return .{ .scope = caller.id, .source = source, .payload = payload };
+        if (proof != .scalar or !std.meta.eql(proof.scalar, pair.target)) return null;
+        return pair;
     }
 
     fn confirm(self: ScalarPair, unwrap: bool, scope: ?u32, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
@@ -871,6 +885,101 @@ pub const ExitPlan = struct {
     scope: Scope,
     fork: ?Fork = null,
     loop: ?Linear = null,
+    leaf: ?struct { target: ledger.Formal, requested: bool = false } = null,
+    adjacent: ?struct { pair: ScalarPair, call: *const isa.Instruction, unwrap: *const isa.Instruction } = null,
+
+    fn returnedSymbol(metadata: *const regs.CollectResult, last: *const isa.Instruction) ?u32 {
+        if (last.kind != .return_) return null;
+        for (last.operands[1..]) |op| if (op != .none) return null;
+        return switch (last.operands[0]) {
+            .reg => |id| id,
+            .text => |name| metadata.symbols.findId(name),
+            else => null,
+        };
+    }
+
+    // One direct call and an adjacent question. Fresh heap temporaries
+    // must be explicitly acquired and released entirely on their side of
+    // the question. This selects a domain; no proof comes from parsing.
+    fn fallibleDomain(metadata: *const regs.CollectResult, scope: Scope) !?ExitPlan {
+        const decl = scope.decl;
+        if (decl.params.len != 1 or decl.param_ids.len != 1 or decl.reg_ids.len == 0 or
+            IntegerBinding.width(decl.return_ty) == null) return null;
+        const body = scope.input[1..];
+        const result = returnedSymbol(metadata, &body[body.len - 1]) orelse return null;
+        var goal = ExitPlan{ .scope = scope };
+        if (body.len == 1) {
+            const target = Receivers.scalar(decl) orelse return null;
+            if (decl.reg_ids.len != 1 or result != target.symbol) return null;
+            goal.leaf = .{ .target = target };
+            return goal;
+        }
+        const allocator = metadata.sigs.allocator;
+        const parser = @import("sax_trap_report.zig");
+        var slot: usize = 1;
+        var at: usize = 0;
+        while (at < body.len - 1) {
+            if (at + 1 >= body.len - 1 or slot >= decl.reg_ids.len) return null;
+            const first = &body[at];
+            const next = &body[at + 1];
+            const sym = decl.reg_ids[slot];
+            if (heap(first, sym) and drops(next, sym)) {
+                at += 2;
+                slot += 1;
+                continue;
+            }
+            if (goal.adjacent != null or first.kind != .call or rule(next.kind) != .success_or_early_exit or
+                slot + 1 >= decl.reg_ids.len or first.operands[0] != .reg or first.operands[0].reg != sym or
+                first.operands[1] != .text or first.operands[2] != .none or first.operands[3] != .none or
+                next.operands[0] != .reg or next.operands[0].reg != decl.reg_ids[slot + 1] or
+                next.operands[1] != .reg or next.operands[1].reg != sym or
+                next.operands[2] != .none or next.operands[3] != .none or result != next.operands[0].reg) return null;
+            var parsed = parser.parseInstructionCallForVerifier(allocator, &metadata.symbols, first.*) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                return null;
+            };
+            defer parsed.deinit(allocator);
+            if (!ScalarPair.direct(&parsed) or !regs.isIdentLike(parsed.args[0].text) or
+                metadata.symbols.findId(parsed.args[0].text) != decl.param_ids[0] or
+                metadata.symbols.findId(parsed.dest orelse return null) != sym) return null;
+            const index = metadata.sig_index_by_name.get(parsed.callee) orelse return null;
+            if (index >= metadata.sigs.items.len) return null;
+            const pair = ScalarPair.contract(decl, 0, &metadata.sigs.items[index], @intCast(slot), @intCast(slot + 1)) orelse return null;
+            goal.adjacent = .{ .pair = pair, .call = first, .unwrap = next };
+            at += 2;
+            slot += 2;
+        }
+        if (slot != decl.reg_ids.len or goal.adjacent == null) return null;
+        return goal;
+    }
+
+    /// Bind the expected leaf by its actual declaration and sole formal
+    /// regardless of declaration order. No lone fallible declaration is
+    /// promoted. Receiver preflight and final body verification still run.
+    pub fn linkQuestions(plans: []ExitPlan) bool {
+        for (plans) |*plan| if (plan.adjacent) |call| {
+            const target = call.pair.target;
+            if (target.declaration >= plans.len) return false;
+            const leaf = if (plans[target.declaration].leaf) |*v| v else return false;
+            if (!std.meta.eql(leaf.target, target)) return false;
+            leaf.requested = true;
+        };
+        for (plans) |*plan| if (plan.leaf) |leaf| {
+            if (!leaf.requested) return false;
+        };
+        return true;
+    }
+
+    /// Check both the separately verified local receiver and the actual
+    /// transferred final annotations. Never dereference an old signature
+    /// address after passing ownership of the declaration array.
+    pub fn checkLeaf(self: *const ExitPlan, checked: ?*const Receivers, decl: *const sig.FunctionSig, body: []const regs.AnnotatedInstruction) bool {
+        const leaf = self.leaf orelse return true;
+        const table = checked orelse return false;
+        const proof = (table.entries.get(decl.name) orelse return false) orelse return false;
+        return leaf.requested and proof == .scalar and std.meta.eql(leaf.target, proof.scalar) and
+            std.meta.eql(leaf.target, Receivers.scalar(decl) orelse return false) and Receivers.scalarResult(body);
+    }
 
     /// Same structural recognizer as the induction walk. Restrict its
     /// strict domain to a single carried local, two typed control inputs
@@ -893,13 +1002,7 @@ pub const ExitPlan = struct {
         const release = &body[body.len - 2];
         const terminal = &body[body.len - 1];
         if (!drops(release, owner)) return null;
-        for (terminal.operands[1..]) |op| if (op != .none) return null;
-        const result = switch (terminal.operands[0]) {
-            .reg => |id| id,
-            .text => |name| metadata.symbols.findId(name) orelse return null,
-            else => return null,
-        };
-        if (result != decl.param_ids[2]) return null;
+        if (returnedSymbol(metadata, terminal) != decl.param_ids[2]) return null;
         // This is only an admission filter. controlType, the zero-delta
         // contract and the existing local transitions still run in full.
         var next: usize = decl.params.len + 1;
@@ -961,6 +1064,7 @@ pub const ExitPlan = struct {
         if (input.len < 2 or (decl.kind != .normal and decl.kind != .exported) or decl.is_variadic or
             decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return null;
         const scope = Scope{ .issuer = metadata, .input = input, .decl = decl };
+        if (decl.return_fallible) return fallibleDomain(metadata, scope);
         var rest = input[1..];
         const entry = block(&rest) orelse return null;
         const last = &entry[entry.len - 1];
@@ -1011,7 +1115,9 @@ pub const ExitPlan = struct {
         return .{ .scope = scope, .fork = fork };
     }
 
+    const Phase = enum { call, early, success };
     const Event = union(enum) {
+        question: struct { phase: Phase, source: *const isa.Instruction },
         edge: struct { from: *const isa.Instruction, operand: usize, target: u32, predecessor: ?u32 = null },
         restored: struct { head: *const isa.Instruction, label: u32, predecessors: usize = 1 },
         terminal: *const isa.Instruction,
@@ -1021,6 +1127,15 @@ pub const ExitPlan = struct {
     /// blocks. A shared exit is reachable only after BOTH exact jumps,
     /// followed by a real restoration of their common incoming ledger.
     fn obligation(self: *const ExitPlan, cursor: usize) ?Event {
+        if (self.adjacent) |call_site| {
+            return switch (cursor) {
+                0 => .{ .question = .{ .phase = .call, .source = call_site.call } },
+                1 => .{ .question = .{ .phase = .early, .source = call_site.unwrap } },
+                2 => .{ .question = .{ .phase = .success, .source = call_site.unwrap } },
+                3 => .{ .terminal = &self.scope.input[self.scope.input.len - 1] },
+                else => null,
+            };
+        }
         if (self.loop) |shape| {
             const body = self.scope.input[1..];
             const br = &body[shape.branch];
@@ -1096,7 +1211,17 @@ pub const ExitCoverage = struct {
     receipts: [2]?Receipt = .{ null, null },
     invalid: bool = false,
 
-    const Witness = union(enum) { ordinary, opened: ledger.Trial, closed: ledger.ClosedTrial };
+    issued: ?PairProof = null,
+    early: ?PairProof = null,
+    success: ?PairProof = null,
+
+    const PairProof = struct { domain: *const ledger.Session, pair: ScalarPair };
+    const Witness = union(enum) {
+        ordinary,
+        opened: ledger.Trial,
+        closed: ledger.ClosedTrial,
+        checked: struct { phase: ExitPlan.Phase, proof: PairProof },
+    };
 
     fn observe(self: *ExitCoverage, scope: ExitPlan.Scope, actual: ExitPlan.Event, live: ?Origin) bool {
         return self.advance(scope, actual, live, .ordinary);
@@ -1107,6 +1232,28 @@ pub const ExitCoverage = struct {
         self.invalid = true;
         const expected = self.plan.obligation(self.cursor) orelse return false;
         if (!std.meta.eql(scope, self.plan.scope) or !std.meta.eql(actual, expected)) return false;
+        // A success delta can never stand in for the earlier exit. Each
+        // event is tied to the exact instruction, pair, issuer and domain.
+        if (actual == .question) {
+            const call_site = self.plan.adjacent orelse return false;
+            if (live != null or witness != .checked or actual.question.phase != witness.checked.phase) return false;
+            const proof = witness.checked.proof;
+            if (!std.meta.eql(call_site.pair, proof.pair)) return false;
+            switch (actual.question.phase) {
+                .call => self.issued = proof,
+                .early => {
+                    if (!std.meta.eql(self.issued orelse return false, proof)) return false;
+                    self.early = proof;
+                },
+                .success => {
+                    if (!std.meta.eql(self.early orelse return false, proof)) return false;
+                    self.success = proof;
+                },
+            }
+            self.cursor += 1;
+            self.invalid = false;
+            return true;
+        }
         // A trial is usable only at its own header. Both branch arms,
         // including an exit-first branch, must consume the SAME completed
         // invariant, not an observation that a label or a jump exists.
@@ -1140,7 +1287,7 @@ pub const ExitCoverage = struct {
                             if (!std.meta.eql(saved orelse return false, drop)) return false;
                         self.basis = value;
                     } else if (value.duties != .vacant) return false,
-                    .terminal => return false,
+                    .question, .terminal => return false,
                 }
             } else {
                 if (value.duties != .single) return false;
@@ -1218,6 +1365,38 @@ pub const ExitCoverage = struct {
         return if (value.current(state, decl.id)) value else null;
     }
 
+    // Verify the entire local partition at the actual accounting point.
+    // Only the prefix may be spent before the payload exists; a later
+    // cleanup cannot retroactively settle an early-return obligation.
+    fn pairState(vb: *const Context, pair: ScalarPair, payload: IntegerFacts.Expected) bool {
+        const state = &vb.local_owners;
+        const decl = &vb.current_sig.?;
+        if (decl.id != pair.scope or decl.reg_ids.len != vb.state.len or pair.input != 0 or pair.source >= vb.state.len or
+            pair.source == 0 or pair.payload >= vb.state.len or pair.payload != pair.source + 1) return false;
+        const limit = if (payload == .returned) vb.state.len else pair.source;
+        if (!state.resourcesReleased(1, limit) or !IntegerFacts.typed(vb, pair.input, .active)) return false;
+        for (1..vb.state.len) |index| {
+            const at: u32 = @intCast(index);
+            if (at == pair.source or at == pair.payload) {
+                if (state.bindings.contains(at) or !IntegerFacts.typed(vb, at, if (at == pair.source) .fallible else payload)) return false;
+            } else if (index < limit) {
+                if (!state.bindings.contains(at) or vb.state[at] != maskOf(.consumed)) return false;
+            } else if (!IntegerFacts.typed(vb, at, .fresh)) return false;
+        }
+        return true;
+    }
+
+    /// Call and success arrive only after their exact typed deltas.
+    /// The early edge is recorded inside the typed question, after both
+    /// exit scans but before introducing its success-only destination.
+    pub fn question(self: *ExitCoverage, vb: *const Context, raw: *const isa.Instruction, pair: ScalarPair, phase: ExitPlan.Phase) !void {
+        const scope = self.current(vb) orelse return error.WrongTextDeclaration;
+        const proof = PairProof{ .domain = vb.local_owners.session, .pair = pair };
+        const event = ExitPlan.Event{ .question = .{ .phase = phase, .source = raw } };
+        if (!pairState(vb, pair, if (phase == .success) .active else .fresh) or
+            !self.advance(scope, event, null, .{ .checked = .{ .phase = phase, .proof = proof } })) return error.WrongTextQuestion;
+    }
+
     /// Only after the typed successor and its ledger have committed.
     pub fn edge(self: *ExitCoverage, vb: *const Context, event: ExitPlan.Event, alternatives: ?*const ledger.Alternatives, proof: ?ledger.ClosedTrial) !void {
         const scope = self.current(vb) orelse return error.WrongTextDeclaration;
@@ -1285,6 +1464,8 @@ pub const ExitCoverage = struct {
         if (self.plan.fork != null or self.plan.loop != null) {
             const done = drop orelse return error.MissingLocalDischarge;
             if (vb.last_seen_label != done.label or !self.released(vb, done.origin, true)) return error.MissingLocalDischarge;
+        } else if (self.plan.adjacent) |call_site| {
+            if (!pairState(vb, call_site.pair, .returned)) return error.MissingLocalDischarge;
         } else if (!integers.localExit(vb, result)) return error.MissingLocalDischarge;
         if (!self.record(scope, .{ .discharge = drop, .terminal = raw, .result = result }))
             return error.WrongTextTerminal;
@@ -1313,6 +1494,12 @@ pub const ExitCoverage = struct {
                 row.result.domain != basis.control.domain or row.result.source != .binding or
                 row.result.source.binding.calculated != null or row.result.source.binding.at != 2) return false;
         } else if (row.discharge != null or self.basis != null) return false;
+        if (self.plan.adjacent) |call_site| {
+            const expected = PairProof{ .domain = row.result.domain, .pair = call_site.pair };
+            if (!std.meta.eql(expected, self.issued orelse return false) or !std.meta.eql(expected, self.early orelse return false) or
+                !std.meta.eql(expected, self.success orelse return false) or row.result.source != .binding or
+                row.result.source.binding.at != call_site.pair.payload or row.result.source.binding.calculated != null) return false;
+        }
         self.receipts[i] = row;
         self.invalid = false;
         return true;
@@ -1476,7 +1663,7 @@ pub const IntegerFacts = struct {
         return true;
     }
 
-    const Expected = enum { fresh, active, returned, computed, condition };
+    const Expected = enum { fresh, active, returned, computed, condition, fallible };
 
     fn accepts(slot: regs.LabelStateChange, expected: Expected) bool {
         if (slot.locks != 0 or slot.origins != null or slot.interior_parent != null or
@@ -1484,6 +1671,7 @@ pub const IntegerFacts = struct {
         return switch (expected) {
             .fresh => slot.state == 0 and slot.flags == 0,
             .active => slot.state == maskOf(.active) and slot.flags == regs.regFlagEphemeralScalar,
+            .fallible => slot.state == maskOf(.fallible) and slot.flags == regs.regFlagEphemeralScalar,
             .returned => slot.state == maskOf(.consumed) and slot.flags == regs.regFlagEphemeralScalar,
             .computed => slot.state == maskOf(.untracked) and slot.flags == 0,
             .condition => slot.state == maskOf(.active) and slot.flags == (regs.regFlagEphemeralScalar | regs.regFlagBranchCondition),
@@ -3032,4 +3220,94 @@ test "text dispatch: both successor obligations require the header's actual clos
         try expect(!missing.record(scope, different) and missing.seal() == null);
         try expect(credit.record(scope, row) and credit.seal() != null);
     }
+}
+
+test "text dispatch: scalar question evidence is bound to its phase and one verified receiver" {
+    const expect = std.testing.expect;
+    const T = ExitCoverage;
+    const a = std.testing.allocator;
+    var session: ledger.Session = .{};
+    var other: ledger.Session = .{};
+    const leaf = sig.FunctionSig{
+        .id = 0,
+        .name = "subtotal",
+        .params = &.{.{ .name = "cents", .ty = .u64, .cap = .by_value }},
+        .reg_ids = &.{31},
+        .param_ids = &.{31},
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .u64,
+        .return_cap = null,
+        .return_fallible = true,
+    };
+    var caller = leaf;
+    caller.id = 1;
+    caller.name = "fee";
+    caller.reg_ids = &.{ 31, 32, 33, 34, 35 };
+    const target = Receivers.scalar(&leaf).?;
+    var receivers = Receivers{};
+    defer receivers.deinit(a);
+    try receivers.request(a, leaf.name);
+    receivers.entries.getPtr(leaf.name).?.* = .{ .scalar = target };
+    const pair = ScalarPair.capture(&caller, 0, &receivers, &leaf, 2, 3).?;
+    // Opaque source positions and pure ledger facts only.
+    var sites: [10]isa.Instruction = undefined;
+    const scope = ExitPlan.Scope{ .issuer = &receivers, .input = sites[2..], .decl = &caller };
+    var plans = [_]ExitPlan{
+        .{ .scope = .{ .issuer = &receivers, .input = sites[0..2], .decl = &leaf }, .leaf = .{ .target = target } },
+        .{ .scope = scope, .adjacent = .{ .pair = pair, .call = &sites[5], .unwrap = &sites[6] } },
+    };
+    try expect(!ExitPlan.linkQuestions(plans[0..1]));
+    plans[1].adjacent.?.pair.target.symbol += 1;
+    try expect(!ExitPlan.linkQuestions(&plans));
+    plans[1].adjacent.?.pair = pair;
+    try expect(ExitPlan.linkQuestions(&plans));
+    try expect(!plans[0].checkLeaf(null, &leaf, &.{}));
+    try expect(!plans[0].checkLeaf(&receivers, &leaf, &.{}));
+    const plan = &plans[1];
+    const row = T.Receipt{
+        .discharge = null,
+        .terminal = &sites[9],
+        .result = .{ .domain = &session, .scope = caller.id, .ty = .u64, .source = .{ .binding = .{ .at = 3, .name = "amount" } } },
+    };
+    var gate = T{ .plan = plan };
+    for ([_]ExitPlan.Phase{ .call, .early, .success }, 0..) |phase, i| {
+        const expected = plan.obligation(i).?;
+        const evidence = T.Witness{ .checked = .{ .phase = phase, .proof = .{ .domain = &session, .pair = pair } } };
+        var missing = gate;
+        try expect(!missing.record(scope, row) and missing.seal() == null);
+        missing = gate;
+        try expect(!missing.observe(scope, expected, null));
+        var wrong = expected;
+        wrong.question.source = &sites[4];
+        missing = gate;
+        try expect(!missing.advance(scope, wrong, null, evidence));
+        var different = evidence;
+        different.checked.proof.pair.target.declaration += 1;
+        missing = gate;
+        try expect(!missing.advance(scope, expected, null, different));
+        different = evidence;
+        different.checked.phase = if (phase == .success) .early else .success;
+        missing = gate;
+        try expect(!missing.advance(scope, expected, null, different));
+        if (phase != .call) {
+            different = evidence;
+            different.checked.proof.domain = &other;
+            missing = gate;
+            try expect(!missing.advance(scope, expected, null, different));
+        }
+        try expect(gate.advance(scope, expected, null, evidence));
+        try expect(gate.seal() == null);
+        missing = gate;
+        try expect(!missing.advance(scope, expected, null, evidence));
+    }
+    var missed = gate;
+    missed.early = null;
+    try expect(!missed.record(scope, row));
+    missed = gate;
+    var other_result = row;
+    other_result.result.source.binding.at = pair.input;
+    try expect(!missed.record(scope, other_result));
+    try expect(gate.record(scope, row) and gate.seal() != null);
 }

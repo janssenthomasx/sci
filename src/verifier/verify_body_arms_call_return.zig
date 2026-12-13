@@ -48,8 +48,7 @@ fn ownedArgument(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed
 /// declaration and the *immediately following* unwrapping instruction.
 fn scalarPair(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed: *const @import("../referee/call.zig").ParsedCall, resolved: ?*const sig.FunctionSig, destination: ?u32, next: *const inst.Instruction) ?effects.ScalarPair {
     if (vb.local_owners.incomplete or !vb.isOrdinaryTextBody() or item.kind != .call or effects.rule(next.kind) != .success_or_early_exit) return null;
-    if (parsed.is_indirect or parsed.args.len != 1 or parsed.args[0].prefix != .by_value) return null;
-    if (std.mem.startsWith(u8, parsed.callee, "sys_") or builtinArgSpec(parsed.callee) != null) return null;
+    if (!effects.ScalarPair.direct(parsed)) return null;
     const receivers = vb.metadata.checked_receivers orelse return null;
     const scope = if (vb.current_scope) |*s| s else return null;
     if (!isIdentLike(parsed.args[0].text)) return null;
@@ -305,7 +304,7 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
 
 var counted_early: if (is_test) std.atomic.Value(usize) else void = if (is_test) .init(0) else {};
 
-pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, pair: ?effects.ScalarPair) !?VerifyBodyResult {
+pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, pair: ?effects.ScalarPair, exits: ?*effects.ExitCoverage, raw: *const inst.Instruction) !?VerifyBodyResult {
     const src_id = item.operands[1].reg;
     const dst_id = item.operands[0].reg;
     const src_idx: usize = @intCast(src_id);
@@ -338,6 +337,9 @@ pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier
         return trapReport(.early_return_leak, item, vb.current_function_text, vb.current_is_ffi_wrapper, src_name, maskOf(.fallible), src_mask, "early return would leak live registers", null);
     }
 
+    // Both the early ledger and the full register scan succeeded. Record
+    // this successor while the success-only destination is still fresh.
+    if (exits) |gate| try gate.question(vb, raw, pair orelse return error.MissingTextQuestion, .early);
     const src_is_scalar = (vb.flags[src_idx] & regFlagEphemeralScalar) != 0;
     if (assignValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], dst_id, vb.state, vb.flags, maskOf(.active), &vb.interior)) |tr| return tr;
     // VERIFIER-BFULL (G3): unwrapping a fallible scalar yields a scalar.

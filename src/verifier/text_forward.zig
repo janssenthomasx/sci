@@ -196,6 +196,11 @@ pub const Blocks = struct {
                 return .step;
             },
             .forget_integers => {
+                if (self.exits) |*exits| switch (plan) {
+                    .scalar_call => |pair| try exits.question(vb, raw, pair, .call),
+                    .scalar_unwrap => |pair| try exits.question(vb, raw, pair, .success),
+                    else => return error.MissingTextQuestion,
+                };
                 self.integers.deinit(vb.allocator);
                 return .step;
             },

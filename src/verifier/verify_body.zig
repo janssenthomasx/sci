@@ -883,7 +883,8 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             if (returned) |direct| plan = .{ .returned_input = direct };
         },
         .try_, .early_return => {
-            if (try armTry(vb, item, classified, question)) |r| return r;
+            const exits = if (joins.exits) |*gate| gate else null;
+            if (try armTry(vb, item, classified, question, exits, &vb.instructions[inst_idx])) |r| return r;
             if (question) |pair| plan = .{ .scalar_unwrap = pair };
         },
         .return_ => {

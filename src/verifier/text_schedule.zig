@@ -138,6 +138,7 @@ pub const Selection = union(enum) {
         var plans: []effects.ExitPlan = &.{};
         var moved = false;
         var has_loop = false;
+        var has_fallible = false;
         defer if (!moved) allocator.free(plans);
         for (decls, starts, 0..) |*decl, start, i| {
             const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
@@ -151,7 +152,9 @@ pub const Selection = union(enum) {
             if (i == 0) plans = try allocator.alloc(effects.ExitPlan, decls.len);
             plans[i] = goal;
             has_loop = has_loop or goal.loop != null;
+            has_fallible = has_fallible or decl.return_fallible;
         }
+        if (has_fallible and !effects.ExitPlan.linkQuestions(plans)) return .compatibility;
         if (has_loop and starts.len > 1) {
             // The existing typed backedge inventory is worker-wide. Do
             // not issue a strict loop plan whose label could be mistaken
@@ -186,6 +189,8 @@ pub const Selection = union(enum) {
                         return error.WrongTextDeclaration;
                     const end = if (i + 1 < starts.len) starts[i + 1] else plan.input.len;
                     if (start >= end or end > plan.input.len or (i == 0 and start != 0)) return error.WrongTextDeclaration;
+                    if (!plan.plans[i].checkLeaf(plan.issuer.checked_receivers, decl, result.annotated[start..end]))
+                        return error.MissingTextReceiver;
                     for (plan.input[start..end], result.annotated[start..end], 0..) |*item, *annotation, j| {
                         // The typed walk localizes body operands. Recover
                         // the exact input symbols from THIS signature,
@@ -731,6 +736,39 @@ test "text dispatch: strict loop permit requires one confirmed invariant in both
                 try std.testing.expectEqual(strict, out.admission == .strict);
                 if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
             }
+        }
+    }
+}
+
+test "text dispatch: strict scalar question requires a checked leaf and both real successors" {
+    const alloc = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const leaf =
+        \\@subtotal(cents: u64) -> u64!:
+        \\    return cents
+    ;
+    const caller =
+        \\@export route_by_due(cents: u64) -> u64!:
+        \\    parcel = alloc 8
+        \\    !parcel
+        \\    price = call @subtotal(cents)
+        \\    amount = ?price
+        \\    stamp = alloc 8
+        \\    !stamp
+        \\    return amount
+    ;
+    const extra = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
+    for ([_][]const u8{ leaf ++ "\n\n" ++ caller, caller ++ "\n\n" ++ leaf, leaf, extra ++ leaf ++ "\n\n" ++ caller }, [_]bool{ true, true, false, false }) |source, strict| {
+        var flat = try @import("../flattener.zig").flatten(alloc, source);
+        defer flat.deinit(alloc);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(alloc, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(alloc);
+            try std.testing.expectEqual(strict, out.admission == .strict);
+            if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
         }
     }
 }
