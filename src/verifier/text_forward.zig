@@ -3,6 +3,7 @@
 //! choice of a first predecessor is never a proof of object identity.
 const std = @import("std");
 const isa = @import("../common/instruction.zig");
+const schedule = @import("text_schedule.zig");
 const effects = @import("text_effects.zig");
 const ledger = @import("ownership_ledger.zig");
 const regs = @import("reg_state_change.zig");
@@ -15,7 +16,11 @@ pub fn destinations(item: *const isa.Instruction) [2]?u32 {
     return switch (effects.rule(item.kind)) {
         .jump => .{ item.operands[1].label, null },
         .branch => .{ item.operands[1].label, item.operands[3].label },
-        else => .{ null, null },
+        .function, .foreign_declaration, .other_declaration, .join => .{ null, null },
+        .acquire, .frame, .read, .write, .take, .read_write, .no_resource => .{ null, null },
+        .lend, .handoff, .into_container, .end_or_release, .copy_or_move => .{ null, null },
+        .operation, .projection, .call, .indirect_call, .success_or_early_exit => .{ null, null },
+        .normal_exit, .abnormal_exit, .unsupported_boundary => .{ null, null },
     };
 }
 
@@ -81,6 +86,7 @@ pub const Blocks = struct {
     alternatives: ?ledger.Alternatives = null,
     ready: bool = false,
     linear: ?Linear = null,
+    closed_head: ?u32 = null,
     targets: std.AutoHashMapUnmanaged(u32, ledger.Incoming) = .empty,
     integers: effects.IntegerFacts = .{},
     next_field: ?effects.IntegerField = null,
@@ -157,69 +163,96 @@ pub const Blocks = struct {
         return pending.partialOwner(self.first_arm, &vb.local_owners, directArm(vb));
     }
 
-    /// Typed checks and the local transition have already succeeded.
-    /// Preserve straight-line checking even when another proof is needed;
-    /// the projection can then prove neither a join nor a complete exit.
-    pub fn step(self: *Blocks, vb: *Context, item: *const isa.Instruction, plan: effects.LocalPlan) !void {
+    /// A branch is discharged only after every target supplied its own
+    /// continuation. Trial headers stay in targets until the next body;
+    /// only closeTrial can discharge their unique outstanding backedge.
+    pub fn closed(self: *const Blocks) bool {
+        if (self.ready or self.next_question != null) return false;
+        if (self.targets.count() == 0) return true;
+        const head = self.closed_head orelse return false;
+        return self.targets.count() == 1 and self.targets.contains(head);
+    }
+
+    /// Run the selected schedule only after the typed and local commits.
+    /// Keep the ordinary fallback projection conservative when a rule is
+    /// pending; never turn that compatibility decision into a receipt.
+    pub fn step(self: *Blocks, vb: *Context, item: *const isa.Instruction, plan: effects.LocalPlan, value_settled: bool) !schedule.Event {
         self.ready = false;
-        if (vb.local_owners.incomplete) return;
-        switch (plan) {
-            .action => |a| switch (a) {
-                .acquire, .move, .release, .lend, .end => return,
-                .handoff => return invalidate(vb),
-            },
-            .scalar_access => |access| {
+        const route = schedule.route(item.kind, plan, value_settled);
+        if (route == .boundary) {
+            invalidate(vb);
+            return .boundary;
+        }
+        if (vb.local_owners.incomplete) return .needs;
+        switch (route) {
+            .local => return .step,
+            .integer => {
+                const access = plan.scalar_access;
                 // Publish a new scalar only after the typed delta and
                 // the source's single-definition proof both matched.
                 switch (access.op) {
                     .write => |field| self.next_field = field,
                     .read, .copy => try self.integers.remember(vb.allocator, access.scalar),
                 }
-                return;
+                return .step;
             },
-            .returned_input, .scalar_call, .scalar_unwrap => {
+            .forget_integers => {
                 self.integers.deinit(vb.allocator);
-                return;
+                return .step;
             },
-            .no_resource, .conditional_release => return,
-            .boundary => return invalidate(vb),
-            .needs => |why| switch (why) {
-                .jump => {},
-                .branch => {
-                    const cond = item.operands[0].reg;
-                    if (item.kind != .br or vb.flags[cond] & regs.regFlagEphemeralScalar == 0)
-                        return invalidate(vb);
-                },
-                else => return invalidate(vb),
+            .finish => {
+                const settled = vb.terminated and vb.local_owners.exit() == .settled;
+                invalidate(vb);
+                return if (settled) .settled else .needs;
             },
+            .needs, .boundary => return pendingStep(vb),
+            .successors => if (item.kind != .jmp and
+                (item.kind != .br or vb.flags[item.operands[0].reg] & regs.regFlagEphemeralScalar == 0))
+                return pendingStep(vb),
         }
         // Validate the entire backedge before either arm can be forwarded,
         // even when the exit is the first successor.
+        var backedge: ?u32 = null;
         if (vb.local_owners.trial != null) {
-            const loop = self.linear orelse return invalidate(vb);
-            if (item.kind != .br or !vb.defined_labels.contains(loop.head)) return invalidate(vb);
-            const pending = self.targets.getPtr(loop.head) orelse return invalidate(vb);
-            const typed = vb.labels.getPtr(loop.head) orelse return invalidate(vb);
-            if (!agrees(vb, &vb.local_owners, typed) or !pending.closeTrial(&vb.local_owners)) return invalidate(vb);
+            const loop = self.linear orelse return pendingStep(vb);
+            if (item.kind != .br or !vb.defined_labels.contains(loop.head)) return pendingStep(vb);
+            const pending = self.targets.getPtr(loop.head) orelse return pendingStep(vb);
+            const typed = vb.labels.getPtr(loop.head) orelse return pendingStep(vb);
+            if (!agrees(vb, &vb.local_owners, typed) or !pending.closeTrial(&vb.local_owners)) return pendingStep(vb);
+            backedge = loop.head;
+            self.closed_head = loop.head;
         }
+        var result: schedule.Event = .edge;
         for (destinations(item)) |slot| {
             const target = slot orelse continue;
-            const pending = self.targets.getPtr(target) orelse continue;
-            if (vb.defined_labels.contains(target)) continue;
-            if (vb.backedge_labels.contains(target) and
-                (self.linear == null or self.linear.?.head != target or item.kind != .jmp)) continue;
-            const typed = vb.labels.getPtr(target) orelse continue;
-            if (!agrees(vb, &vb.local_owners, typed)) continue;
-            if (target == self.direct_join and item.kind == .jmp and pending.seen == 0)
+            if (backedge == target) continue;
+            const pending = self.targets.getPtr(target);
+            const typed = vb.labels.getPtr(target);
+            if (pending == null or typed == null or vb.defined_labels.contains(target) or
+                (vb.backedge_labels.contains(target) and
+                    (self.linear == null or self.linear.?.head != target or item.kind != .jmp)) or
+                !agrees(vb, &vb.local_owners, typed.?))
+            {
+                // Still process a sibling with a valid projection.
+                result = .needs;
+                continue;
+            }
+            if (target == self.direct_join and item.kind == .jmp and pending.?.seen == 0)
                 self.first_arm = directArm(vb);
             if (target == self.release_join and item.kind == .jmp and self.alternatives == null) {
-                if (try pending.takeAlternatives(&vb.local_owners)) |paths| {
+                if (try pending.?.takeAlternatives(&vb.local_owners)) |paths| {
                     self.alternatives = paths;
                     continue;
                 }
             }
-            try pending.observe(&vb.local_owners);
+            try pending.?.observe(&vb.local_owners);
         }
+        return result;
+    }
+
+    fn pendingStep(vb: *Context) schedule.Event {
+        invalidate(vb);
+        return .needs;
     }
 
     fn invalidate(vb: *Context) void {

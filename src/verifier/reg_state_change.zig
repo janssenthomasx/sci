@@ -107,6 +107,9 @@ pub const SaxValidationContext = struct {
 };
 
 pub const VerifyBodyOk = struct {
+    // Internal only. The caller consumes this before releasing metadata;
+    // neither public VerifyOk nor any annotation carries a borrowed span.
+    schedule: ?@import("text_schedule.zig").Span = null,
     annotated: []AnnotatedInstruction,
     gas: gas.GasReport,
     has_unbounded_loop: bool,

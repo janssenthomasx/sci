@@ -366,7 +366,7 @@ pub fn resolveReturn(vb: *const VerifyBodyCtx, item: *const inst.Instruction) Re
 const localValueExit = @import("clear_borrow_ctx.zig").localValueExit;
 var counted_values: if (is_test) std.atomic.Value(usize) else void = if (is_test) .init(0) else {};
 
-pub fn armReturn(vb: *VerifyBodyCtx, item: inst.Instruction, operand: ReturnOperand) ?VerifyBodyResult {
+pub fn armReturn(vb: *VerifyBodyCtx, item: inst.Instruction, operand: ReturnOperand, value_settled: *bool) ?VerifyBodyResult {
     switch (operand) {
         .unknown => |name| return unknownReturn(vb, item, name),
         .binding => |value| {
@@ -376,8 +376,9 @@ pub fn armReturn(vb: *VerifyBodyCtx, item: inst.Instruction, operand: ReturnOper
             if (consumeReturnValue(vb, item, value.name, value.id)) |tr| return tr;
             switch (account) {
                 .unverified => {},
-                .settled => if (is_test) {
-                    _ = counted_values.fetchAdd(1, .monotonic);
+                .settled => {
+                    value_settled.* = true;
+                    if (is_test) _ = counted_values.fetchAdd(1, .monotonic);
                 },
                 .owed => |ref| {
                     // Preserve exit diagnostic ordering. The next label

@@ -942,9 +942,12 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
         .indirect_call => return .{ .boundary = why },
         .unsupported_boundary => switch (item.kind) {
             .native, .assume_safe, .assume_borrow => return .{ .boundary = why },
-            else => return .{ .needs = why },
+            .raw_cast, .va_start, .va_arg, .va_end => return .{ .needs = why },
+            else => return error.WrongSite,
         },
-        else => return .{ .needs = why },
+        .function, .foreign_declaration, .other_declaration, .join => return error.WrongSite,
+        .jump, .branch, .success_or_early_exit => return .{ .needs = why },
+        .frame, .take, .read_write, .handoff, .operation, .projection, .abnormal_exit => return .{ .needs = why },
     }
     const action = try localAction(state, item, evidence);
     if (action) |a| return .{ .action = a };

@@ -19,6 +19,7 @@ const freeAnnotated = @import("clear_borrow_ctx.zig").freeAnnotated;
 const isDecl = @import("const_trap.zig").isDecl;
 const legacyIsExecKind = @import("const_trap.zig").isExecKind;
 const text_effects = @import("text_effects.zig");
+const schedule = @import("text_schedule.zig");
 const forward = @import("text_forward.zig");
 const localizeInstructionRegs = @import("sax_trap_report.zig").localizeInstructionRegs;
 const maskOf = @import("reg_state_change.zig").maskOf;
@@ -201,9 +202,15 @@ pub fn verifyBody(
     var joins: forward.Blocks = .{};
     defer joins.deinit(allocator);
     const call_depth: u16 = 0;
-    for (vb.instructions, 0..) |raw_item, inst_idx| {
-        if (try verifyBodyStep(&vb, &joins, raw_item, inst_idx)) |r| return r;
+    var walk = schedule.Walk.start(metadata, instructions);
+    for (vb.instructions, 0..) |*raw_item, inst_idx| {
+        if (metadata.text_borrow_params and text_effects.site(raw_item.kind) == .declaration)
+            walk.endBody(joins.closed());
+        var event: schedule.Event = .boundary;
+        if (try verifyBodyStep(&vb, &joins, raw_item.*, inst_idx, &event)) |r| return r;
+        if (metadata.text_borrow_params) walk.accept(raw_item, event);
     }
+    if (metadata.text_borrow_params) walk.endBody(joins.closed());
 
     if (vb.body_seen and !vb.terminated) {
         // ROUTE-B (S4 trap 1014): a trailing `while true` with no `break`
@@ -242,6 +249,7 @@ pub fn verifyBody(
 
     return .{ .ok = .{
         .annotated = annotated_slice,
+        .schedule = if (metadata.text_borrow_params) walk.finish() else null,
         .gas = .{
             .max_alloc_bytes = vb.gas_alloc_bytes,
             .max_instruction_steps = if (vb.has_unbounded_loop) .{ .unbounded = .{ .bounded_prefix = vb.gas_steps } } else .{ .bounded = vb.gas_steps },
@@ -467,7 +475,7 @@ test "text try: collect ordinary return state before a new block, not twice at t
     try expect(!returnBeforeBlock(true, null, false, .label));
 }
 
-fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Instruction, inst_idx: usize) !?VerifyBodyResult {
+fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Instruction, inst_idx: usize, event: *schedule.Event) !?VerifyBodyResult {
     var item = raw_item;
     // Single-use adjacency evidence, even across skipped or non-body
     // instructions. No stale store can follow a label or declaration.
@@ -663,6 +671,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             seedConstSymbols(vb.state, vb.flags, &scope, &vb.metadata.const_ids);
         }
         try joins.begin(vb, vb.instructions[inst_idx + 1 ..]);
+        if (vb.isOrdinaryTextBody()) event.* = if (vb.local_owners.incomplete) .needs else .enter;
 
         try vb.annotated.append(.{
             .base = item,
@@ -701,6 +710,9 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             return tr;
         }
         try joins.enter(vb, item.operands[1].label, terminated);
+        // A trial or paired release is conditional on the later checked
+        // successor; endBody will not finalize an open obligation.
+        if (vb.isOrdinaryTextBody()) event.* = if (!vb.local_owners.incomplete or joins.ready) .label else .needs;
         // MEM-EXT: the snapshot has now been restored into the live state.
         // A label with no backward edge can never be branched to again past
         // this point in the linear scan, so retain nothing for it; otherwise
@@ -777,6 +789,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     else
         null;
 
+    var value_settled = false;
     switch (item.kind) {
         .alloc => {
             if (try armAlloc(vb, item, classified)) |r| return r;
@@ -869,7 +882,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             if (question) |pair| plan = .{ .scalar_unwrap = pair };
         },
         .return_ => {
-            if (armReturn(vb, item, operand)) |r| return r;
+            if (armReturn(vb, item, operand, &value_settled)) |r| return r;
             // The result has now been handed off. Scan any remaining
             // obligations while this return's own registers are still live.
             if (vb.check_exit_leaks and returnBeforeBlock(
@@ -908,7 +921,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
                 else => trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "local ownership transition lacks matching evidence", null),
             };
         };
-        try joins.step(vb, &item, step);
+        event.* = try joins.step(vb, &item, step, value_settled);
     }
     try vb.annotated.append(.{
         .base = item,

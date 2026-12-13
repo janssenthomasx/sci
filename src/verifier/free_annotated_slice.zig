@@ -22,6 +22,7 @@ const ParallelVerifyJob = @import("reg_state_change.zig").ParallelVerifyJob;
 const ParallelVerifyWorker = @import("reg_state_change.zig").ParallelVerifyWorker;
 const RegStateChange = @import("reg_state_change.zig").RegStateChange;
 const SaxValidationContext = @import("reg_state_change.zig").SaxValidationContext;
+const schedule = @import("text_schedule.zig");
 const VerifyBodyResult = @import("reg_state_change.zig").VerifyBodyResult;
 const VerifyOptions = @import("reg_state_change.zig").VerifyOptions;
 const VerifyResult = @import("reg_state_change.zig").VerifyResult;
@@ -292,6 +293,7 @@ pub fn verifyParallel(
     // are joined, and the precedence scan below decides them exactly
     // as before; any chunk the stream did not reach is merged by the
     // tail loop after the join.
+    var walk = schedule.Walk.start(metadata, instructions);
     var merged_count: usize = 0;
     stream: while (merged_count < jobs.len) {
         const job = &jobs[merged_count];
@@ -307,7 +309,10 @@ pub fn verifyParallel(
                     },
                 }
                 if (ok.has_unbounded_loop) has_unbounded_loop = true;
+                const chunk = chunks[merged_count];
                 try mergeJobIntoList(allocator, workers, job, &annotated);
+                if (metadata.text_borrow_params)
+                    walk.merge(instructions[chunk.start..chunk.end], ok.schedule);
                 merged_count += 1;
                 if (stage_reporter) |reporter| {
                     if (merged_count == jobs.len or merged_count % 128 == 0) {
@@ -398,6 +403,9 @@ pub fn verifyParallel(
                 if (ok.has_unbounded_loop) {
                     has_unbounded_loop = true;
                 }
+                const chunk = chunks[job_index];
+                if (metadata.text_borrow_params)
+                    walk.merge(instructions[chunk.start..chunk.end], ok.schedule);
             },
         }
 
@@ -412,6 +420,7 @@ pub fn verifyParallel(
     const annotated_slice = try annotated.toOwnedSlice();
     return .{ .ok = .{
         .annotated = annotated_slice,
+        .schedule = if (metadata.text_borrow_params) walk.finish() else null,
         .gas = .{
             .max_alloc_bytes = gas_alloc_bytes,
             .max_instruction_steps = if (has_unbounded_loop) .{ .unbounded = .{ .bounded_prefix = gas_steps } } else .{ .bounded = gas_steps },
@@ -673,7 +682,19 @@ pub fn verifyInput(
 
             symbols_moved = true;
             finalized = true;
-            if (options.stage_reporter) |reporter| reporter.report("after_finalize", owned_body.annotated.len, instructions.len);
+            if (options.stage_reporter) |reporter| {
+                if (text_body) {
+                    // Observation only. Do not promote a partial schedule
+                    // to a whole-module guarantee or change acceptance.
+                    const status: schedule.Status = if (body.schedule) |proof| proof.status(&metadata, instructions) else .pending;
+                    reporter.report(switch (status) {
+                        .complete => "text_schedule_complete",
+                        .pending => "text_schedule_pending",
+                        .boundary => "text_schedule_boundary",
+                    }, owned_body.annotated.len, instructions.len);
+                }
+                reporter.report("after_finalize", owned_body.annotated.len, instructions.len);
+            }
             return .{ .ok = .{
                 .annotated = owned_body.annotated,
                 .function_sigs = sigs_slice,
