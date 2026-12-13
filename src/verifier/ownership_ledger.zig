@@ -9,6 +9,10 @@ pub const ResourceId = enum(u64) { _ };
 const Generation = enum(u64) { _ };
 const LoanId = enum(u64) { _ };
 const LoopId = enum(u64) { _ };
+
+/// One issuer-local hypothesis. It is not itself a successor proof.
+pub const Trial = struct { session: *const Session, id: LoopId };
+pub const ClosedTrial = struct { hypothesis: Trial };
 pub const Origin = enum { heap, owned_parameter };
 // Check a particular binding at handoff. Store the resource, never its
 // current place: responsibility follows a subsequent move of the receiver.
@@ -107,6 +111,10 @@ pub const Ledger = struct {
         self.bindings.deinit(self.allocator);
         self.resources.deinit(self.allocator);
         self.* = undefined;
+    }
+
+    pub fn hypothesis(self: *const Ledger) ?Trial {
+        return .{ .session = self.session, .id = self.trial orelse return null };
     }
 
     /// Fork only the facts, not the token supply. This state operation does
@@ -637,19 +645,23 @@ pub const Incoming = struct {
     /// One-shot discharge. A new acquisition at an old slot cannot stand
     /// in for the carried object. All other iteration-local duties must
     /// have settled, not merely disappeared from the register snapshot.
-    pub fn closeTrial(self: *Incoming, body: *Ledger) bool {
-        const id = self.trial orelse return false;
+    pub fn confirmTrial(self: *Incoming, body: *Ledger) ?ClosedTrial {
+        const id = self.trial orelse return null;
         defer self.deinit();
-        if (self.expected != 2 or self.seen != 1 or body.trial != id or body.incomplete) return false;
-        const head = if (self.common) |*h| h else return false;
+        if (self.expected != 2 or self.seen != 1 or body.trial != id or body.incomplete) return null;
+        const head = if (self.common) |*h| h else return null;
         // Borrow the candidate maps for equality checks only. Do not
         // publish the candidate itself, even on an unsuccessful match.
         var candidate = body.*;
         candidate.trial = null;
-        checkBackedge(head, &candidate) catch return false;
-        if (!matches(head, &candidate)) return false;
+        checkBackedge(head, &candidate) catch return null;
+        if (!matches(head, &candidate)) return null;
         body.trial = null;
-        return true;
+        return .{ .hypothesis = .{ .session = body.session, .id = id } };
+    }
+
+    pub fn closeTrial(self: *Incoming, body: *Ledger) bool {
+        return self.confirmTrial(body) != null;
     }
 
     pub fn take(self: *Incoming, terminated: bool, backedge: bool) ?Ledger {

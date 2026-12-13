@@ -137,6 +137,7 @@ pub const Selection = union(enum) {
         const allocator = metadata.sigs.allocator;
         var plans: []effects.ExitPlan = &.{};
         var moved = false;
+        var has_loop = false;
         defer if (!moved) allocator.free(plans);
         for (decls, starts, 0..) |*decl, start, i| {
             const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
@@ -149,6 +150,18 @@ pub const Selection = union(enum) {
             const goal = (try effects.ExitPlan.choose(metadata, decl, input[start..end])) orelse return .compatibility;
             if (i == 0) plans = try allocator.alloc(effects.ExitPlan, decls.len);
             plans[i] = goal;
+            has_loop = has_loop or goal.loop != null;
+        }
+        if (has_loop and starts.len > 1) {
+            // The existing typed backedge inventory is worker-wide. Do
+            // not issue a strict loop plan whose label could be mistaken
+            // for a different declaration's header in any partition.
+            var labels: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            defer labels.deinit(allocator);
+            for (input) |item| {
+                if (item.kind != .label) continue;
+                if ((try labels.getOrPut(allocator, item.operands[1].label)).found_existing) return .compatibility;
+            }
         }
         moved = true;
         return .{ .strict = .{ .issuer = metadata, .input = input, .plans = plans } };
@@ -674,6 +687,50 @@ test "text dispatch: opposite orders preserve both separately acquired alternati
             defer out.checked.deinit(a);
             try std.testing.expectEqual(strict, out.admission == .strict);
             if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
+}
+
+test "text dispatch: strict loop permit requires one confirmed invariant in both branch orders" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const prefix =
+        \\@export route_by_rounds(again: u8, next_flag: u8, weight: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    jmp L_ROUND
+        \\L_ROUND:
+        \\    ticket = &parcel
+        \\    !ticket
+        \\    page = alloc 8
+        \\    !page
+        \\    again = next_flag
+        \\
+    ;
+    const tail =
+        \\L_DONE:
+        \\    !parcel
+        \\    return weight
+    ;
+    for ([_][]const u8{
+        prefix ++ "    next_flag = 0\n    br again -> L_ROUND, L_DONE\n" ++ tail,
+        prefix ++ "    next_flag = 1\n    br again -> L_DONE, L_ROUND\n" ++ tail,
+    }) |source| {
+        const literal = "@main() -> i32:\n    return 0\n\n";
+        const sibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
+        for ([_][]const u8{ "", literal, sibling }, [_]bool{ true, true, false }) |extra, strict| {
+            const combined = try std.mem.concat(a, u8, &.{ extra, source });
+            defer a.free(combined);
+            var flat = try @import("../flattener.zig").flatten(a, combined);
+            defer flat.deinit(a);
+            for ([_]usize{ 1, 2 }) |jobs| {
+                var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                    .ok => |ok| ok,
+                    .trap => return error.TestUnexpectedResult,
+                };
+                defer out.checked.deinit(a);
+                try std.testing.expectEqual(strict, out.admission == .strict);
+                if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
+            }
         }
     }
 }

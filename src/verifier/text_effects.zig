@@ -737,6 +737,40 @@ pub const ScalarResult = struct {
     }
 };
 
+// Structural eligibility only. Each local action must still have a
+// complete plan and agree with the actual typed update during the walk.
+pub fn straight(items: []const isa.Instruction) []const isa.Instruction {
+    for (items, 0..) |*item, i| switch (rule(item.kind)) {
+        .acquire, .lend, .end_or_release, .copy_or_move, .no_resource => {},
+        else => return items[i..],
+    };
+    return &.{};
+}
+
+pub const Linear = struct {
+    head: u32,
+    done: u32,
+    // Indices in the body, excluding its declaration.
+    header: usize,
+    branch: usize,
+
+    pub fn identify(items: []const isa.Instruction) ?Linear {
+        const entry = straight(items);
+        if (entry.len < 2 or entry[0].kind != .jmp or entry[1].kind != .label) return null;
+        const head = entry[1].operands[1].label;
+        if (entry[0].operands[1].label != head) return null;
+        const tail = straight(entry[2..]);
+        if (tail.len < 2 or tail[0].kind != .br or tail[1].kind != .label) return null;
+        const done = tail[1].operands[1].label;
+        const a = tail[0].operands[1].label;
+        const b = tail[0].operands[3].label;
+        if (head == done or !((a == head and b == done) or (b == head and a == done))) return null;
+        const exit = straight(tail[2..]);
+        if (exit.len != 1 or exit[0].kind != .return_) return null;
+        return .{ .head = head, .done = done, .header = items.len - entry.len + 1, .branch = items.len - tail.len };
+    }
+};
+
 /// Frozen once, after collecting declarations and before walking the
 /// bodies. A block is a slice through its explicit terminator, never an
 /// inferred fallthrough. The structural plan is not an exit receipt.
@@ -787,11 +821,8 @@ pub const ExitPlan = struct {
         }
 
         fn exit(self: Block, decl: *const sig.FunctionSig) ?Arm {
-            if (self.body.len != 2 or self.body[0].kind != .release or
+            if (self.body.len != 2 or !drops(&self.body[0], decl.reg_ids[1]) or
                 !ScalarResult.literalDomain(decl, &self.body[1])) return null;
-            const drop = self.body[0].operands;
-            if (drop[0] != .reg or drop[0].reg != decl.reg_ids[1]) return null;
-            for (drop[1..]) |op| if (op != .none) return null;
             return .{
                 .head = self.head,
                 .label = self.label,
@@ -839,6 +870,79 @@ pub const ExitPlan = struct {
     }
     scope: Scope,
     fork: ?Fork = null,
+    loop: ?Linear = null,
+
+    /// Same structural recognizer as the induction walk. Restrict its
+    /// strict domain to a single carried local, two typed control inputs
+    /// and an untouched scalar result. Iteration temporaries have separate
+    /// definitions, never the identity of a value at the next header.
+    fn loopDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, body: []const isa.Instruction) ?Linear {
+        const shape = Linear.identify(body) orelse return null;
+        if (shape.header != 2 or shape.branch + 4 != body.len or decl.params.len != 3 or
+            decl.param_ids.len != 3 or decl.reg_ids.len < 4 or decl.return_fallible or decl.return_nominal != null or
+            (decl.return_cap orelse .by_value) != .by_value or decl.return_ty != decl.params[2].ty or
+            decl.params[0].ty != decl.params[1].ty) return null;
+        for (decl.params, 0..) |p, at| {
+            if (parameter(p) != .scalar or IntegerBinding.width(p.ty) == null or decl.param_ids[at] != decl.reg_ids[at]) return null;
+        }
+        const owner = decl.reg_ids[decl.params.len];
+        if (!heap(&body[0], owner) or labelId(&body[1]) != shape.head or
+            labelId(&body[shape.header]) != shape.head or labelId(&body[shape.branch + 1]) != shape.done) return null;
+        const br = body[shape.branch].operands;
+        if (br[0] != .reg or br[0].reg != decl.param_ids[0] or br[2] != .label or br[2].label != br[1].label) return null;
+        const release = &body[body.len - 2];
+        const terminal = &body[body.len - 1];
+        if (!drops(release, owner)) return null;
+        for (terminal.operands[1..]) |op| if (op != .none) return null;
+        const result = switch (terminal.operands[0]) {
+            .reg => |id| id,
+            .text => |name| metadata.symbols.findId(name) orelse return null,
+            else => return null,
+        };
+        if (result != decl.param_ids[2]) return null;
+        // This is only an admission filter. controlType, the zero-delta
+        // contract and the existing local transitions still run in full.
+        var next: usize = decl.params.len + 1;
+        var i = shape.header + 1;
+        while (i < shape.branch) : (i += 1) {
+            const item = &body[i];
+            const ops = item.operands;
+            switch (rule(item.kind)) {
+                .no_resource => {},
+                .copy_or_move => {
+                    if (ops[0] != .reg or !isControl(decl, ops[0].reg) or ops[2] != .none or ops[3] != .none) return null;
+                    switch (ops[1]) {
+                        .reg => |id| if (!isControl(decl, id)) return null,
+                        .imm_i64, .imm_int => |n| if (n != 0 and n != 1) return null,
+                        .imm_u64 => |n| if (n > 1) return null,
+                        else => return null,
+                    }
+                },
+                .acquire, .lend => {
+                    if (next >= decl.reg_ids.len or i + 1 >= shape.branch) return null;
+                    const temp = decl.reg_ids[next];
+                    if (!heap(item, temp) and !(item.kind == .borrow and ops[0] == .reg and ops[0].reg == temp and
+                        ops[1] == .reg and ops[1].reg == owner and borrowAccess(ops) != null)) return null;
+                    i += 1;
+                    if (!drops(&body[i], temp)) return null;
+                    next += 1;
+                },
+                else => return null,
+            }
+        }
+        if (next != decl.reg_ids.len) return null;
+        return shape;
+    }
+
+    fn isControl(decl: *const sig.FunctionSig, id: u32) bool {
+        return id == decl.param_ids[0] or id == decl.param_ids[1];
+    }
+
+    fn drops(item: *const isa.Instruction, symbol: u32) bool {
+        const ops = item.operands;
+        return item.kind == .release and ops[0] == .reg and ops[0].reg == symbol and
+            ops[1] == .none and ops[2] == .none and ops[3] == .none;
+    }
 
     fn block(rest: *[]const isa.Instruction) ?[]const isa.Instruction {
         for (rest.*, 0..) |item, i| switch (rule(item.kind)) {
@@ -863,6 +967,11 @@ pub const ExitPlan = struct {
         if (last.kind == .return_) {
             if (rest.len != 0 or !try directDomain(metadata, decl, entry)) return null;
             return .{ .scope = scope };
+        }
+
+        if (last.kind == .jmp) {
+            const loop = loopDomain(metadata, decl, input[1..]) orelse return null;
+            return .{ .scope = scope, .loop = loop };
         }
 
         // Normalize successor order independently of lexical block order.
@@ -912,6 +1021,23 @@ pub const ExitPlan = struct {
     /// blocks. A shared exit is reachable only after BOTH exact jumps,
     /// followed by a real restoration of their common incoming ledger.
     fn obligation(self: *const ExitPlan, cursor: usize) ?Event {
+        if (self.loop) |shape| {
+            const body = self.scope.input[1..];
+            const br = &body[shape.branch];
+            return switch (cursor) {
+                0 => .{ .edge = .{ .from = &body[shape.header - 1], .operand = 0, .target = shape.head } },
+                1 => .{ .restored = .{ .head = &body[shape.header], .label = shape.head } },
+                2, 3 => .{ .edge = .{
+                    .from = br,
+                    .operand = cursor - 2,
+                    .predecessor = shape.head,
+                    .target = br.operands[if (cursor == 2) @as(usize, 1) else 3].label,
+                } },
+                4 => .{ .restored = .{ .head = &body[shape.branch + 1], .label = shape.done } },
+                5 => .{ .terminal = &body[body.len - 1] },
+                else => null,
+            };
+        }
         if (self.fork) |*fork| {
             if (cursor < fork.successors.len)
                 return .{ .edge = .{ .from = fork.branch, .operand = cursor, .target = fork.successors[cursor] } };
@@ -964,16 +1090,35 @@ pub const ExitCoverage = struct {
     plan: *const ExitPlan,
     cursor: usize = 0,
     basis: ?Origin = null,
+    hypothesis: ?ledger.Trial = null,
     incoming: [2]?Drop = .{ null, null },
     pending: ?Discharge = null,
     receipts: [2]?Receipt = .{ null, null },
     invalid: bool = false,
 
+    const Witness = union(enum) { ordinary, opened: ledger.Trial, closed: ledger.ClosedTrial };
+
     fn observe(self: *ExitCoverage, scope: ExitPlan.Scope, actual: ExitPlan.Event, live: ?Origin) bool {
+        return self.advance(scope, actual, live, .ordinary);
+    }
+
+    fn advance(self: *ExitCoverage, scope: ExitPlan.Scope, actual: ExitPlan.Event, live: ?Origin, witness: Witness) bool {
         if (self.invalid) return false;
         self.invalid = true;
         const expected = self.plan.obligation(self.cursor) orelse return false;
         if (!std.meta.eql(scope, self.plan.scope) or !std.meta.eql(actual, expected)) return false;
+        // A trial is usable only at its own header. Both branch arms,
+        // including an exit-first branch, must consume the SAME completed
+        // invariant, not an observation that a label or a jump exists.
+        if (self.plan.loop) |shape| {
+            if (actual == .restored and actual.restored.label == shape.head) {
+                if (witness != .opened or self.hypothesis != null or
+                    witness.opened.session != (live orelse return false).control.domain) return false;
+                self.hypothesis = witness.opened;
+            } else if (actual == .edge and actual.edge.predecessor == shape.head) {
+                if (witness != .closed or !std.meta.eql(self.hypothesis orelse return false, witness.closed.hypothesis)) return false;
+            } else if (witness != .ordinary) return false;
+        } else if (witness != .ordinary) return false;
         if (actual != .terminal) {
             const value = live orelse return false;
             if (value.signature != scope.decl) return false;
@@ -1029,48 +1174,73 @@ pub const ExitCoverage = struct {
             // not the deliberately incomplete ordinary projection.
             if (self.plan.alternativeJoin() == null or paths.at != 1 or !state.incomplete or
                 state.trial != null or state.resources.count() != 0 or state.bindings.count() != 0) return null;
-            const control = self.condition(vb, &paths.sides[0]) orelse return null;
-            if (control.domain != state.session or !std.meta.eql(control, self.condition(vb, &paths.sides[1]) orelse return null)) return null;
+            const control = self.condition(vb, &paths.sides[0], false) orelse return null;
+            if (control.domain != state.session or !std.meta.eql(control, self.condition(vb, &paths.sides[1], false) orelse return null)) return null;
             return .{ .signature = decl, .control = control, .duties = .{ .paths = paths.plan() catch return null } };
         }
-        const control = self.condition(vb, state) orelse return null;
+        const control = self.condition(vb, state, false) orelse return null;
         if (self.plan.alternativeJoin() != null and state.resources.count() == 0) {
             if (state.bindings.count() != 0 or !IntegerFacts.typed(vb, 1, .fresh)) return null;
             return .{ .signature = decl, .control = control, .duties = .vacant };
         }
-        if (state.resources.count() != 1 or state.bindings.count() != 1 or state.receivedAt(1)) return null;
-        const owner = localOwner(state, decl, @import("clear_borrow_ctx.zig").liveBinding(vb, 1)) orelse return null;
+        const slot: u32 = @intCast(decl.params.len);
+        if (self.plan.loop != null) {
+            // At the branch the verified iteration may have spent locals.
+            // The existing invariant already checks all live obligations.
+            if (state.liveCount() != 1 or state.outstanding() != 1) return null;
+        } else if (state.resources.count() != 1 or state.bindings.count() != 1) return null;
+        if (state.receivedAt(slot)) return null;
+        const owner = localOwner(state, decl, @import("clear_borrow_ctx.zig").liveBinding(vb, slot)) orelse return null;
         return .{ .signature = decl, .control = control, .duties = .{ .single = .{
             .ref = owner,
             .root = state.localHeap(owner.place) orelse return null,
         } } };
     }
 
-    fn condition(self: *const ExitCoverage, vb: *const Context, state: *const ledger.Ledger) ?IntegerBinding {
-        if (vb.state.len != 2 or !IntegerFacts.typed(vb, 0, .condition)) return null;
+    fn condition(self: *const ExitCoverage, vb: *const Context, state: *const ledger.Ledger, returned: bool) ?IntegerBinding {
         const decl = self.plan.scope.decl;
         const value = IntegerBinding.formal(state, decl, 0) orelse return null;
+        if (self.plan.loop != null) {
+            if (state.incomplete or vb.state.len != decl.reg_ids.len) return null;
+            for (0..decl.params.len) |i| {
+                const at: u32 = @intCast(i);
+                const expected: IntegerFacts.Expected = if (i == 0 and self.hypothesis != null)
+                    .condition
+                else if (i == 2 and returned)
+                    .returned
+                else
+                    .active;
+                if (state.bindings.contains(at) or !IntegerFacts.typed(vb, at, expected)) return null;
+            }
+            return value;
+        }
+        if (vb.state.len != 2 or !IntegerFacts.typed(vb, 0, .condition)) return null;
         return if (value.current(state, decl.id)) value else null;
     }
 
     /// Only after the typed successor and its ledger have committed.
-    pub fn edge(self: *ExitCoverage, vb: *const Context, event: ExitPlan.Event, alternatives: ?*const ledger.Alternatives) !void {
+    pub fn edge(self: *ExitCoverage, vb: *const Context, event: ExitPlan.Event, alternatives: ?*const ledger.Alternatives, proof: ?ledger.ClosedTrial) !void {
         const scope = self.current(vb) orelse return error.WrongTextDeclaration;
-        if (!self.observe(scope, event, self.origin(vb, alternatives))) return error.WrongTextSuccessor;
+        const witness: Witness = if (vb.local_owners.hypothesis()) |trial| blk: {
+            if (proof != null) return error.WrongTextSuccessor;
+            break :blk .{ .opened = trial };
+        } else if (proof) |closed| .{ .closed = closed } else .ordinary;
+        if (!self.advance(scope, event, self.origin(vb, alternatives), witness)) return error.WrongTextSuccessor;
     }
 
-    fn releasedDrop(state: *const ledger.Ledger, drop: Drop) bool {
-        return state.session == drop.ref.domain and drop.ref.place == 1 and state.resourcesReleased(1, 2) and
+    fn releasedDrop(state: *const ledger.Ledger, drop: Drop, slot: usize) bool {
+        return state.session == drop.ref.domain and drop.ref.place == slot and state.resourcesReleased(slot, slot + 1) and
             state.resources.count() == 1 and state.resources.contains(drop.root) and state.bindings.contains(drop.ref.place);
     }
 
-    fn released(self: *const ExitCoverage, vb: *const Context, proof: Origin) bool {
+    fn released(self: *const ExitCoverage, vb: *const Context, proof: Origin, returned: bool) bool {
         const state = &vb.local_owners;
-        const control = self.condition(vb, state) orelse return false;
-        if (!std.meta.eql(proof.control, control) or vb.state[1] != maskOf(.consumed)) return false;
+        const control = self.condition(vb, state, returned) orelse return false;
+        const slot = proof.signature.params.len;
+        if (!std.meta.eql(proof.control, control) or vb.state[slot] != maskOf(.consumed)) return false;
         return switch (proof.duties) {
             .vacant => false,
-            .single => |drop| releasedDrop(state, drop),
+            .single => |drop| releasedDrop(state, drop, slot),
             .paths => state.resources.count() == 0 and state.bindings.count() == 0 and state.exit() == .settled,
         };
     }
@@ -1087,17 +1257,23 @@ pub const ExitCoverage = struct {
                 const paths = alternatives orelse return false;
                 if (action != .conditional_release or action.conditional_release.scope != proof.signature.id or
                     !std.meta.eql(drops, action.conditional_release.drops)) return false;
-                for (&paths.sides, drops) |*side, drop| if (!releasedDrop(side, drop)) return false;
+                for (&paths.sides, drops) |*side, drop| if (!releasedDrop(side, drop, 1)) return false;
                 return true;
             },
         }
     }
 
     pub fn release(self: *ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan, alternatives: ?*const ledger.Alternatives) void {
-        if (self.plan.fork == null or self.invalid) return;
+        if (self.invalid) return;
+        if (self.plan.loop != null) {
+            // Iteration-local drops are checked by their own committed
+            // actions and the induction check, not the terminal release.
+            const input = self.plan.scope.input;
+            if (raw != &input[input.len - 2]) return;
+        } else if (self.plan.fork == null) return;
         self.invalid = true;
         const proof = self.basis orelse return;
-        if (self.pending != null or !committed(proof, action, alternatives) or !self.released(vb, proof)) return;
+        if (self.pending != null or !committed(proof, action, alternatives) or !self.released(vb, proof, false)) return;
         self.pending = .{ .origin = proof, .label = vb.last_seen_label orelse return, .release = raw };
         self.invalid = false;
     }
@@ -1106,9 +1282,9 @@ pub const ExitCoverage = struct {
         const scope = self.current(vb) orelse return error.WrongTextDeclaration;
         const drop = self.pending;
         self.pending = null;
-        if (self.plan.fork != null) {
+        if (self.plan.fork != null or self.plan.loop != null) {
             const done = drop orelse return error.MissingLocalDischarge;
-            if (vb.last_seen_label != done.label or !self.released(vb, done.origin)) return error.MissingLocalDischarge;
+            if (vb.last_seen_label != done.label or !self.released(vb, done.origin, true)) return error.MissingLocalDischarge;
         } else if (!integers.localExit(vb, result)) return error.MissingLocalDischarge;
         if (!self.record(scope, .{ .discharge = drop, .terminal = raw, .result = result }))
             return error.WrongTextTerminal;
@@ -1129,6 +1305,13 @@ pub const ExitCoverage = struct {
                 arm.label != drop.label or arm.release != drop.release or
                 row.result.domain != basis.control.domain or row.result.source != .decimal or
                 row.result.source.decimal != arm.amount) return false;
+        } else if (self.plan.loop) |shape| {
+            const drop = row.discharge orelse return false;
+            const basis = self.basis orelse return false;
+            if (basis.signature != scope.decl or !std.meta.eql(basis, drop.origin) or basis.duties != .single or
+                drop.label != shape.done or drop.release != &scope.input[scope.input.len - 2] or
+                row.result.domain != basis.control.domain or row.result.source != .binding or
+                row.result.source.binding.calculated != null or row.result.source.binding.at != 2) return false;
         } else if (row.discharge != null or self.basis != null) return false;
         self.receipts[i] = row;
         self.invalid = false;
@@ -2755,4 +2938,98 @@ test "text dispatch: both exact committed predecessors must reach the common rel
     complete.discharge.?.origin = joined;
     try expect(route.record(scope, complete) and route.seal() != null);
     try expect(!route.record(scope, complete) and route.seal() == null);
+}
+
+test "text dispatch: both successor obligations require the header's actual closed trial" {
+    const expect = std.testing.expect;
+    const T = ExitCoverage;
+    const allocator = std.testing.allocator;
+    var session: ledger.Session = .{};
+    var state = session.start(allocator);
+    defer state.deinit();
+    const owner = (try state.apply(.{ .acquire = .{ .at = 3, .origin = .heap } })).?;
+    const decl = sig.FunctionSig{
+        .name = "rounds",
+        .id = 3,
+        .kind = .exported,
+        .params = &.{
+            .{ .name = "again", .ty = .u8, .cap = .by_value },
+            .{ .name = "next", .ty = .u8, .cap = .by_value },
+            .{ .name = "weight", .ty = .u64, .cap = .by_value },
+        },
+        .return_cap = null,
+        .return_ty = .u64,
+        .entry_inst_idx = 0,
+        .is_ffi_wrapper = false,
+        .param_ids = &.{ 1, 2, 3 },
+        .reg_ids = &.{ 1, 2, 3, 4, 5 },
+    };
+    const origin = T.Origin{
+        .signature = &decl,
+        .control = IntegerBinding.formal(&state, &decl, 0).?,
+        .duties = .{ .single = .{ .ref = owner, .root = state.localHeap(3).? } },
+    };
+    // Opaque source positions. Only the two expected label ids are read.
+    var sites: [10]isa.Instruction = undefined;
+    const scope = ExitPlan.Scope{ .issuer = &session, .decl = &decl, .input = &sites };
+    const plan = ExitPlan{ .scope = scope, .loop = .{ .header = 2, .branch = 5, .head = 41, .done = 42 } };
+    var last: ?ledger.ClosedTrial = null;
+    var resource: ?ledger.ResourceId = null;
+    for ([_]bool{ true, false }) |exit_first| {
+        sites[6].operands[1] = .{ .label = if (exit_first) 42 else 41 };
+        sites[6].operands[3] = .{ .label = if (exit_first) 41 else 42 };
+        var header = ledger.Incoming{ .expected = 2 };
+        defer header.deinit();
+        try header.observe(&state);
+        var round = (try header.beginTrial()).?;
+        defer round.deinit();
+        const opened = round.hypothesis().?;
+        var credit = T{ .plan = &plan };
+        try expect(credit.observe(scope, plan.obligation(0).?, origin));
+        var missing = credit;
+        try expect(!missing.observe(scope, plan.obligation(1).?, origin));
+        try expect(credit.advance(scope, plan.obligation(1).?, origin, .{ .opened = opened }));
+        try expect(credit.seal() == null);
+        const page = (try round.apply(.{ .acquire = .{ .at = 4, .origin = .heap } })).?;
+        const id = round.localHeap(4).?;
+        try expect(resource != id);
+        resource = id;
+        _ = try round.apply(.{ .release = page });
+        const closed = header.confirmTrial(&round).?;
+        try expect(round.hypothesis() == null);
+        try expect(header.confirmTrial(&round) == null);
+        const first = plan.obligation(2).?;
+        const second = plan.obligation(3).?;
+        missing = credit;
+        try expect(!missing.observe(scope, first, origin));
+        missing = credit;
+        try expect(!missing.advance(scope, second, origin, .{ .closed = closed }));
+        if (last) |previous| {
+            missing = credit;
+            try expect(!missing.advance(scope, first, origin, .{ .closed = previous }));
+        }
+        last = closed;
+        try expect(credit.advance(scope, first, origin, .{ .closed = closed }));
+        missing = credit;
+        try expect(!missing.advance(scope, first, origin, .{ .closed = closed }));
+        missing = credit;
+        try expect(!missing.observe(scope, second, origin));
+        missing = credit;
+        var unrelated = origin;
+        unrelated.duties.single.root = id;
+        try expect(!missing.advance(scope, second, unrelated, .{ .closed = closed }));
+        try expect(credit.advance(scope, second, origin, .{ .closed = closed }));
+        try expect(credit.observe(scope, plan.obligation(4).?, origin));
+        try expect(credit.seal() == null);
+        const row = T.Receipt{
+            .discharge = .{ .origin = origin, .label = 42, .release = &sites[8] },
+            .terminal = &sites[9],
+            .result = .{ .domain = &session, .scope = decl.id, .ty = .u64, .source = .{ .binding = .{ .at = 2, .name = "weight" } } },
+        };
+        var different = row;
+        different.result.source.binding.at = 1;
+        missing = credit;
+        try expect(!missing.record(scope, different) and missing.seal() == null);
+        try expect(credit.record(scope, row) and credit.seal() != null);
+    }
 }

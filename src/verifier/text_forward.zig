@@ -24,36 +24,8 @@ pub fn destinations(item: *const isa.Instruction) [2]?u32 {
     };
 }
 
-// Structural eligibility only. Each local action must still have a
-// complete plan and agree with the actual typed update during the walk.
-fn straight(items: []const isa.Instruction) []const isa.Instruction {
-    for (items, 0..) |*item, i| switch (effects.rule(item.kind)) {
-        .acquire, .lend, .end_or_release, .copy_or_move, .no_resource => {},
-        else => return items[i..],
-    };
-    return &.{};
-}
-
-const Linear = struct {
-    head: u32,
-    done: u32,
-
-    fn identify(items: []const isa.Instruction) ?Linear {
-        const entry = straight(items);
-        if (entry.len < 2 or entry[0].kind != .jmp or entry[1].kind != .label) return null;
-        const head = entry[1].operands[1].label;
-        if (entry[0].operands[1].label != head) return null;
-        const tail = straight(entry[2..]);
-        if (tail.len < 2 or tail[0].kind != .br or tail[1].kind != .label) return null;
-        const done = tail[1].operands[1].label;
-        const a = tail[0].operands[1].label;
-        const b = tail[0].operands[3].label;
-        if (head == done or !((a == head and b == done) or (b == head and a == done))) return null;
-        const exit = straight(tail[2..]);
-        if (exit.len != 1 or exit[0].kind != .return_) return null;
-        return .{ .head = head, .done = done };
-    }
-};
+const straight = effects.straight;
+const Linear = effects.Linear;
 
 const Diamond = struct { join: u32, common_release: bool };
 
@@ -144,7 +116,8 @@ pub const Blocks = struct {
             self.exits = .{ .plan = plan };
         }
         if (self.targets.count() == 2 and vb.backedge_labels.count() != 0) {
-            if (Linear.identify(body[0..count])) |loop| {
+            const candidate = if (self.exits) |*exits| exits.plan.loop else Linear.identify(body[0..count]);
+            if (candidate) |loop| {
                 if (vb.backedge_labels.contains(loop.head) and !vb.backedge_labels.contains(loop.done) and
                     self.targets.getPtr(loop.head).?.expected == 2 and self.targets.getPtr(loop.done).?.expected == 1)
                     self.linear = loop;
@@ -180,7 +153,7 @@ pub const Blocks = struct {
 
     /// A branch is discharged only after every target supplied its own
     /// continuation. Trial headers stay in targets until the next body;
-    /// only closeTrial can discharge their unique outstanding backedge.
+    /// only confirmTrial can discharge their unique outstanding backedge.
     pub fn closed(self: *const Blocks) bool {
         if (self.ready or self.next_question != null) return false;
         if (self.targets.count() == 0) return true;
@@ -245,50 +218,54 @@ pub const Blocks = struct {
         // Validate the entire backedge before either arm can be forwarded,
         // even when the exit is the first successor.
         var backedge: ?u32 = null;
+        var proof: ?ledger.ClosedTrial = null;
         if (vb.local_owners.trial != null) {
             const loop = self.linear orelse return pendingStep(vb);
             if (item.kind != .br or !vb.defined_labels.contains(loop.head)) return pendingStep(vb);
             const pending = self.targets.getPtr(loop.head) orelse return pendingStep(vb);
             const typed = vb.labels.getPtr(loop.head) orelse return pendingStep(vb);
-            if (!agrees(vb, &vb.local_owners, typed) or !pending.closeTrial(&vb.local_owners)) return pendingStep(vb);
+            if (!agrees(vb, &vb.local_owners, typed)) return pendingStep(vb);
+            proof = pending.confirmTrial(&vb.local_owners) orelse return pendingStep(vb);
             backedge = loop.head;
             self.closed_head = loop.head;
         }
         var result: schedule.Event = .edge;
         for (destinations(item), 0..) |slot, operand| {
             const target = slot orelse continue;
-            if (backedge == target) continue;
-            const pending = self.targets.getPtr(target);
-            const typed = vb.labels.getPtr(target);
-            if (pending == null or typed == null or vb.defined_labels.contains(target) or
-                (vb.backedge_labels.contains(target) and
-                    (self.linear == null or self.linear.?.head != target or item.kind != .jmp)) or
-                !agrees(vb, &vb.local_owners, typed.?))
-            {
-                // Still process a sibling with a valid projection.
-                result = .needs;
-                continue;
+            if (backedge != target) {
+                const pending = self.targets.getPtr(target);
+                const typed = vb.labels.getPtr(target);
+                if (pending == null or typed == null or vb.defined_labels.contains(target) or
+                    (vb.backedge_labels.contains(target) and
+                        (self.linear == null or self.linear.?.head != target or item.kind != .jmp)) or
+                    !agrees(vb, &vb.local_owners, typed.?))
+                {
+                    // Still process a sibling with a valid projection.
+                    result = .needs;
+                    continue;
+                }
+                if (target == self.direct_join and item.kind == .jmp and pending.?.seen == 0)
+                    self.first_arm = directArm(vb);
+                var paired = false;
+                if (target == self.release_join and item.kind == .jmp and self.alternatives == null) {
+                    self.alternatives = try pending.?.takeAlternatives(&vb.local_owners);
+                    paired = self.alternatives != null;
+                }
+                // takeAlternatives has already committed this edge, but it
+                // still owes the same source-bound successor observation.
+                if (!paired) try pending.?.observe(&vb.local_owners);
+                if (self.exits != null and !paired and pending.?.common == null) return error.WrongTextSuccessor;
             }
-            if (target == self.direct_join and item.kind == .jmp and pending.?.seen == 0)
-                self.first_arm = directArm(vb);
-            var paired = false;
-            if (target == self.release_join and item.kind == .jmp and self.alternatives == null) {
-                self.alternatives = try pending.?.takeAlternatives(&vb.local_owners);
-                paired = self.alternatives != null;
-            }
-            // takeAlternatives has already committed this edge, but it
-            // still owes the same source-bound successor observation.
-            if (!paired) try pending.?.observe(&vb.local_owners);
             if (self.exits) |*exits| {
-                // Only the ordinary incoming ledger establishes agreement.
-                // The plan binds this committed edge to its original source.
-                if (!vb.terminated or (!paired and pending.?.common == null)) return error.WrongTextSuccessor;
+                // A backedge was checked above instead of being forwarded.
+                // It still owes an event in the actual operand order.
+                if (!vb.terminated) return error.WrongTextSuccessor;
                 try exits.edge(vb, .{ .edge = .{
                     .from = raw,
                     .operand = operand,
                     .target = target,
                     .predecessor = vb.last_seen_label,
-                } }, null);
+                } }, null, proof);
             }
         }
         return result;
@@ -318,6 +295,13 @@ pub const Blocks = struct {
             }
             vb.local_owners.deinit();
             vb.local_owners = trial;
+            if (self.exits) |*exits| {
+                try exits.edge(vb, .{ .restored = .{
+                    .head = raw,
+                    .label = target,
+                    .predecessors = header.seen,
+                } }, null, null);
+            }
             return;
         }
         const removed = self.targets.fetchRemove(target) orelse return;
@@ -345,7 +329,7 @@ pub const Blocks = struct {
             vb.local_owners = common;
         }
         if (self.exits) |*exits| {
-            try exits.edge(vb, .{ .restored = .{ .head = raw, .label = target, .predecessors = pending.seen } }, pair);
+            try exits.edge(vb, .{ .restored = .{ .head = raw, .label = target, .predecessors = pending.seen } }, pair, null);
         }
     }
 };
