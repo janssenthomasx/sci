@@ -82,6 +82,7 @@ pub const Blocks = struct {
     ready: bool = false,
     linear: ?Linear = null,
     targets: std.AutoHashMapUnmanaged(u32, ledger.Incoming) = .empty,
+    next_field: ?effects.IntegerField = null,
     next_question: ?effects.ScalarPair = null,
 
     pub fn forRelease(self: *Blocks) ?*ledger.Alternatives {
@@ -164,6 +165,10 @@ pub const Blocks = struct {
             .action => |a| switch (a) {
                 .acquire, .move, .release, .lend, .end => return,
                 .handoff => return invalidate(vb),
+            },
+            .scalar_access => |access| {
+                if (access.kind == .write) self.next_field = access.field;
+                return;
             },
             .no_resource, .returned_input, .scalar_call, .scalar_unwrap, .conditional_release => return,
             .boundary => return invalidate(vb),

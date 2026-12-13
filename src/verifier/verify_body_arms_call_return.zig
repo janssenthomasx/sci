@@ -508,6 +508,53 @@ test "text dispatch: a checked direct return preserves the actual and another in
     }
 }
 
+test "text dispatch: adjacent initialized integer accesses keep the local exit proof" {
+    const a = std.testing.allocator;
+    const source =
+        \\@export route_by_measure(weight: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    store parcel+0, weight as u64
+        \\    quote = load parcel+0 as u64
+        \\    !parcel
+        \\    return quote
+        \\
+        \\@export route_by_pack(weight: i32) -> i32:
+        \\    parcel = alloc 8
+        \\    store parcel+4, weight as i32
+        \\    quote = load parcel+4 as i32
+        \\    !parcel
+        \\    return quote
+    ;
+    var flat = try @import("../flattener.zig").flatten(a, source);
+    defer flat.deinit(a);
+    for ([_]usize{ 1, 2 }) |jobs| {
+        counted_values.store(0, .monotonic);
+        const result = try @import("free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+        var owned = switch (result) {
+            .ok => |ok| ok,
+            .trap => return error.TestUnexpectedResult,
+        };
+        defer owned.deinit(a);
+        var releases: usize = 0;
+        for (owned.annotated) |step| switch (step.base.kind) {
+            .store => try std.testing.expectEqual(0, step.delta.changes.len),
+            .load => {
+                try std.testing.expectEqual(1, step.delta.changes.len);
+                try std.testing.expectEqual(step.base.operands[0].reg, step.delta.changes[0].reg);
+                try std.testing.expectEqual(maskOf(.active), step.delta.changes[0].after);
+            },
+            .release => {
+                try std.testing.expectEqual(1, step.delta.changes.len);
+                try std.testing.expectEqual(maskOf(.consumed), step.delta.changes[0].after);
+                releases += 1;
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(2, releases);
+        try std.testing.expectEqual(2, counted_values.load(.monotonic));
+    }
+}
+
 test "text dispatch: scalar returns account for straight-line and both explicit paths" {
     const a = std.testing.allocator;
     const source =

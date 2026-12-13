@@ -473,6 +473,8 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     // instructions. No stale store can follow a label or declaration.
     const question = joins.next_question;
     joins.next_question = null;
+    const previous_field = joins.next_field;
+    joins.next_field = null;
     const previous_store = vb.checked_store;
     vb.checked_store = null;
     const classified = vb.classified_lines[inst_idx];
@@ -744,7 +746,14 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
 
     const returns = @import("verify_body_arms_call_return.zig");
     const operand: returns.ReturnOperand = if (item.kind == .return_) returns.resolveReturn(vb, &item) else .literal;
-    const evidence = text_effects.LocalEvidence{
+    const stored = if (item.kind == .store) @import("verify_body_arms_alloc_borrow.zig").storeValue(vb, &item) else null;
+    var evidence = text_effects.LocalEvidence{
+        .previous_field = previous_field,
+        .scalar_access = if ((item.kind == .load or item.kind == .store) and vb.isOrdinaryTextBody() and
+            joins.targets.count() == 0 and vb.defined_labels.count() == 0)
+            text_effects.ScalarAccess.capture(vb, &item, stored, .before)
+        else
+            null,
         .loop_decl = if (vb.local_owners.trial != null) &vb.current_sig.? else null,
         .alternatives = joins.forRelease(),
         .previous_store = previous_store,
@@ -779,7 +788,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             if (try armLoad(vb, item, classified)) |r| return r;
         },
         .store => {
-            if (try armStore(vb, item, classified)) |r| return r;
+            if (try armStore(vb, item, classified, stored)) |r| return r;
         },
         .memcpy => {
             if (try armMemcpy(vb, item, classified)) |r| return r;
@@ -887,6 +896,9 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     var delta = try diffState(vb.allocator, snapshot_before, vb.state);
     errdefer delta.deinit(vb.allocator);
     if (plan) |step| {
+        // Only a selected access must re-prove its typed bindings. A
+        // mismatch here fails at commit; it cannot become an unknown.
+        if (step == .scalar_access) evidence.scalar_access = text_effects.ScalarAccess.capture(vb, &item, stored, .after);
         step.commit(evidence, &vb.local_owners, vb.state, delta.changes) catch |err| {
             if (err == error.OutOfMemory) return err;
             delta.deinit(vb.allocator);

@@ -467,11 +467,116 @@ pub const CheckedStore = struct {
     }
 };
 
+/// An initialized integer field is a property of this binding generation,
+/// not of its address, byte count or register. Only the next instruction
+/// can consume it; it is never stored in the CFG or the emitted program.
+pub const IntegerField = struct {
+    scope: u32,
+    owner: ledger.Ref,
+    token: ledger.ResourceId,
+    extent: u64,
+    offset: u64,
+    ty: sig.PrimType,
+
+    fn same(self: IntegerField, other: IntegerField) bool {
+        return self.owner.same(other.owner) and self.token == other.token and self.scope == other.scope and
+            self.extent == other.extent and self.offset == other.offset and self.ty == other.ty;
+    }
+
+    fn current(self: IntegerField, state: *const ledger.Ledger) bool {
+        if (state.incomplete or state.trial != null or state.localHeap(self.owner.place) != self.token or
+            state.receivedAt(self.owner.place)) return false;
+        return (state.directCount(self.owner) catch return false) == 0;
+    }
+};
+
+/// A store from an exactly matching by-value integer formal leaves all
+/// registers intact. An adjacent load into a fresh scalar changes only
+/// that scalar. Neither is a generic resource-free instruction.
+pub const ScalarAccess = struct {
+    field: IntegerField,
+    scalar: u32,
+    kind: enum { read, write },
+
+    fn initialized(self: ScalarAccess, previous: ?IntegerField) bool {
+        return self.kind == .write or (previous != null and self.field.same(previous.?));
+    }
+
+    pub fn capture(
+        vb: *const @import("verify_body_ctx.zig").VerifyBodyCtx,
+        item: *const isa.Instruction,
+        stored: ?u32,
+        phase: enum { before, after },
+    ) ?ScalarAccess {
+        const ops = item.operands;
+        if ((item.kind != .load and item.kind != .store) or ops[3] != .ty) return null;
+        const ty = sig.primTypeFromTag(ops[3].ty) orelse return null;
+        const width = switch (ty) {
+            .i8, .u8, .i16, .u16, .i32, .u32, .i64, .u64 => sig.primTypeBytes(ty),
+            else => return null,
+        };
+        const read = item.kind == .load;
+        const base: usize = @intFromBool(read);
+        if (ops[base] != .reg or ops[base + 1] != .imm_u64) return null;
+        const root = ops[base].reg;
+        const offset = ops[base + 1].imm_u64;
+        if (root >= vb.state.len or !vb.alloc_size_known[root]) return null;
+        const extent = vb.alloc_size[root];
+        if (offset > extent or width > extent - offset or offset % width != 0) return null;
+        const decl = if (vb.current_sig) |*d| d else return null;
+        const live = @import("clear_borrow_ctx.zig").liveBinding;
+        const state = &vb.local_owners;
+        const owner = localOwner(state, decl, live(vb, root)) orelse return null;
+        if (vb.state[root] != maskOf(.active) or vb.interior_offset_known[root] or vb.interior_next_sibling[root] != null) return null;
+        const field = IntegerField{
+            .scope = decl.id,
+            .owner = owner,
+            .token = state.localHeap(root) orelse return null,
+            .extent = extent,
+            .offset = offset,
+            .ty = ty,
+        };
+        if (!field.current(state)) return null;
+        const value = if (read) place(ops[0]) catch return null else stored orelse return null;
+        if (value >= vb.state.len or value >= decl.reg_ids.len or state.current(value) != null) return null;
+        const slot = live(vb, value);
+        if (slot.locks != 0 or slot.origins != null or slot.interior_parent != null or slot.interior_root != null or
+            slot.interior_first_child != null or vb.interior_next_sibling[value] != null or
+            vb.interior_offset_known[value] or vb.alloc_size_known[value]) return null;
+        if (read) {
+            if (value < decl.params.len) return null;
+        } else {
+            if (value >= decl.params.len or value >= decl.param_ids.len or decl.param_ids[value] != decl.reg_ids[value]) return null;
+            if (parameter(decl.params[value]) != .scalar or decl.params[value].ty != ty) return null;
+        }
+        if (read and phase == .before) {
+            if (slot.state != 0 or slot.flags != 0) return null;
+        } else if (slot.state != maskOf(.active) or slot.flags != regs.regFlagEphemeralScalar) return null;
+        return .{ .field = field, .scalar = value, .kind = if (read) .read else .write };
+    }
+
+    fn confirm(self: ScalarAccess, evidence: LocalEvidence, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
+        const checked = evidence.scalar_access orelse return error.MissingProof;
+        if (self.field.scope != evidence.scope or !self.initialized(evidence.previous_field)) return error.MissingProof;
+        if (!self.field.same(checked.field) or !self.field.current(state)) return error.StaleBinding;
+        if (self.kind != checked.kind or self.scalar != checked.scalar or state.current(self.scalar) != null) return error.UnexpectedChange;
+        try evidence.checkRoot(after, self.field.owner.place, 0, null);
+        if (self.scalar >= after.len or after[self.scalar] != maskOf(.active)) return error.MissingEvidence;
+        switch (self.kind) {
+            .write => if (changes.len != 0) return error.UnexpectedChange,
+            .read => if (changes.len != 1 or changes[0].reg != self.scalar or changes[0].before != 0 or
+                changes[0].after != maskOf(.active)) return error.UnexpectedChange,
+        }
+    }
+};
+
 /// The typed arm maintains these slices in place. Check them both before
 /// and after the instruction: a second reader changes only a count, so a
 /// mask delta alone does not suffice. A scope is a resolved declaration
 /// in this verification session, not a line or an allocation identifier.
 pub const LocalEvidence = struct {
+    previous_field: ?IntegerField = null,
+    scalar_access: ?ScalarAccess = null,
     previous_store: ?CheckedStore = null,
     loop_decl: ?*const sig.FunctionSig = null,
     alternatives: ?*ledger.Alternatives = null,
@@ -542,6 +647,7 @@ pub const LocalPlan = union(enum) {
     action: ledger.Action,
     conditional_release: struct { scope: u32, before: u16, drops: [2]ledger.Alternatives.Drop },
     returned_input: ReturnedInput,
+    scalar_access: ScalarAccess,
     scalar_call: ScalarPair,
     scalar_unwrap: ScalarPair,
     // Not projected here. Preserve the reason; this is not a no-op.
@@ -602,6 +708,7 @@ pub const LocalPlan = union(enum) {
                 try paths.confirm(p.drops, state);
             },
             .returned_input => |input| try input.confirm(evidence.scope, state, after, changes),
+            .scalar_access => |access| try access.confirm(evidence, state, after, changes),
             .scalar_call => |pair| try pair.confirm(false, evidence.scope, state, after, changes),
             .scalar_unwrap => |pair| try pair.confirm(true, evidence.scope, state, after, changes),
             .action => |a| {
@@ -666,6 +773,12 @@ pub const LocalPlan = union(enum) {
 pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, before: []const u16, flags: []const u8, evidence: LocalEvidence) !LocalPlan {
     const why = rule(item.kind);
     switch (why) {
+        .read, .write => {
+            const access = evidence.scalar_access orelse return .{ .needs = why };
+            if (item.kind != (if (access.kind == .read) isa.InstKind.load else isa.InstKind.store)) return error.NeedsAccessProof;
+            if (!access.initialized(evidence.previous_field)) return .{ .needs = why };
+            return .{ .scalar_access = access };
+        },
         .no_resource, .acquire => {},
         .lend => {
             const source = if (item.operands[1] == .reg) item.operands[1] else item.operands[2];
@@ -740,6 +853,50 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
     if (action) |a| return .{ .action = a };
     if (why != .no_resource) return error.MissingProof;
     return .no_resource;
+}
+
+test "text dispatch: integer fields retain the actual owner only with matching typed evidence" {
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const root = (try state.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
+    const token = state.localHeap(1).?;
+    const field = IntegerField{ .scope = 11, .owner = root, .token = token, .offset = 4, .extent = 8, .ty = .i32 };
+    const writer = LocalPlan{ .scalar_access = .{ .field = field, .scalar = 0, .kind = .write } };
+    const reader = LocalPlan{ .scalar_access = .{ .field = field, .scalar = 2, .kind = .read } };
+    const active = maskOf(.active);
+    const loaded = [_]u16{ active, active, active };
+    const delta = [_]regs.RegStateChange{.{ .reg = 2, .before = 0, .after = active }};
+    var proof = LocalEvidence{
+        .scope = 11,
+        .origins = &.{ null, null, null },
+        .locks = &.{ 0, 0, 0 },
+        .scalar_access = writer.scalar_access,
+    };
+    try writer.commit(proof, &state, &.{ active, active, 0 }, &.{});
+    try testing.expectError(error.UnexpectedChange, writer.commit(proof, &state, &loaded, &delta));
+    proof.scalar_access = reader.scalar_access;
+    try testing.expectError(error.MissingProof, reader.commit(proof, &state, &loaded, &delta));
+    proof.previous_field = field;
+    proof.previous_field.?.offset = 0;
+    try testing.expect(!reader.scalar_access.initialized(proof.previous_field));
+    proof.previous_field = field;
+    proof.previous_field.?.ty = .u32;
+    try testing.expect(!reader.scalar_access.initialized(proof.previous_field));
+    proof.previous_field = field;
+    try testing.expectError(error.UnexpectedChange, reader.commit(proof, &state, &loaded, &.{}));
+    try reader.commit(proof, &state, &loaded, &delta);
+    try testing.expectEqual(token, state.localHeap(1).?);
+    try testing.expectEqual(1, state.outstanding());
+    const loan = (try state.apply(.{ .lend = .{ .from = root, .to = 3, .scope = 11, .access = .shared } })).?;
+    try testing.expect(!field.current(&state));
+    _ = try state.apply(.{ .end = loan });
+    _ = try state.apply(.{ .release = root });
+    const next = (try state.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
+    try testing.expectError(error.StaleBinding, reader.commit(proof, &state, &loaded, &delta));
+    try testing.expectEqual(1, state.outstanding());
+    _ = try state.apply(.{ .release = next });
+    try state.checkExit();
 }
 
 test "text dispatch: local plans bind both sides before committing, with no fallback" {

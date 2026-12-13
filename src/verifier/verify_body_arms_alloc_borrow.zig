@@ -91,7 +91,15 @@ pub fn armLoad(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
     return null;
 }
 
-pub fn armStore(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
+/// The ledger and the typed read must use the very same scoped value.
+pub fn storeValue(vb: *const VerifyBodyCtx, item: *const inst.Instruction) ?u32 {
+    const value = item.operands[2];
+    if (value != .text or !isIdentLike(value.text)) return null;
+    const scope = if (vb.current_scope) |*s| s else return null;
+    return resolveScopedRegId(scope, &vb.metadata.symbols, value.text);
+}
+
+pub fn armStore(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, resolved: ?u32) !?VerifyBodyResult {
     if (vb.sax_context) |ctx| {
         const trimmed = std.mem.trim(u8, item.raw_text, " \t\r");
         if (std.mem.startsWith(u8, trimmed, "store state+") and !vb.current_is_ffi_wrapper) {
@@ -108,14 +116,10 @@ pub fn armStore(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifi
             vb.state[origin_idx] = maskOf(.locked_mut);
         }
     }
-    if (item.operands[2] == .text and isIdentLike(item.operands[2].text)) {
-        if (vb.current_scope) |scope| {
-            if (resolveScopedRegId(&scope, &vb.metadata.symbols, item.operands[2].text)) |value_id| {
-                if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, item.operands[2].text, value_id, vb.state, vb.flags)) |tr| return tr;
-                if (vb.isOrdinaryTextBody()) {
-                    vb.checked_store = @import("text_effects.zig").CheckedStore.capture(&vb.local_owners, &item, value_id, vb.flags);
-                }
-            }
+    if (resolved) |value_id| {
+        if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, item.operands[2].text, value_id, vb.state, vb.flags)) |tr| return tr;
+        if (vb.isOrdinaryTextBody()) {
+            vb.checked_store = @import("text_effects.zig").CheckedStore.capture(&vb.local_owners, &item, value_id, vb.flags);
         }
     }
     return null;
