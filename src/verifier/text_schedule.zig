@@ -135,7 +135,7 @@ pub const Selection = union(enum) {
         issuer: *const regs.CollectResult,
         input: []const isa.Instruction,
         plans: []const effects.ExitPlan,
-        calls: []const effects.ExitPlan.CallProof,
+        calls: []effects.ExitPlan.CallProof,
     },
 
     pub fn deinit(self: Selection, allocator: std.mem.Allocator) void {
@@ -155,8 +155,7 @@ pub const Selection = union(enum) {
         var moved = false;
         var has_loop = false;
         var has_fallible = false;
-        var has_owner = false;
-        var pairs: usize = 0;
+        var endpoints: usize = 0;
         defer if (!moved) allocator.free(plans);
         for (decls, starts, 0..) |*decl, start, i| {
             const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
@@ -171,11 +170,10 @@ pub const Selection = union(enum) {
             plans[i] = goal;
             has_loop = has_loop or goal.loop != null;
             has_fallible = has_fallible or decl.return_fallible;
-            has_owner = has_owner or goal.send != null or goal.receive != null;
-            pairs += @intFromBool(goal.send != null);
+            endpoints += @intFromBool(goal.send != null or goal.receive != null);
         }
         if (has_fallible and !effects.ExitPlan.linkQuestions(plans)) return .compatibility;
-        if (has_owner and !effects.ExitPlan.linkOwners(plans)) return .compatibility;
+        if (endpoints != 0 and !effects.ExitPlan.linkOwners(plans)) return .compatibility;
         if (has_loop and starts.len > 1) {
             // The existing typed backedge inventory is worker-wide. Do
             // not issue a strict loop plan whose label could be mistaken
@@ -187,14 +185,14 @@ pub const Selection = union(enum) {
                 if ((try labels.getOrPut(allocator, item.operands[1].label)).found_existing) return .compatibility;
             }
         }
-        // Only exact one-to-one pairs have survived linkOwners. Each
-        // endpoint has its own slot, written once by its body worker.
-        const calls = try allocator.alloc(effects.ExitPlan.CallProof, pairs);
+        // A leaf and each of its independent callers have distinct slots,
+        // each written only by that declaration's own worker.
+        const calls = try allocator.alloc(effects.ExitPlan.CallProof, endpoints);
         @memset(calls, .{});
         var next: usize = 0;
-        if (pairs != 0) for (plans) |*p| {
-            if (p.send) |*edge| {
-                edge.pair = &calls[next];
+        if (endpoints != 0) for (plans) |*p| {
+            if (p.send != null or p.receive != null) {
+                p.attach(&calls[next]);
                 next += 1;
             }
         };
@@ -241,9 +239,7 @@ pub const Selection = union(enum) {
                 // Only after the complete source and all typed bodies
                 // match. Discharge each dependency leaf first, regardless
                 // of declaration order or worker completion order.
-                for (plan.calls) |*pair| {
-                    if (!pair.verify(plan.issuer, plan.input, result)) return error.MissingTextReceiver;
-                }
+                if (!effects.ExitPlan.CallProof.resolve(plan.calls, plan.issuer, plan.input, result)) return error.MissingTextReceiver;
                 return .{ .strict = .{
                     .input = plan.input,
                     .annotated = result.annotated,
@@ -939,9 +935,10 @@ test "text dispatch: one actual handoff to one releasing receiver forms a strict
         \\    return charged
     ;
     for ([_][]const u8{
-        receive ++ "\n\n" ++ send, send ++ "\n\n" ++ receive,
-        receive,                   receive ++ "\n\n" ++ send ++ "\n\n" ++ extra,
-    }, [_]bool{ true, true, false, false }) |source, strict| {
+        receive ++ "\n\n" ++ send,                    send ++ "\n\n" ++ receive,
+        receive,                                      receive ++ "\n\n" ++ send ++ "\n\n" ++ extra,
+        extra ++ "\n\n" ++ receive ++ "\n\n" ++ send, send ++ "\n\n" ++ extra ++ "\n\n" ++ receive,
+    }, [_]bool{ true, true, false, true, true, true }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -970,9 +967,10 @@ test "text dispatch: a single read borrows one initialized field and returns a n
         \\    return charge
     ;
     for ([_][]const u8{
-        leaf ++ "\n\n" ++ sender, sender ++ "\n\n" ++ leaf,
-        leaf,                     leaf ++ "\n\n" ++ sender ++ "\n\n" ++ another,
-    }, [_]bool{ true, true, false, false }) |source, strict| {
+        leaf ++ "\n\n" ++ sender,                      sender ++ "\n\n" ++ leaf,
+        leaf,                                          leaf ++ "\n\n" ++ sender ++ "\n\n" ++ another,
+        another ++ "\n\n" ++ leaf ++ "\n\n" ++ sender, sender ++ "\n\n" ++ another ++ "\n\n" ++ leaf,
+    }, [_]bool{ true, true, false, true, true, true }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
