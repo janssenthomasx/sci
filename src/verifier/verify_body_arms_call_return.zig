@@ -17,7 +17,7 @@ const hasInteriorTree = @import("const_trap.zig").hasInteriorTree;
 const isConstData = @import("reg_state_change.zig").isConstData;
 const isIdentLike = @import("reg_state_change.zig").isIdentLike;
 const isImmutableConst = @import("reg_state_change.zig").isImmutableConst;
-const isStackAllocated = @import("collect_metadata.zig").isStackAllocated;
+const isFrameBound = @import("collect_metadata.zig").isFrameBound;
 const maskOf = @import("reg_state_change.zig").maskOf;
 const packageGrantAllowsEntry = @import("sax_trap_report.zig").packageGrantAllowsEntry;
 const packageGrantEntry = @import("sax_trap_report.zig").packageGrantEntry;
@@ -136,7 +136,7 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
                                 return constTrap(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, vb.state[arg_reg_idx], "immutable registers cannot be moved");
                             }
                             if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
-                            if (isStackAllocated(vb.flags, vb.origins, vb.state, arg_id)) {
+                            if (isFrameBound(vb.flags, vb.origins, vb.state, arg_id)) {
                                 return trapReport(.stack_escape, item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, maskOf(.active), vb.state[@intCast(arg_id)], "stack allocation cannot be passed by move", null);
                             }
                             const move_arg_reg_idx: usize = @intCast(arg_id);
@@ -303,7 +303,7 @@ pub fn armReturn(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
             if ((vb.state[idx] & maskOf(.borrow_view)) == 0 and hasActiveBorrowRefs(vb.locks, ret_id)) {
                 return trapReport(.borrow_conflict, item, vb.current_function_text, vb.current_is_ffi_wrapper, ret_name, maskOf(.active), vb.state[idx], "borrow rules reject this access", null);
             }
-            if (isStackAllocated(vb.flags, vb.origins, vb.state, ret_id)) {
+            if (isFrameBound(vb.flags, vb.origins, vb.state, ret_id)) {
                 return trapReport(.stack_escape, item, vb.current_function_text, vb.current_is_ffi_wrapper, ret_name, maskOf(.active), vb.state[idx], "stack allocation cannot be returned", null);
             }
             if ((vb.flags[idx] & regFlagRawPointer) == 0) {
@@ -340,7 +340,7 @@ pub fn armReturn(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
                     if ((vb.state[idx] & maskOf(.borrow_view)) == 0 and hasActiveBorrowRefs(vb.locks, ret_id)) {
                         return trapReport(.borrow_conflict, item, vb.current_function_text, vb.current_is_ffi_wrapper, ret_name, maskOf(.active), vb.state[idx], "borrow rules reject this access", null);
                     }
-                    if (isStackAllocated(vb.flags, vb.origins, vb.state, ret_id)) {
+                    if (isFrameBound(vb.flags, vb.origins, vb.state, ret_id)) {
                         return trapReport(.stack_escape, item, vb.current_function_text, vb.current_is_ffi_wrapper, ret_name, maskOf(.active), vb.state[idx], "stack allocation cannot be returned", null);
                     }
                     if ((vb.flags[idx] & regFlagRawPointer) == 0) {

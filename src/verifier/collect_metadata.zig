@@ -15,6 +15,8 @@ const classifier = @import("../flattener/line_classifier.zig");
 const symbol = @import("../flattener/symbol.zig");
 
 const CollectResult = @import("reg_state_change.zig").CollectResult;
+const derivedFrameFlag = @import("reg_state_change.zig").derivedFrameFlag;
+const LabelStateChange = @import("reg_state_change.zig").LabelStateChange;
 const InteriorContext = @import("reg_state_change.zig").InteriorContext;
 const VerifyBodyResult = @import("reg_state_change.zig").VerifyBodyResult;
 const addScopeReg = @import("sax_trap_report.zig").addScopeReg;
@@ -40,6 +42,7 @@ const parseInstructionCallForVerifier = @import("sax_trap_report.zig").parseInst
 const regFlagBranchCondition = @import("reg_state_change.zig").regFlagBranchCondition;
 const regFlagEphemeralScalar = @import("reg_state_change.zig").regFlagEphemeralScalar;
 const regFlagRawPointer = @import("reg_state_change.zig").regFlagRawPointer;
+const regFlagFrameAddress = @import("reg_state_change.zig").regFlagFrameAddress;
 const regFlagStackAlloc = @import("reg_state_change.zig").regFlagStackAlloc;
 const trapReport = @import("snapshot_merge_state_in_scope.zig").trapReport;
 
@@ -454,6 +457,12 @@ pub fn isStackAllocated(flags: []const u8, origins: []const ?u32, state: []const
     return false;
 }
 
+/// Only use this stronger predicate for ownership crossing a boundary.
+/// Releasing a temporary view is not the same as freeing its allocation.
+pub fn isFrameBound(flags: []const u8, origins: []const ?u32, state: []const u16, id: u32) bool {
+    return (flags[id] & regFlagFrameAddress) != 0 or isStackAllocated(flags, origins, state, id);
+}
+
 pub fn readCheck(
     item: inst.Instruction,
     function_text: ?[]const u8,
@@ -540,7 +549,7 @@ pub fn assignValueCtx(
     clearInteriorOffsetMeta(interior, id);
     clearAllocSizeMeta(interior, id);
     state[idx] = mask;
-    flags[idx] &= ~(regFlagBranchCondition | regFlagEphemeralScalar);
+    flags[idx] &= ~(regFlagBranchCondition | regFlagEphemeralScalar | regFlagFrameAddress);
     return null;
 }
 
@@ -579,7 +588,13 @@ pub fn consumeSourceValueCtx(
     if (isConstData(flags, id)) {
         return constTrap(item, function_text, is_ffi_wrapper, name, state[idx], "immutable registers cannot be moved");
     }
-    if (isStackAllocated(flags, origins, state, id)) {
+    // Local assignments preserve derived provenance on their destination.
+    // Keep the existing direct-allocation rule for those assignments.
+    const frame_bound = if (item.kind == .assign)
+        isStackAllocated(flags, origins, state, id)
+    else
+        isFrameBound(flags, origins, state, id);
+    if (frame_bound) {
         return trapReport(.stack_escape, item, function_text, is_ffi_wrapper, name, maskOf(.active), state[idx], "stack allocation cannot be moved out of its function", null);
     }
     if ((flags[idx] & regFlagRawPointer) != 0) return null;
@@ -635,4 +650,51 @@ pub fn setBorrowState(state: []u16, flags: []u8, origins: []?u32, locks: []u16, 
     const src_immutable = if (isConstData(flags, src)) 0 else (state[src_idx] & maskOf(.immutable));
     if (src_immutable == 0 and state[src_idx] != maskOf(.active)) return;
     state[src_idx] = (if (is_mut) maskOf(.locked_mut) else maskOf(.locked_read)) | src_immutable;
+}
+
+pub fn mergeFrameAddresses(changes: []LabelStateChange, state: []const u16, flags: []const u8) void {
+    const live = maskOf(.active) | maskOf(.locked_read) | maskOf(.locked_mut);
+    for (changes) |*change| {
+        if ((change.state orelse 0) & live == 0 or state[change.reg] & live == 0) continue;
+        const address = derivedFrameFlag(flags[change.reg]);
+        if (address != 0) change.flags = (change.flags orelse 0) | address;
+    }
+}
+
+test "text frame: address provenance and local cleanup are independent" {
+    const expect = std.testing.expect;
+    const active = maskOf(.active);
+    const view = active | maskOf(.borrow_view);
+    const first = derivedFrameFlag(regFlagStackAlloc);
+    const next = derivedFrameFlag(first | regFlagBranchCondition);
+    try expect(first == regFlagFrameAddress and next == first);
+    const flags = [_]u8{ regFlagStackAlloc, first, next, 0, 0, regFlagEphemeralScalar, regFlagRawPointer };
+    const state = [_]u16{ maskOf(.locked_read), view, view, active, view | maskOf(.locked_read), active, active };
+    const origins = [_]?u32{ null, 0, 1, null, 4, null, null };
+    for (0..3) |i| try expect(isFrameBound(&flags, &origins, &state, @intCast(i)));
+    // The nested view is frame-bound, but not a stack allocation.
+    try expect(!isStackAllocated(&flags, &origins, &state, 2));
+    // Heap owner, caller self-borrow, loaded scalar and independent pointer.
+    for (3..flags.len) |i| {
+        try expect(!isFrameBound(&flags, &origins, &state, @intCast(i)));
+        try expect(derivedFrameFlag(flags[i]) == 0);
+    }
+}
+
+test "text frame: a forward join carries lifetime but not allocation ownership" {
+    const expect = std.testing.expect;
+    const active = maskOf(.active);
+    const consumed = maskOf(.consumed);
+    var changes = [_]LabelStateChange{
+        .{ .reg = 0, .state = active, .flags = regFlagBranchCondition },
+        .{ .reg = 1, .state = active, .flags = regFlagFrameAddress },
+        .{ .reg = 2, .state = consumed },
+        .{ .reg = 3, .state = active },
+    };
+    const incoming = [_]u8{ regFlagStackAlloc, 0, regFlagFrameAddress, regFlagFrameAddress };
+    mergeFrameAddresses(&changes, &.{ active, active, active, consumed }, &incoming);
+    try expect(changes[0].flags == regFlagBranchCondition | regFlagFrameAddress);
+    try expect(changes[1].flags == regFlagFrameAddress);
+    try expect(changes[2].flags == null and changes[3].flags == null);
+    try expect(changes[0].state == active and changes[0].origins == null and changes[0].locks == null);
 }

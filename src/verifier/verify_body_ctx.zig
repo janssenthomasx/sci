@@ -64,4 +64,17 @@ pub const VerifyBodyCtx = struct {
     package_grants: []const pkg_manifest.RequireEntry,
     sax_context: ?SaxValidationContext,
     default_immutable: bool,
+
+    pub fn tracksFrameAddresses(self: *const VerifyBodyCtx) bool {
+        if (!self.metadata.text_borrow_params or self.current_is_ffi_wrapper) return false;
+        const decl = self.current_sig orelse return false;
+        return decl.kind == .normal;
+    }
+
+    /// Only address-preserving operations call this. Loading or taking a
+    /// field reads its contents, which have independent ownership.
+    pub fn derivedAddress(self: *const VerifyBodyCtx, src: u32) u8 {
+        if (!self.tracksFrameAddresses()) return 0;
+        return @import("reg_state_change.zig").derivedFrameFlag(self.flags[src]);
+    }
 };

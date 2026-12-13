@@ -36,6 +36,7 @@ const hasInteriorTree = @import("const_trap.zig").hasInteriorTree;
 const isConstData = @import("reg_state_change.zig").isConstData;
 const isDecl = @import("const_trap.zig").isDecl;
 const isImmutableConst = @import("reg_state_change.zig").isImmutableConst;
+const isFrameBound = @import("collect_metadata.zig").isFrameBound;
 const isStackAllocated = @import("collect_metadata.zig").isStackAllocated;
 const maskOf = @import("reg_state_change.zig").maskOf;
 const readCheck = @import("collect_metadata.zig").readCheck;
@@ -143,7 +144,7 @@ pub fn consumeAtContractBoundaryCtx(
     if (hasActiveBorrowRefs(locks, id)) {
         return trapReport(.borrow_conflict, item, function_text, is_ffi_wrapper, name, maskOf(.active), state[idx], "borrow rules reject this access", null);
     }
-    if (isStackAllocated(flags, origins, state, id)) {
+    if (isFrameBound(flags, origins, state, id)) {
         return trapReport(.stack_escape, item, function_text, is_ffi_wrapper, name, maskOf(.active), state[idx], "stack allocation cannot cross a native escape boundary", null);
     }
 

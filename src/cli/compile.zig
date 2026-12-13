@@ -333,9 +333,9 @@ pub const SourceVerifier = enum {
     pristine,
 
     pub fn digest(self: SourceVerifier, flat: *const flattener.FlattenResult, default_immutable: bool) [32]u8 {
-        // Older domains predate the caller-proof join check. Keep
+        // Older domains predate the text frame-address check. Keep
         // bit zero for the immutability mode.
-        const domain: u8 = if (self == .text) 8 else 0;
+        const domain: u8 = if (self == .text) 10 else 0;
         return incr_verify.hashInstructionsMode(flat.instructions, verifyModeByte(default_immutable) | domain);
     }
 

@@ -550,6 +550,13 @@ pub const regFlagStackAlloc: u8 = 0x02;
 pub const regFlagImmutable: u8 = 0x04;
 pub const regFlagBranchCondition: u8 = 0x08;
 pub const regFlagEphemeralScalar: u8 = 0x10;
+/// A derived address has the frame's lifetime, NOT the allocation's
+/// ownership or its local release/exit exemptions. Verifier flags only.
+pub const regFlagFrameAddress: u8 = 0x20;
+
+pub fn derivedFrameFlag(source: u8) u8 {
+    return if (source & (regFlagStackAlloc | regFlagFrameAddress) != 0) regFlagFrameAddress else 0;
+}
 
 pub const InteriorContext = struct {
     state: []u16,

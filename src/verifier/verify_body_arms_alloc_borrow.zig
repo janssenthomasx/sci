@@ -275,6 +275,7 @@ pub fn armPtrAdd(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
         }
     }
     const src_idx: usize = @intCast(item.operands[1].reg);
+    const derived = vb.derivedAddress(item.operands[1].reg);
     const has_field_identity = (vb.state[src_idx] & (maskOf(.active) | maskOf(.borrow_view) | maskOf(.locked_read) | maskOf(.locked_mut) | maskOf(.interior_ptr))) != 0;
     const has_borrow_lifetime = (vb.state[src_idx] & (maskOf(.borrow_view) | maskOf(.ffi_borrow) | maskOf(.interior_ptr))) != 0 or hasInteriorTree(vb.state, vb.interior_first_child, item.operands[1].reg);
     // Static OOB check before linking the child: forming an
@@ -289,7 +290,7 @@ pub fn armPtrAdd(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
     if (has_field_identity) {
         setInteriorOffsetFromBase(&vb.interior, item.operands[1].reg, item.operands[0].reg, staticByteOffset(item.operands[2]));
     }
-    vb.flags[@intCast(item.operands[0].reg)] = 0;
+    vb.flags[@intCast(item.operands[0].reg)] = derived;
     return null;
 }
 
@@ -321,8 +322,10 @@ pub fn armBorrow(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
             return trapReport(.double_mutable_borrow, item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[2], maskOf(.active), vb.state[source_idx], "cannot borrow mut more than once", null);
         }
     }
+    const derived = vb.derivedAddress(source_reg);
     if (assignValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags, maskOf(.active) | maskOf(.borrow_view), &vb.interior)) |tr| return tr;
     setBorrowState(vb.state, vb.flags, vb.origins, vb.locks, item.operands[0].reg, source_reg, is_mut, false);
+    vb.flags[item.operands[0].reg] |= derived;
     return null;
 }
 
