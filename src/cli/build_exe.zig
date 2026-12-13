@@ -1,6 +1,7 @@
 const std = @import("std");
 const recordMetricMemoryEnd = @import("compile.zig").recordMetricMemoryEnd;
 const CompileMetrics = @import("types.zig").CompileMetrics;
+const NativeSource = @import("text_unit.zig").NativeSource;
 const projectCacheHit = @import("compile.zig").projectCacheHit;
 const writeMemoryStageSampleForOptions = @import("compile.zig").writeMemoryStageSampleForOptions;
 const intermediateArtifactPath = @import("build_lib.zig").intermediateArtifactPath;
@@ -75,7 +76,7 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
     const artifact_path = try intermediateArtifactPath(allocator, out_path);
     defer allocator.free(artifact_path);
 
-    if (cache_key) |key| {
+    if (NativeSource.classify(source_path).wholeLookup(ProjectCacheKey, cache_key)) |key| {
         if (try projectCacheHit(allocator, project_root, .build_exe, key, artifact_path, out_path)) {
             try makeExecutable(out_path);
             if (diagnostics_mode == .json or compile_options.mem_report) {
@@ -123,10 +124,10 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
             // per-function object cache (buildIncrementalObject):
             // only functions whose body/signature changed are
             // re-emitted to LLVM; the cached .o files are merged
-            // (ld -r) and linked into the exe. The whole-artifact
-            // build-exe cache above still serves the no-op case and
-            // the entry is stored below, like the CGU path (which
-            // likewise produces no whole-module bitcode artifact).
+            // (ld -r) and linked into the exe. This is separate from
+            // whole-artifact reuse. We still store a whole-product
+            // entry below, like the CGU path, which likewise produces
+            // no whole-module bitcode artifact.
             // --target is rejected, like build-obj --incremental.
             if (incremental) {
                 if (compile_options.target_triple != null) {
@@ -172,7 +173,6 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
                 try writeSuccessDiagnostics(stderr, metrics, diagnostics_mode);
                 return 0;
             }
-
 
             const worker_count = blk: {
                 if (compile_options.jobs) |j| {
@@ -384,13 +384,9 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
                 recordMetricMemoryEnd(&metrics);
                 if (metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "end", memory.end_rss_bytes, memoryEndPrevious(memory));
                 finishProfileMetrics(&metrics, emit_ns, link_ns, if (total_start) |start| elapsedNs(start) else null);
-                // CGU emission produces no whole-module bitcode artifact, so
-                // record the linked executable as the artifact payload: the
-                // build-exe cache entry must still be stored, otherwise every
-                // --jobs build misses the cache and recompiles from scratch.
-                // The hit path consumes output.bin; artifact.sa.bc is only
-                // restored to the intermediate path, which build-exe does
-                // not read back.
+                // Keep the CGU store layout: no whole-module bitcode is
+                // produced, so both stored entries carry the linked image.
+                // This is not a reason to restore a previous text build.
                 if (cache_key) |key| try projectCacheStore(allocator, project_root, .build_exe, key, out_path, out_path);
             } else {
                 try ensureParentDir(artifact_path);
@@ -457,7 +453,7 @@ pub fn executeBuildObj(allocator: std.mem.Allocator, source_path: []const u8, ou
     const artifact_path = try intermediateArtifactPath(allocator, out_path);
     defer allocator.free(artifact_path);
 
-    if (cache_key) |key| {
+    if (NativeSource.classify(source_path).wholeLookup(ProjectCacheKey, cache_key)) |key| {
         if (try projectCacheHit(allocator, project_root, .build_obj, key, artifact_path, out_path)) {
             if (diagnostics_mode == .json or compile_options.mem_report) {
                 const metrics = CompileMetrics{ .compile_tokens = 0, .instruction_count = 0, .phases = if (compile_options.profile) .{ .load_ns = 0, .setup_ns = 0, .flatten_ns = 0, .verify_ns = 0, .emit_ns = 0, .link_ns = 0, .total_ns = if (total_start) |start| elapsedNs(start) else null } else null, .memory = cacheHitMemoryMetrics(compile_options.mem_report), .cache = .{ .kind = BuildCacheKind.build_obj.dirName(), .hit = true } };

@@ -4,6 +4,28 @@
 //! produced payload, stream digest or cache verdict as evidence.
 const std = @import("std");
 
+/// Dispatch, consumption and whole-product cache lookup must agree on
+/// which native builds require a freshly checked text unit.
+pub const NativeSource = enum {
+    text,
+    binary,
+
+    pub fn classify(path: []const u8) NativeSource {
+        return if (std.mem.endsWith(u8, path, ".sab")) .binary else .text;
+    }
+
+    /// The v1 project manifest describes the stored bytes, not their
+    /// derivation from this job's checked actions. Even a successful new
+    /// check cannot confer that provenance on an old product. Keep the
+    /// original key for stores, never for restoring whole text products.
+    pub fn wholeLookup(self: NativeSource, comptime Key: type, store_key: ?Key) ?Key {
+        return switch (self) {
+            .text => null,
+            .binary => store_key,
+        };
+    }
+};
+
 // A library build also borrows the exact parsed export contract. This
 // binds a request, not a statement that external ABI pairs were audited.
 pub fn Product(comptime Contract: type, comptime Linkage: type) type {
@@ -127,4 +149,17 @@ test "text unit: library linkage and the exact parsed interface are bound" {
     var matched = Example{ .request = request };
     const c = (try matched.run(std.testing.allocator)).ok;
     try std.testing.expectEqual(6, (try c.take(&matched)).annotations);
+}
+
+test "text unit: a project key cannot deliver a whole checked text product" {
+    const source = NativeSource.classify("orders.sa");
+    const key: ?u64 = 17;
+    try std.testing.expect(source.wholeLookup(u64, null) == null);
+    for ([_]@FieldType(ExampleRequest, "kind"){ .object, .executable }) |kind| {
+        var job = Example{ .request = .{ .module = "orders", .immutable = true, .kind = kind } };
+        try std.testing.expect(source.wholeLookup(u64, key) == null);
+        const a = (try job.run(std.testing.allocator)).ok;
+        try std.testing.expectEqual(6, (try a.take(&job)).annotations);
+        try std.testing.expect(source.wholeLookup(u64, key) == null);
+    }
 }

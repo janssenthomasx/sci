@@ -38,6 +38,7 @@ const writeMemoryStageSampleForOptions = @import("compile.zig").writeMemoryStage
 const CompileOk = @import("types.zig").CompileOk;
 const Source = struct { source_path: []const u8, options: CompileOptions };
 
+const NativeSource = @import("text_unit.zig").NativeSource;
 const EmitKind = @import("text_unit.zig").Product(@import("types.zig").LibContract, @import("types.zig").LibKind);
 const NativeRequest = struct {
     kind: EmitKind,
@@ -66,7 +67,7 @@ const NativeInput = union(enum) {
     // borrow the same checked result, never a separate receipt or flat.
     pub fn take(self: *NativeInput, allocator: std.mem.Allocator, job: *NativeJob, comptime kind: std.meta.Tag(EmitKind), stderr: anytype) !?*const CompileOk {
         if (std.meta.activeTag(job.request.kind) != kind) return error.WrongCompilation;
-        const binary = std.mem.endsWith(u8, job.request.source.source_path, ".sab");
+        const binary = NativeSource.classify(job.request.source.source_path) == .binary;
         const result: *const CompileOk = switch (self.*) {
             .text => |*unit| if (!binary) try unit.take(job) else return error.WrongCompilation,
             .binary => |*other| if (binary) other else return error.WrongCompilation,
@@ -101,7 +102,7 @@ const NativeResult = union(enum) { ok: NativeInput, trap: trap.TrapReport };
 
 pub fn compileNative(allocator: std.mem.Allocator, job: *NativeJob) !NativeResult {
     const source = job.request.source;
-    if (std.mem.endsWith(u8, source.source_path, ".sab")) {
+    if (NativeSource.classify(source.source_path) == .binary) {
         return switch (try compileSource(allocator, source.source_path, source.options)) {
             .ok => |ok| .{ .ok = .{ .binary = ok } },
             .trap => |report| .{ .trap = report },

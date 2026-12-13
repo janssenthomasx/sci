@@ -306,7 +306,23 @@ test "cli build-obj incremental reuses local cache layout" {
     try std.testing.expect(std.mem.indexOf(u8, stdout_buf.items, "--incremental") != null);
 }
 
-test "cli build project cache is default and can be disabled" {
+// --profile sends verifier progress to the same stream as the JSON
+// result. Require one real verifier pass and one diagnostic, in either
+// flush order; a zero-work product hit cannot satisfy this contract.
+fn checkedBuildProfile(output: []const u8) !std.json.Parsed(std.json.Value) {
+    try std.testing.expectEqual(1, std.mem.count(u8, output, "[verify-stage] start "));
+    try std.testing.expectEqual(1, std.mem.count(u8, output, "[verify-stage] after_finalize "));
+    var lines = std.mem.tokenizeAny(u8, output, "\r\n");
+    var diagnostic: ?[]const u8 = null;
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "[verify-stage] ")) continue;
+        try std.testing.expect(diagnostic == null);
+        diagnostic = line;
+    }
+    return parseJsonValue(std.testing.allocator, diagnostic orelse return error.TestUnexpectedResult);
+}
+
+test "cli build project cache records text products but requires a fresh compile" {
     const source =
         \\@main() -> i32:
         \\return 9
@@ -331,7 +347,7 @@ test "cli build project cache is default and can be disabled" {
     const first_code = try saasm.cli.executeWithWriters(std.testing.allocator, build_argv[0..], sio.managedWriter(&stdout_buf), sio.managedWriter(&stderr_buf));
     try std.testing.expectEqual(@as(u8, 0), first_code);
     try std.testing.expectEqual(@as(usize, 0), stdout_buf.items.len);
-    var first_json = try parseJsonValue(std.testing.allocator, stderr_buf.items);
+    var first_json = try checkedBuildProfile(stderr_buf.items);
     defer first_json.deinit();
     const first_metrics = try jsonObjectGet(&first_json, "metrics");
     const first_cache = try jsonObjectGetValue(first_metrics, "cache");
@@ -343,20 +359,29 @@ test "cli build project cache is default and can be disabled" {
     stderr_buf.clearRetainingCapacity();
     const second_code = try saasm.cli.executeWithWriters(std.testing.allocator, build_argv[0..], sio.managedWriter(&stdout_buf), sio.managedWriter(&stderr_buf));
     try std.testing.expectEqual(@as(u8, 0), second_code);
-    var second_json = try parseJsonValue(std.testing.allocator, stderr_buf.items);
+    var second_json = try checkedBuildProfile(stderr_buf.items);
     defer second_json.deinit();
     const second_metrics = try jsonObjectGet(&second_json, "metrics");
     const second_cache = try jsonObjectGetValue(second_metrics, "cache");
-    try std.testing.expectEqual(true, try jsonBoolValue(try jsonObjectGetValue(second_cache, "hit")));
+    try std.testing.expectEqualStrings("build-exe", try jsonStringValue(try jsonObjectGetValue(second_cache, "kind")));
+    try std.testing.expectEqual(false, try jsonBoolValue(try jsonObjectGetValue(second_cache, "hit")));
+    for ([_][]const u8{ "compile_tokens", "instruction_count" }) |name| {
+        const before = try jsonObjectGetValue(first_metrics, name);
+        const after = try jsonObjectGetValue(second_metrics, name);
+        try std.testing.expect(before == .integer and before.integer > 0);
+        try std.testing.expect(after == .integer and after.integer == before.integer);
+    }
 
     stderr_buf.clearRetainingCapacity();
     const no_cache_argv = [_][]const u8{ "sa", "build-exe", "cached.sa", "-o", "cached_no_cache.out", "--json", "--profile", "--no-incremental" };
     const no_cache_code = try saasm.cli.executeWithWriters(std.testing.allocator, no_cache_argv[0..], sio.managedWriter(&stdout_buf), sio.managedWriter(&stderr_buf));
     try std.testing.expectEqual(@as(u8, 0), no_cache_code);
-    var no_cache_json = try parseJsonValue(std.testing.allocator, stderr_buf.items);
+    var no_cache_json = try checkedBuildProfile(stderr_buf.items);
     defer no_cache_json.deinit();
     const no_cache_metrics = try jsonObjectGet(&no_cache_json, "metrics");
-    try std.testing.expectError(error.TestUnexpectedResult, jsonObjectGetValue(no_cache_metrics, "cache"));
+    // --no-incremental skips the project cache; verdict telemetry is separate.
+    const marker = try jsonObjectGetValue(no_cache_metrics, "cache");
+    try std.testing.expectEqualStrings("verdict", try jsonStringValue(try jsonObjectGetValue(marker, "kind")));
 
     stdout_buf.clearRetainingCapacity();
     stderr_buf.clearRetainingCapacity();

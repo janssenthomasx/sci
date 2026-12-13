@@ -57,7 +57,10 @@ pub fn writeBuildOptionsHelp(writer: anytype, artifact: []const u8, include_incr
     try writer.writeAll("  --release-small                Optimize for small release output\n");
     try writer.writeAll("  --release-fast                 Optimize for fast release output\n");
     try writer.writeAll("  --target <triple>              Cross-compile for a zig-style target triple (e.g. aarch64-linux-gnu)\n");
-    if (include_incremental) try writer.print("  --incremental                  Reuse per-function cached objects when building {s}\n", .{artifact});
+    if (include_incremental) {
+        try writer.print("  --incremental                  Reuse per-function cached objects when building {s}\n", .{artifact});
+        try writer.writeAll("  Native text builds recheck the source and do not restore whole cached products.\n");
+    }
     try writeCompileOptionsHelp(writer);
 }
 
@@ -560,7 +563,8 @@ pub fn printUsage(writer: anytype) !void {
     try writer.writeAll("  The build verb picks its backend by command: build and build-exe use\n");
     try writer.writeAll("  LLVM, build-c emits portable C, and build-asm writes x86-64 assembly\n");
     try writer.writeAll("  directly with no LLVM involved.\n");
-    try writer.writeAll("  Builds are cached by default. Pass --no-incremental to skip the cache\n");
+    try writer.writeAll("  Native text builds record, but do not restore, whole exe/obj products.\n");
+    try writer.writeAll("  Pass --no-incremental to skip the project build cache\n");
     try writer.writeAll("  for one run, run `sa cache clean` to drop expired entries, or set\n");
     try writer.writeAll("  SLA_NO_FRESHNESS_CACHE=1 to force a fresh frontend compile.\n");
     try writer.writeAll("\nProject lifecycle:\n");
