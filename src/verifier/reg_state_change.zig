@@ -233,6 +233,9 @@ pub const CollectResult = struct {
     // Only an ordinary source-text check may rely on a freshly parsed
     // parameter declaration at a fallible early exit.
     text_borrow_params: bool = false,
+    // Immutable during native text verification, borrowed by the
+    // existing workers. Never copied into VerifyOk or a cache record.
+    exit_plans: []const @import("text_effects.zig").ExitPlan = &.{},
     // Frozen only after verification of requested local leaf bodies.
     // Not persisted or exposed by VerifyOk.
     checked_receivers: ?*const @import("text_effects.zig").Receivers = null,

@@ -88,7 +88,7 @@ pub const Blocks = struct {
     linear: ?Linear = null,
     closed_head: ?u32 = null,
     targets: std.AutoHashMapUnmanaged(u32, ledger.Incoming) = .empty,
-    exits: ?effects.ForwardExits = null,
+    exits: ?effects.ExitCoverage = null,
     integers: effects.IntegerFacts = .{},
     next_number: ?effects.Calculated = null,
     next_field: ?effects.IntegerField = null,
@@ -135,8 +135,13 @@ pub const Blocks = struct {
                 entry.value_ptr.expected += 1;
             }
         }
-        if (self.targets.count() == 2 and decl.id < vb.metadata.sigs.items.len) {
-            self.exits = effects.ForwardExits.select(&vb.metadata.sigs.items[decl.id], body[0..count]);
+        const plans = vb.metadata.exit_plans;
+        if (plans.len != 0) {
+            if (decl.id >= plans.len) return error.WrongTextDeclaration;
+            const plan = &plans[decl.id];
+            if (!std.meta.eql(plan.scope.input, vb.instructions[vb.current_function_start..][0 .. count + 1]))
+                return error.WrongTextDeclaration;
+            self.exits = .{ .plan = plan };
         }
         if (self.targets.count() == 2 and vb.backedge_labels.count() != 0) {
             if (Linear.identify(body[0..count])) |loop| {
@@ -173,10 +178,14 @@ pub const Blocks = struct {
     /// only closeTrial can discharge their unique outstanding backedge.
     pub fn closed(self: *const Blocks) bool {
         if (self.ready or self.next_question != null) return false;
-        if (self.exits) |*pair| if (!pair.complete()) return false;
         if (self.targets.count() == 0) return true;
         const head = self.closed_head orelse return false;
         return self.targets.count() == 1 and self.targets.contains(head);
+    }
+
+    pub fn seal(self: *const Blocks) ?effects.ExitPlan.Scope {
+        const exits = if (self.exits) |*value| value else return null;
+        return exits.seal();
     }
 
     /// Run the selected schedule only after the typed and local commits.
@@ -192,8 +201,8 @@ pub const Blocks = struct {
         if (vb.local_owners.incomplete) return .needs;
         switch (route) {
             .local => {
-                if (self.exits) |*pair| {
-                    if (item.kind == .release) pair.release(vb, raw, plan);
+                if (self.exits) |*exits| {
+                    if (item.kind == .release) exits.release(vb, raw, plan);
                 }
                 return .step;
             },
@@ -214,19 +223,13 @@ pub const Blocks = struct {
             },
             .finish => {
                 const settled = vb.terminated and vb.local_owners.exit() == .settled;
-                // Observe this function's precise terminal state before
-                // invalidating the block. A handoff can settle the ordinary
-                // walk but cannot discharge a strict local leaf.
-                // A return can settle just its own outgoing path. The
-                // enclosing walk must also close the full pair in closed().
-                const discharged = settled and plan == .scalar_result and
-                    (if (self.exits) |*pair|
-                        pair.finish(vb, raw, plan.scalar_result)
-                    else
-                        self.targets.count() == 0 and vb.defined_labels.count() == 0 and
-                            self.integers.localExit(vb, plan.scalar_result));
+                // A settled event is telemetry only. The shared plan
+                // requires each actual terminal proof before sealing.
+                if (self.exits) |*exits| {
+                    if (!settled or plan != .scalar_result) return error.MissingLocalDischarge;
+                    try exits.finish(vb, raw, plan.scalar_result, &self.integers);
+                }
                 invalidate(vb);
-                if (discharged) return .locally_released;
                 return if (settled) .settled else .needs;
             },
             .needs, .boundary => return pendingStep(vb),
@@ -247,7 +250,7 @@ pub const Blocks = struct {
             self.closed_head = loop.head;
         }
         var result: schedule.Event = .edge;
-        for (destinations(item)) |slot| {
+        for (destinations(item), 0..) |slot, operand| {
             const target = slot orelse continue;
             if (backedge == target) continue;
             const pending = self.targets.getPtr(target);
@@ -270,9 +273,10 @@ pub const Blocks = struct {
                 }
             }
             try pending.?.observe(&vb.local_owners);
-        }
-        if (result == .edge) {
-            if (self.exits) |*pair| pair.split(vb, raw);
+            if (self.exits) |*exits| {
+                if (!vb.terminated or vb.defined_labels.count() != 0) return error.WrongTextSuccessor;
+                try exits.edge(vb, .{ .edge = .{ .from = raw, .operand = operand, .target = target } });
+            }
         }
         return result;
     }
@@ -289,7 +293,7 @@ pub const Blocks = struct {
     /// Called only after the regular label check and register restoration.
     /// Missing, mismatched or incomplete facts leave restartProjection's
     /// explicit unknown state, never a fabricated release or handoff.
-    pub fn enter(self: *Blocks, vb: *Context, target: u32, terminated: bool) !void {
+    pub fn enter(self: *Blocks, vb: *Context, raw: *const isa.Instruction, target: u32, terminated: bool) !void {
         const typed = vb.labels.getPtr(target) orelse return;
         if (self.linear != null and self.linear.?.head == target) {
             if (!terminated or !vb.backedge_labels.contains(target)) return;
@@ -324,6 +328,9 @@ pub const Blocks = struct {
         if (is_test and pending.expected > 1) _ = joined_places.fetchAdd(common.bindings.count(), .monotonic);
         vb.local_owners.deinit();
         vb.local_owners = common;
+        if (self.exits) |*exits| {
+            try exits.edge(vb, .{ .restored = .{ .head = raw, .label = target } });
+        }
     }
 };
 

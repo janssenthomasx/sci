@@ -46,7 +46,7 @@ pub fn route(kind: isa.InstKind, plan: effects.LocalPlan) Route {
     };
 }
 
-pub const Event = enum { enter, label, step, edge, settled, locally_released, needs, boundary };
+pub const Event = enum { enter, label, step, edge, settled, needs, boundary };
 pub const Status = enum { complete, pending, boundary };
 
 /// Borrowed for exactly one verifier invocation. The collector is unique
@@ -119,13 +119,25 @@ pub const Admission = union(enum) {
 /// walk cannot upgrade them to strict. No plan is chosen from statistics.
 pub const Selection = union(enum) {
     compatibility,
-    strict: struct { issuer: *const regs.CollectResult, input: []const isa.Instruction },
+    strict: struct {
+        issuer: *const regs.CollectResult,
+        input: []const isa.Instruction,
+        plans: []const effects.ExitPlan,
+    },
+
+    pub fn deinit(self: Selection, allocator: std.mem.Allocator) void {
+        if (self == .strict) allocator.free(self.strict.plans);
+    }
 
     pub fn choose(metadata: *const regs.CollectResult, input: []const isa.Instruction, has_constants: bool) !Selection {
         if (has_constants or input.len == 0 or effects.rule(input[0].kind) != .function) return .compatibility;
         const decls = metadata.sigs.items;
         const starts = metadata.function_starts.items;
         if (starts.len != decls.len or starts.len == 0 or starts[0] != 0) return error.WrongTextDeclaration;
+        const allocator = metadata.sigs.allocator;
+        var plans: []effects.ExitPlan = &.{};
+        var moved = false;
+        defer if (!moved) allocator.free(plans);
         for (decls, starts, 0..) |*decl, start, i| {
             const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
             if (start >= end or end > input.len) return error.WrongTextDeclaration;
@@ -134,9 +146,12 @@ pub const Selection = union(enum) {
                 return error.WrongTextDeclaration;
             if (decl.id != i or decl.kind != kind or metadata.sig_index_by_name.get(decl.name) != i)
                 return error.WrongTextDeclaration;
-            if (!try effects.directDomain(metadata, decl, input[start + 1 .. end])) return .compatibility;
+            const goal = (try effects.ExitPlan.choose(metadata, decl, input[start..end])) orelse return .compatibility;
+            if (i == 0) plans = try allocator.alloc(effects.ExitPlan, decls.len);
+            plans[i] = goal;
         }
-        return .{ .strict = .{ .issuer = metadata, .input = input } };
+        moved = true;
+        return .{ .strict = .{ .issuer = metadata, .input = input, .plans = plans } };
     }
 
     /// Called while the original collector and the sealed body still
@@ -147,6 +162,9 @@ pub const Selection = union(enum) {
             .compatibility => return .compatibility,
             .strict => |plan| {
                 try Span.requireLocal(sealed, plan.issuer, plan.input);
+                // The collector may have moved its signature array. Only
+                // compare the plan slice here, never its old declarations.
+                if (!std.meta.eql(plan.plans, plan.issuer.exit_plans)) return error.WrongTextSchedule;
                 const starts = plan.issuer.function_starts.items;
                 if (result.annotated.len != plan.input.len or starts.len == 0 or
                     result.function_sigs.len != starts.len or result.const_decls.len != 0) return error.WrongTextAdmission;
@@ -186,6 +204,7 @@ pub const Walk = struct {
     span: Span,
     rest: []const isa.Instruction,
     state: enum { idle, body, edge, settled } = .idle,
+    entry: ?[]const isa.Instruction = null,
 
     pub fn start(issuer: *const anyopaque, input: []const isa.Instruction) Walk {
         return .{ .span = .{ .issuer = issuer, .input = input }, .rest = input };
@@ -196,6 +215,7 @@ pub const Walk = struct {
             self.span.gap = true;
             return;
         }
+        if (event == .enter) self.entry = self.rest;
         self.rest = self.rest[1..];
         const reason = effects.rule(item.kind);
         const ok = switch (event) {
@@ -203,7 +223,7 @@ pub const Walk = struct {
             .label => reason == .join and (self.state == .edge or self.state == .settled),
             .step => self.state == .body and effects.site(item.kind) == .execute,
             .edge => (reason == .jump or reason == .branch) and self.state == .body,
-            .settled, .locally_released => reason == .normal_exit and self.state == .body,
+            .settled => reason == .normal_exit and self.state == .body,
             .needs, .boundary => false,
         };
         if (!ok) {
@@ -211,18 +231,24 @@ pub const Walk = struct {
         }
         self.state = switch (event) {
             .edge => .edge,
-            .settled, .locally_released => blk: {
-                self.span.terminal(ok and event == .locally_released);
-                break :blk .settled;
-            },
+            .settled => .settled,
             .enter, .label, .step, .needs, .boundary => .body,
         };
     }
 
-    pub fn endBody(self: *Walk, closed: bool) void {
+    pub fn endBody(self: *Walk, closed: bool, evidence: ?effects.ExitPlan.Scope) void {
         if (self.state == .idle) return;
         if (!closed) self.span.pending.insert(.join);
         if (self.state != .settled) self.span.pending.insert(.normal_exit);
+        // Strict credit belongs to the entire verified declaration, not
+        // to a last positive event or to a total of visited arms.
+        const covered = if (self.entry) |body| blk: {
+            const scope = evidence orelse break :blk false;
+            break :blk scope.issuer == self.span.issuer and self.rest.len < body.len and
+                std.meta.eql(scope.input, body[0 .. body.len - self.rest.len]);
+        } else false;
+        self.span.terminal(closed and self.state == .settled and covered);
+        self.entry = null;
         self.state = .idle;
     }
 
@@ -280,9 +306,9 @@ test "text dispatch: missing or foreign evidence never completes a schedule" {
     initial.accept(&first[2], .settled);
     try expect(Status.pending, initial.finish().status(&stamps[0], first));
     var open = initial;
-    open.endBody(false);
+    open.endBody(false, null);
     try expect(Status.pending, open.finish().status(&stamps[0], first));
-    initial.endBody(true);
+    initial.endBody(true, null);
     const checked = initial.finish();
     try expect(Status.complete, checked.status(&stamps[0], first));
     try expect(Status.pending, checked.status(&stamps[1], first));
@@ -300,11 +326,26 @@ test "text dispatch: missing or foreign evidence never completes a schedule" {
         var path = second;
         path.accept(&last[1], event);
         path.accept(&last[2], .settled);
-        path.endBody(true);
+        path.endBody(true, null);
         var joined = Walk.start(&stamps[0], &stream);
         joined.merge(first, checked);
         joined.merge(last, path.finish());
         try expect(status, joined.finish().status(&stamps[0], &stream));
+    }
+    var nominal: sig.FunctionSig = undefined;
+    // A genuine, equally sized sibling slice or another issuer cannot
+    // discharge the body that was just walked.
+    for ([_]effects.ExitPlan.Scope{
+        .{ .issuer = &stamps[1], .input = first, .decl = &nominal },
+        .{ .issuer = &stamps[0], .input = last, .decl = &nominal },
+    }) |foreign| {
+        var witness = Walk.start(&stamps[0], first);
+        witness.accept(&first[0], .enter);
+        witness.accept(&first[1], .step);
+        witness.accept(&first[2], .settled);
+        witness.endBody(true, foreign);
+        try Span.require(witness.finish(), &stamps[0], first);
+        try std.testing.expectError(error.MissingLocalDischarge, Span.requireLocal(witness.finish(), &stamps[0], first));
     }
     // The same complete walk with one merely settled exit cannot
     // obtain strict local admission, regardless of the worker order.
@@ -315,8 +356,8 @@ test "text dispatch: missing or foreign evidence never completes a schedule" {
                 var leaf = Walk.start(&stamps[0], part);
                 leaf.accept(&part[0], .enter);
                 leaf.accept(&part[1], .step);
-                leaf.accept(&part[2], if (discharged) .locally_released else .settled);
-                leaf.endBody(true);
+                leaf.accept(&part[2], .settled);
+                leaf.endBody(true, if (discharged) .{ .input = part, .issuer = &stamps[0], .decl = &nominal } else null);
                 merged.merge(part, leaf.finish());
             }
             try Span.require(merged.finish(), &stamps[0], &stream);

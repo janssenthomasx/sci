@@ -205,12 +205,12 @@ pub fn verifyBody(
     var walk = schedule.Walk.start(metadata, instructions);
     for (vb.instructions, 0..) |*raw_item, inst_idx| {
         if (metadata.text_borrow_params and text_effects.site(raw_item.kind) == .declaration)
-            walk.endBody(joins.closed());
+            walk.endBody(joins.closed(), joins.seal());
         var event: schedule.Event = .boundary;
         if (try verifyBodyStep(&vb, &joins, raw_item.*, inst_idx, &event)) |r| return r;
         if (metadata.text_borrow_params) walk.accept(raw_item, event);
     }
-    if (metadata.text_borrow_params) walk.endBody(joins.closed());
+    if (metadata.text_borrow_params) walk.endBody(joins.closed(), joins.seal());
 
     if (vb.body_seen and !vb.terminated) {
         // ROUTE-B (S4 trap 1014): a trailing `while true` with no `break`
@@ -711,7 +711,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         if (updateLabel(item, &vb.labels, vb.state, vb.origins, vb.locks, vb.flags, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, vb.interior_root, vb.interior_offset, vb.interior_offset_known, vb.alloc_size, vb.alloc_size_known, vb.allocator, vb.current_function_text, vb.current_is_ffi_wrapper)) |tr| {
             return tr;
         }
-        try joins.enter(vb, item.operands[1].label, terminated);
+        try joins.enter(vb, &vb.instructions[inst_idx], item.operands[1].label, terminated);
         // A trial or paired release is conditional on the later checked
         // successor; endBody will not finalize an open obligation.
         if (vb.isOrdinaryTextBody()) event.* = if (!vb.local_owners.incomplete or joins.ready) .label else .needs;

@@ -683,11 +683,15 @@ fn verifyCore(
     }
 
     const selection = if (emit) try schedule.Selection.choose(&metadata, instructions, const_decls.len != 0) else {};
+    defer if (emit) selection.deinit(allocator);
     if (receivers.entries.count() != 0) {
         try checkReceivers(allocator, instructions, classified_lines, const_decls, &metadata, options, &receivers);
         metadata.checked_receivers = &receivers;
     }
 
+    // Plans are authoritative only on this emission pass. Preflighting a
+    // receiver above is not a substitute for checking its actual body.
+    if (emit and selection == .strict) metadata.exit_plans = selection.strict.plans;
     const chunks = try buildVerifyChunks(allocator, instructions);
     defer allocator.free(chunks);
     if (options.stage_reporter) |reporter| reporter.report("after_chunks", chunks.len, instructions.len);

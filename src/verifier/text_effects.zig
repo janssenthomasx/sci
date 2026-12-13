@@ -737,18 +737,126 @@ pub const ScalarResult = struct {
     }
 };
 
-/// A forward split with no implicit edge. Selection records the expected
-/// sites, not permission to issue a terminal receipt. The live pass binds
-/// each release to the original heap token, not merely the same local.
-/// Nothing here is retained beyond the current declaration.
-pub const ForwardExits = struct {
-    const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
-    const ExitSite = struct {
+/// Frozen once, after collecting declarations and before walking the
+/// bodies. A block is a slice through its explicit terminator, never an
+/// inferred fallthrough. The structural plan is not an exit receipt.
+pub const ExitPlan = struct {
+    pub const Scope = struct {
+        issuer: *const anyopaque,
+        input: []const isa.Instruction,
+        decl: *const sig.FunctionSig,
+    };
+    const Arm = struct {
+        head: *const isa.Instruction,
         label: u32,
         release: *const isa.Instruction,
         terminal: *const isa.Instruction,
         amount: i64,
     };
+    const Fork = struct {
+        branch: *const isa.Instruction,
+        successors: [2]u32,
+        arms: [2]Arm,
+    };
+    scope: Scope,
+    fork: ?Fork = null,
+
+    fn block(rest: *[]const isa.Instruction) ?[]const isa.Instruction {
+        for (rest.*, 0..) |item, i| switch (rule(item.kind)) {
+            .branch, .normal_exit => {
+                const result = rest.*[0 .. i + 1];
+                rest.* = rest.*[i + 1 ..];
+                return result;
+            },
+            .join, .jump, .abnormal_exit, .success_or_early_exit => return null,
+            else => {},
+        };
+        return null;
+    }
+
+    pub fn choose(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, input: []const isa.Instruction) !?ExitPlan {
+        if (input.len < 2 or (decl.kind != .normal and decl.kind != .exported) or decl.is_variadic or
+            decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return null;
+        const scope = Scope{ .issuer = metadata, .input = input, .decl = decl };
+        var rest = input[1..];
+        const entry = block(&rest) orelse return null;
+        const last = &entry[entry.len - 1];
+        if (last.kind == .return_) {
+            if (rest.len != 0 or !try directDomain(metadata, decl, entry)) return null;
+            return .{ .scope = scope };
+        }
+
+        // Normalize successor order independently of lexical block order.
+        // Domain policy remains one explicit allocation and one release per
+        // arm. Recognizing control flow does not admit new action classes.
+        if (last.kind != .br or entry.len != 2 or entry[0].kind != .alloc) return null;
+        if (decl.params.len != 1 or decl.param_ids.len != 1 or decl.reg_ids.len != 2 or
+            decl.param_ids[0] != decl.reg_ids[0] or decl.reg_ids[0] == decl.reg_ids[1] or
+            parameter(decl.params[0]) != .scalar or IntegerBinding.width(decl.params[0].ty) == null) return null;
+        const alloc = entry[0].operands;
+        if (alloc[0] != .reg or alloc[0].reg != decl.reg_ids[1] or alloc[1] != .imm_u64 or
+            alloc[1].imm_u64 == 0 or alloc[2] != .none or alloc[3] != .none) return null;
+        const edge = last.operands;
+        if (edge[0] != .reg or edge[0].reg != decl.param_ids[0] or edge[1] != .label or
+            edge[2] != .label or edge[3] != .label or edge[1].label != edge[2].label or
+            edge[1].label == edge[3].label) return null;
+        var arms: [2]Arm = undefined;
+        for (&arms, 0..) |*slot, i| {
+            if (rest.len == 0 or rest[0].kind != .label) return null;
+            const head = &rest[0];
+            const ops = head.operands;
+            if (ops[1] != .label or ops[0] != .symbol or ops[0].symbol != ops[1].label or
+                ops[2] != .none or ops[3] != .none) return null;
+            const label = ops[1].label;
+            if ((label != edge[1].label and label != edge[3].label) or
+                (i == 1 and label == arms[0].label)) return null;
+            rest = rest[1..];
+            const arm = block(&rest) orelse return null;
+            if (arm.len != 2 or arm[0].kind != .release or !ScalarResult.literalDomain(decl, &arm[1])) return null;
+            const drop = arm[0].operands;
+            if (drop[0] != .reg or drop[0].reg != decl.reg_ids[1]) return null;
+            for (drop[1..]) |op| if (op != .none) return null;
+            slot.* = .{
+                .head = head,
+                .label = label,
+                .release = &arm[0],
+                .terminal = &arm[1],
+                .amount = ScalarResult.decimal(decl.return_ty, arm[1].operands[0]) orelse return null,
+            };
+        }
+        if (rest.len != 0) return null;
+        return .{ .scope = scope, .fork = .{ .branch = last, .successors = .{ edge[1].label, edge[3].label }, .arms = arms } };
+    }
+
+    const Event = union(enum) {
+        edge: struct { from: *const isa.Instruction, operand: usize, target: u32 },
+        restored: struct { head: *const isa.Instruction, label: u32 },
+        terminal: *const isa.Instruction,
+    };
+
+    /// Observe both destinations at the branch, then consume actual label
+    /// restorations and exits in source order. Even identical label values
+    /// or equal-width returns cannot stand in for another instruction.
+    fn obligation(self: *const ExitPlan, cursor: usize) ?Event {
+        if (self.fork) |*fork| {
+            if (cursor < fork.successors.len)
+                return .{ .edge = .{ .from = fork.branch, .operand = cursor, .target = fork.successors[cursor] } };
+            const pos = cursor - fork.successors.len;
+            if (pos / 2 >= fork.arms.len) return null;
+            const arm = &fork.arms[pos / 2];
+            if (pos % 2 == 0) return .{ .restored = .{ .head = arm.head, .label = arm.label } };
+            return .{ .terminal = arm.terminal };
+        }
+        if (cursor != 0) return null;
+        const input = self.scope.input;
+        return .{ .terminal = &input[input.len - 1] };
+    }
+};
+
+/// Per-body consumer of an immutable plan shared with the selector. No
+/// worker or successor may advance another declaration's obligations.
+pub const ExitCoverage = struct {
+    const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
     const Origin = struct {
         signature: *const sig.FunctionSig,
         control: IntegerBinding,
@@ -761,89 +869,74 @@ pub const ForwardExits = struct {
         release: *const isa.Instruction,
     };
     const Receipt = struct {
-        discharge: Discharge,
+        discharge: ?Discharge,
         terminal: *const isa.Instruction,
         result: ScalarResult,
     };
 
-    decl: *const sig.FunctionSig,
-    branch: *const isa.Instruction,
-    sites: [2]ExitSite,
+    plan: *const ExitPlan,
+    cursor: usize = 0,
     root: ?Origin = null,
     pending: ?Discharge = null,
     receipts: [2]?Receipt = .{ null, null },
     invalid: bool = false,
 
-    /// The initial domain has one unaliased heap root and a single
-    /// fixed-width by-value selector. Each successor locally settles it
-    /// and returns its own representable integer. Do not infer a join,
-    /// cross-arm value, or branch outcome from textual proximity.
-    pub fn select(decl: *const sig.FunctionSig, body: []const isa.Instruction) ?ForwardExits {
-        if (body.len != 8 or body[0].kind != .alloc or body[1].kind != .br) return null;
-        if ((decl.kind != .normal and decl.kind != .exported) or decl.is_variadic or
-            decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return null;
-        if (decl.params.len != 1 or decl.param_ids.len != 1 or decl.reg_ids.len != 2 or
-            decl.param_ids[0] != decl.reg_ids[0] or decl.reg_ids[0] == decl.reg_ids[1] or
-            parameter(decl.params[0]) != .scalar or IntegerBinding.width(decl.params[0].ty) == null)
-            return null;
-        const alloc = body[0].operands;
-        if (alloc[0] != .reg or alloc[0].reg != decl.reg_ids[1] or alloc[1] != .imm_u64 or
-            alloc[1].imm_u64 == 0 or alloc[2] != .none or alloc[3] != .none) return null;
-        const edge = body[1].operands;
-        if (edge[0] != .reg or edge[0].reg != decl.param_ids[0] or edge[1] != .label or
-            edge[2] != .label or edge[3] != .label or edge[1].label != edge[2].label or
-            edge[1].label == edge[3].label) return null;
-        var sites: [2]ExitSite = undefined;
-        for (&sites, 0..) |*slot, i| {
-            const arm = body[2 + 3 * i ..][0..3];
-            const head = arm[0].operands;
-            if (arm[0].kind != .label or head[1] != .label or head[0] != .symbol or
-                head[0].symbol != head[1].label or head[2] != .none or head[3] != .none) return null;
-            const label = head[1].label;
-            if ((label != edge[1].label and label != edge[3].label) or (i == 1 and label == sites[0].label))
-                return null;
-            const drop = arm[1].operands;
-            if (arm[1].kind != .release or drop[0] != .reg or drop[0].reg != decl.reg_ids[1]) return null;
-            for (drop[1..]) |op| if (op != .none) return null;
-            if (!ScalarResult.literalDomain(decl, &arm[2])) return null;
-            slot.* = .{
-                .label = label,
-                .release = &arm[1],
-                .terminal = &arm[2],
-                .amount = ScalarResult.decimal(decl.return_ty, arm[2].operands[0]) orelse return null,
-            };
-        }
-        return .{ .decl = decl, .branch = &body[1], .sites = sites };
+    fn observe(self: *ExitCoverage, scope: ExitPlan.Scope, actual: ExitPlan.Event) bool {
+        if (self.invalid) return false;
+        self.invalid = true;
+        const expected = self.plan.obligation(self.cursor) orelse return false;
+        if (!std.meta.eql(scope, self.plan.scope) or !std.meta.eql(actual, expected)) return false;
+        self.cursor += 1;
+        self.invalid = false;
+        return true;
     }
 
-    fn condition(self: *const ForwardExits, vb: *const Context) ?IntegerBinding {
+    /// Check the actual worker slice, not the source line number, and
+    /// the current signature while its original allocation is still live.
+    fn current(self: *const ExitCoverage, vb: *const Context) ?ExitPlan.Scope {
         const decl = if (vb.current_sig) |*d| d else return null;
-        if (decl.id >= vb.metadata.sigs.items.len or &vb.metadata.sigs.items[decl.id] != self.decl or
-            !std.meta.eql(self.decl.*, decl.*) or vb.state.len != 2 or !IntegerFacts.typed(vb, 0, .condition))
+        if (decl.id >= vb.metadata.sigs.items.len or decl.id >= vb.metadata.exit_plans.len or
+            &vb.metadata.exit_plans[decl.id] != self.plan or vb.current_function_start >= vb.instructions.len)
             return null;
+        const actual = &vb.metadata.sigs.items[decl.id];
+        const rest = vb.instructions[vb.current_function_start..];
+        if (!std.meta.eql(actual.*, decl.*) or rest.len < self.plan.scope.input.len) return null;
+        return .{ .issuer = vb.metadata, .decl = actual, .input = rest[0..self.plan.scope.input.len] };
+    }
+
+    fn origin(self: *const ExitCoverage, vb: *const Context) ?Origin {
+        const control = self.condition(vb) orelse return null;
+        const state = &vb.local_owners;
+        if (state.resources.count() != 1 or state.bindings.count() != 1 or state.receivedAt(1)) return null;
+        const decl = self.plan.scope.decl;
+        const owner = localOwner(state, decl, @import("clear_borrow_ctx.zig").liveBinding(vb, 1)) orelse return null;
+        return .{
+            .signature = decl,
+            .control = control,
+            .owner = owner,
+            .object = state.localHeap(owner.place) orelse return null,
+        };
+    }
+
+    fn condition(self: *const ExitCoverage, vb: *const Context) ?IntegerBinding {
+        if (vb.state.len != 2 or !IntegerFacts.typed(vb, 0, .condition)) return null;
+        const decl = self.plan.scope.decl;
         const value = IntegerBinding.formal(&vb.local_owners, decl, 0) orelse return null;
         return if (value.current(&vb.local_owners, decl.id)) value else null;
     }
 
-    /// Both typed successors and both ledger edges were recorded.
-    pub fn split(self: *ForwardExits, vb: *const Context, raw: *const isa.Instruction) void {
-        if (self.invalid) return;
-        self.invalid = true;
-        if (self.root != null or raw != self.branch or !vb.terminated or vb.defined_labels.count() != 0) return;
-        const control = self.condition(vb) orelse return;
-        const state = &vb.local_owners;
-        if (state.resources.count() != 1 or state.bindings.count() != 1 or state.receivedAt(1)) return;
-        const owner = localOwner(state, self.decl, @import("clear_borrow_ctx.zig").liveBinding(vb, 1)) orelse return;
-        self.root = .{
-            .signature = self.decl,
-            .control = control,
-            .owner = owner,
-            .object = state.localHeap(owner.place) orelse return,
-        };
-        self.invalid = false;
+    /// Consume only a committed, typed outgoing edge, and only a restored
+    /// incoming snapshot. Both must carry the very same resource token.
+    pub fn edge(self: *ExitCoverage, vb: *const Context, event: ExitPlan.Event) !void {
+        const scope = self.current(vb) orelse return error.WrongTextDeclaration;
+        if (!self.observe(scope, event)) return error.WrongTextSuccessor;
+        const value = self.origin(vb) orelse return error.MissingTextSuccessor;
+        if (self.root) |root| {
+            if (!std.meta.eql(root, value)) return error.WrongTextSuccessor;
+        } else self.root = value;
     }
 
-    fn released(self: *const ForwardExits, vb: *const Context, root: Origin) bool {
+    fn released(self: *const ExitCoverage, vb: *const Context, root: Origin) bool {
         const control = self.condition(vb) orelse return false;
         const state = &vb.local_owners;
         return std.meta.eql(root.control, control) and state.resourcesReleased(1, 2) and
@@ -851,47 +944,52 @@ pub const ForwardExits = struct {
             state.bindings.contains(root.owner.place) and vb.state[root.owner.place] == maskOf(.consumed);
     }
 
-    /// Called after the real typed release committed. The transition
-    /// retains its precise pre-release reference even on a spent slot.
-    pub fn release(self: *ForwardExits, vb: *const Context, raw: *const isa.Instruction, plan: LocalPlan) void {
-        if (self.invalid) return;
+    pub fn release(self: *ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan) void {
+        if (self.plan.fork == null or self.invalid) return;
         self.invalid = true;
         const root = self.root orelse return;
-        if (self.pending != null or plan != .action or plan.action != .release or
-            !root.owner.same(plan.action.release) or !self.released(vb, root)) return;
+        if (self.pending != null or action != .action or action.action != .release or
+            !root.owner.same(action.action.release) or !self.released(vb, root)) return;
         self.pending = .{ .origin = root, .label = vb.last_seen_label orelse return, .release = raw };
         self.invalid = false;
     }
 
-    pub fn finish(self: *ForwardExits, vb: *const Context, raw: *const isa.Instruction, result: ScalarResult) bool {
-        const drop = self.pending orelse return self.record(null);
+    pub fn finish(self: *ExitCoverage, vb: *const Context, raw: *const isa.Instruction, result: ScalarResult, integers: *const IntegerFacts) !void {
+        const scope = self.current(vb) orelse return error.WrongTextDeclaration;
+        const drop = self.pending;
         self.pending = null;
-        if (vb.last_seen_label != drop.label or !self.released(vb, drop.origin)) return self.record(null);
-        return self.record(.{ .discharge = drop, .terminal = raw, .result = result });
+        if (self.plan.fork != null) {
+            const done = drop orelse return error.MissingLocalDischarge;
+            if (vb.last_seen_label != done.label or !self.released(vb, done.origin)) return error.MissingLocalDischarge;
+        } else if (!integers.localExit(vb, result)) return error.MissingLocalDischarge;
+        if (!self.record(scope, .{ .discharge = drop, .terminal = raw, .result = result }))
+            return error.WrongTextTerminal;
     }
 
-    /// Source order, not true/false order. Missing, duplicate or foreign
-    /// proof is sticky; a later successful return cannot repair it.
-    fn record(self: *ForwardExits, evidence: ?Receipt) bool {
-        if (self.invalid) return false;
+    fn record(self: *ExitCoverage, scope: ExitPlan.Scope, row: Receipt) bool {
+        if (!self.observe(scope, .{ .terminal = row.terminal })) return false;
         self.invalid = true;
-        const row = evidence orelse return false;
-        const root = self.root orelse return false;
         const i: usize = if (self.receipts[0] == null) 0 else 1;
-        const exit_site = self.sites[i];
-        if (self.receipts[i] != null or root.signature != self.decl or
-            !std.meta.eql(root, row.discharge.origin) or exit_site.label != row.discharge.label or
-            exit_site.release != row.discharge.release or exit_site.terminal != row.terminal or
-            row.result.domain != root.owner.domain or row.result.scope != self.decl.id or
-            row.result.ty != self.decl.return_ty or row.result.source != .decimal or
-            row.result.source.decimal != exit_site.amount) return false;
+        if (self.receipts[i] != null or row.result.scope != scope.decl.id or row.result.ty != scope.decl.return_ty)
+            return false;
+        if (self.plan.fork) |*fork| {
+            const drop = row.discharge orelse return false;
+            const root = self.root orelse return false;
+            const arm = &fork.arms[i];
+            if (root.signature != scope.decl or !std.meta.eql(root, drop.origin) or
+                arm.label != drop.label or arm.release != drop.release or
+                row.result.domain != root.owner.domain or row.result.source != .decimal or
+                row.result.source.decimal != arm.amount) return false;
+        } else if (row.discharge != null or self.root != null) return false;
         self.receipts[i] = row;
         self.invalid = false;
         return true;
     }
 
-    pub fn complete(self: *const ForwardExits) bool {
-        return !self.invalid and self.pending == null and self.receipts[0] != null and self.receipts[1] != null;
+    pub fn seal(self: *const ExitCoverage) ?ExitPlan.Scope {
+        if (self.invalid or self.pending != null or self.plan.obligation(self.cursor) != null or
+            self.receipts[0] == null or (self.receipts[1] != null) != (self.plan.fork != null)) return null;
+        return self.plan.scope;
     }
 };
 
@@ -899,10 +997,7 @@ pub const ForwardExits = struct {
 /// slots. Keep just static producer classes, never a second liveness or
 /// ownership ledger. Only commit and the final local discharge can prove
 /// the order, loan counts, actual consumption and return value.
-pub fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, body: []const isa.Instruction) !bool {
-    if (body.len == 0 or decl.is_variadic or decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return false;
-    if (decl.kind != .normal and decl.kind != .exported) return false;
-    if (ForwardExits.select(decl, body) != null) return true;
+fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, body: []const isa.Instruction) !bool {
     const last = &body[body.len - 1];
     const allocator = metadata.sigs.allocator;
     // Only one declared numeric type, with no conversions or rebinding.
@@ -2225,9 +2320,10 @@ test "text ledger: a scalar failure exit sees the original obligation, not a lat
 
 test "text dispatch: exact terminal pairs cannot be replaced by last success" {
     const expect = std.testing.expect;
-    const T = ForwardExits;
+    const T = ExitCoverage;
     // Opaque live identities, never interpreted as instructions.
-    var sites: [5]isa.Instruction = undefined;
+    var sites: [9]isa.Instruction = undefined;
+    var issuers = [_]u8{ 1, 1 };
     var session: ledger.Session = .{};
     var book = session.start(std.testing.allocator);
     defer book.deinit();
@@ -2251,48 +2347,108 @@ test "text dispatch: exact terminal pairs cannot be replaced by last success" {
         .owner = owner,
         .object = book.localHeap(1).?,
     };
-    const draft = T{
-        .decl = &decl,
-        .branch = &sites[0],
-        .sites = .{
-            .{ .label = 14, .release = &sites[1], .terminal = &sites[2], .amount = 3 },
-            .{ .label = 17, .release = &sites[3], .terminal = &sites[4], .amount = 7 },
+    const scope = ExitPlan.Scope{ .issuer = &issuers[0], .decl = &decl, .input = &sites };
+    const plan = ExitPlan{
+        .scope = scope,
+        .fork = .{
+            .branch = &sites[2],
+            .successors = .{ 17, 14 },
+            .arms = .{
+                .{ .head = &sites[3], .label = 14, .release = &sites[4], .terminal = &sites[5], .amount = 3 },
+                .{ .head = &sites[6], .label = 17, .release = &sites[7], .terminal = &sites[8], .amount = 7 },
+            },
         },
-        .root = root,
     };
     var rows: [2]T.Receipt = undefined;
-    for (&rows, draft.sites) |*row, exit_site| row.* = .{
-        .discharge = .{ .origin = root, .label = exit_site.label, .release = exit_site.release },
-        .terminal = exit_site.terminal,
-        .result = .{ .domain = &session, .scope = decl.id, .ty = .u16, .source = .{ .decimal = exit_site.amount } },
+    for (&rows, plan.fork.?.arms) |*row, arm| row.* = .{
+        .discharge = .{ .origin = root, .label = arm.label, .release = arm.release },
+        .terminal = arm.terminal,
+        .result = .{ .domain = &session, .scope = decl.id, .ty = .u16, .source = .{ .decimal = arm.amount } },
     };
-    var good = draft;
-    try expect(!good.complete() and good.record(rows[0]) and !good.complete());
-    try expect(good.record(rows[1]) and good.complete());
-    try expect(!good.record(rows[1]) and !good.complete());
-    var reversed = draft;
-    try expect(!reversed.record(rows[1]) and !reversed.record(rows[0]) and !reversed.complete());
-    var absent = draft;
-    try expect(!absent.record(null) and !absent.record(rows[1]) and !absent.complete());
-    var partial = draft;
-    try expect(partial.record(rows[0]));
+    const events = [_]ExitPlan.Event{
+        .{ .edge = .{ .from = &sites[2], .operand = 0, .target = 17 } },
+        .{ .edge = .{ .from = &sites[2], .operand = 1, .target = 14 } },
+        .{ .restored = .{ .head = &sites[3], .label = 14 } },
+        .{ .terminal = &sites[5] },
+        .{ .restored = .{ .head = &sites[6], .label = 17 } },
+        .{ .terminal = &sites[8] },
+    };
+    // Matching control events in the absence of real terminal evidence
+    // still cannot establish local discharge. Order and identity matter.
+    const draft = T{ .plan = &plan, .root = root };
+    var empty = draft;
+    for (events) |event| try expect(empty.observe(scope, event));
+    try expect(empty.seal() == null);
+    for (events, 0..) |event, i| {
+        var missing = draft;
+        var repeated = draft;
+        for (events, 0..) |current, j| {
+            if (current == .terminal) {
+                const row = rows[if (j == 3) @as(usize, 0) else 1];
+                if (i != j) _ = missing.record(scope, row);
+                _ = repeated.record(scope, row);
+                if (i == j) try expect(!repeated.record(scope, row));
+            } else {
+                if (i != j) _ = missing.observe(scope, current);
+                _ = repeated.observe(scope, current);
+                if (i == j) try expect(!repeated.observe(scope, event));
+            }
+        }
+        try expect(missing.seal() == null and repeated.seal() == null);
+    }
+    const Change = enum { issuer, signature, input, ordinal, target, restored, from };
+    for (std.enums.values(Change)) |what| {
+        var changed = draft;
+        var source = scope;
+        var steps = events;
+        switch (what) {
+            .issuer => source.issuer = &issuers[1],
+            .signature => source.decl = &other,
+            .input => source.input = sites[1..],
+            .ordinal => steps[0].edge.operand = 1,
+            .target => steps[1].edge.target = 17,
+            .restored => steps[2].restored.head = &sites[6],
+            .from => steps[0].edge.from = &sites[1],
+        }
+        for (steps) |event| _ = changed.observe(source, event);
+        try expect(changed.invalid and changed.seal() == null);
+    }
+    var opened = draft;
+    for (events[0..3]) |event| try expect(opened.observe(scope, event));
+    var reversed = opened;
+    try expect(!reversed.record(scope, rows[1]) and !reversed.record(scope, rows[0]) and reversed.seal() == null);
+    var partial = opened;
+    try expect(partial.record(scope, rows[0]) and partial.seal() == null);
+    try expect(partial.observe(scope, events[4]) and partial.seal() == null);
+    var good = partial;
+    try expect(good.record(scope, rows[1]) and good.seal() != null);
+    try expect(!good.record(scope, rows[1]) and good.seal() == null);
     const later = (try book.apply(.{ .acquire = .{ .at = 2, .origin = .heap } })).?;
-    const Difference = enum { repeated, release, terminal, signature, control, generation, object, result, amount };
+    const Difference = enum { repeated, release, terminal, signature, control, generation, object, result, amount, absent };
     for (std.enums.values(Difference)) |what| {
         var test_case = partial;
         var wrong = rows[1];
         switch (what) {
             .repeated => wrong = rows[0],
-            .release => wrong.discharge.release = rows[0].discharge.release,
+            .absent => wrong.discharge = null,
+            .release => wrong.discharge.?.release = rows[0].discharge.?.release,
             .terminal => wrong.terminal = rows[0].terminal,
-            .signature => wrong.discharge.origin.signature = &other,
-            .control => wrong.discharge.origin.control.symbol += 1,
-            .generation => wrong.discharge.origin.owner.generation = later.generation,
-            .object => wrong.discharge.origin.object = book.localHeap(2).?,
+            .signature => wrong.discharge.?.origin.signature = &other,
+            .control => wrong.discharge.?.origin.control.symbol += 1,
+            .generation => wrong.discharge.?.origin.owner.generation = later.generation,
+            .object => wrong.discharge.?.origin.object = book.localHeap(2).?,
             .result => wrong.result.ty = .i16,
             .amount => wrong.result.source.decimal = 3,
         }
-        try expect(!test_case.record(wrong));
-        try expect(!test_case.record(rows[1]) and !test_case.complete());
+        try expect(!test_case.record(scope, wrong));
+        try expect(!test_case.record(scope, rows[1]) and test_case.seal() == null);
     }
+    // A direct path can only spend its sole terminal obligation.
+    const single = ExitPlan{ .scope = scope };
+    var leaf = T{ .plan = &single };
+    var finish = rows[1];
+    finish.discharge = null;
+    try expect(leaf.seal() == null);
+    try expect(leaf.record(scope, finish) and leaf.seal() != null);
+    try expect(!leaf.record(scope, finish) and leaf.seal() == null);
 }
