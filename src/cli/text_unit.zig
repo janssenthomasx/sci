@@ -4,7 +4,28 @@
 //! produced payload, stream digest or cache verdict as evidence.
 const std = @import("std");
 
-/// Dispatch, consumption and whole-product cache lookup must agree on
+/// Rechecking a module does not attest a stored function object. For a
+/// current-only build the cache slots are publication destinations, never
+/// the inputs of the merge. No per-function fallback on a missing member.
+pub const ArtifactPolicy = enum {
+    current_only,
+    allow_lookup,
+
+    pub fn mergeInputs(self: ArtifactPolicy, slots: []const []const u8, emitted: []const []const u8) ![]const []const u8 {
+        return switch (self) {
+            .allow_lookup => slots,
+            .current_only => blk: {
+                if (emitted.len == 0 or emitted.len != slots.len) return error.MissingCurrentObject;
+                for (slots, emitted) |slot, object| {
+                    if (std.mem.eql(u8, slot, object)) return error.WrongCurrentObject;
+                }
+                break :blk emitted;
+            },
+        };
+    }
+};
+
+/// Dispatch, consumption and both artifact cache levels must agree on
 /// which native builds require a freshly checked text unit.
 pub const NativeSource = enum {
     text,
@@ -14,14 +35,21 @@ pub const NativeSource = enum {
         return if (std.mem.endsWith(u8, path, ".sab")) .binary else .text;
     }
 
+    pub fn artifacts(self: NativeSource) ArtifactPolicy {
+        return switch (self) {
+            .text => .current_only,
+            .binary => .allow_lookup,
+        };
+    }
+
     /// The v1 project manifest describes the stored bytes, not their
     /// derivation from this job's checked actions. Even a successful new
     /// check cannot confer that provenance on an old product. Keep the
     /// original key for stores, never for restoring whole text products.
     pub fn wholeLookup(self: NativeSource, comptime Key: type, store_key: ?Key) ?Key {
-        return switch (self) {
-            .text => null,
-            .binary => store_key,
+        return switch (self.artifacts()) {
+            .current_only => null,
+            .allow_lookup => store_key,
         };
     }
 };
@@ -162,4 +190,16 @@ test "text unit: a project key cannot deliver a whole checked text product" {
         try std.testing.expectEqual(6, (try a.take(&job)).annotations);
         try std.testing.expect(source.wholeLookup(u64, key) == null);
     }
+}
+
+test "text unit: incremental merge takes only the current batch" {
+    const slots = [_][]const u8{ "fee", "tax" };
+    const issued = [_][]const u8{ "fresh-fee", "fresh-tax" };
+    const policy = NativeSource.classify("orders.sa").artifacts();
+    try std.testing.expectEqual(ArtifactPolicy.current_only, policy);
+    try std.testing.expectError(error.MissingCurrentObject, policy.mergeInputs(&slots, &.{}));
+    try std.testing.expectError(error.MissingCurrentObject, policy.mergeInputs(&slots, issued[0..1]));
+    try std.testing.expectError(error.WrongCurrentObject, policy.mergeInputs(&slots, &slots));
+    const batch = try policy.mergeInputs(&slots, &issued);
+    try std.testing.expect(batch.ptr == issued[0..].ptr and batch.len == issued.len);
 }

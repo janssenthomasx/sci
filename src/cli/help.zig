@@ -58,7 +58,8 @@ pub fn writeBuildOptionsHelp(writer: anytype, artifact: []const u8, include_incr
     try writer.writeAll("  --release-fast                 Optimize for fast release output\n");
     try writer.writeAll("  --target <triple>              Cross-compile for a zig-style target triple (e.g. aarch64-linux-gnu)\n");
     if (include_incremental) {
-        try writer.print("  --incremental                  Reuse per-function cached objects when building {s}\n", .{artifact});
+        try writer.print("  --incremental                  Build {s} from per-function objects\n", .{artifact});
+        try writer.writeAll("  Native text re-emits each function before linking, including on warm builds.\n");
         try writer.writeAll("  Native text builds recheck the source and do not restore whole cached products.\n");
     }
     try writeCompileOptionsHelp(writer);

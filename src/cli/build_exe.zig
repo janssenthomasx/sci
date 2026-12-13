@@ -120,14 +120,10 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
             defer allocator.free(std_archive_path);
             const size_bits = sizeBitsForTriple(compile_options.target_triple);
 
-            // TASK64: --incremental exe builds reuse the build-obj
-            // per-function object cache (buildIncrementalObject):
-            // only functions whose body/signature changed are
-            // re-emitted to LLVM; the cached .o files are merged
-            // (ld -r) and linked into the exe. This is separate from
-            // whole-artifact reuse. We still store a whole-product
-            // entry below, like the CGU path, which likewise produces
-            // no whole-module bitcode artifact.
+            // --incremental shares build-obj's per-function lowering.
+            // Native text links this invocation's objects, even when the
+            // v1 manifest already names all functions. As in the CGU path
+            // we store the product without a whole-module bitcode file.
             // --target is rejected, like build-obj --incremental.
             if (incremental) {
                 if (compile_options.target_triple != null) {
@@ -735,6 +731,46 @@ pub fn emitOptLevel(debug: bool, optimization: driver.Optimization) u8 {
     };
 }
 
+/// Only an exclusively created sibling belongs to this invocation.
+/// Keep these inputs separate from the shared v1 paths through ld -r:
+/// re-emitting straight into those paths could still mix two builds.
+const CurrentObjects = struct {
+    allocator: std.mem.Allocator,
+    paths: std.ArrayList([]const u8) = .empty,
+    published: usize = 0,
+
+    fn reserve(self: *CurrentObjects, slot: []const u8) ![]const u8 {
+        try self.paths.ensureUnusedCapacity(self.allocator, 1);
+        const parent = std.fs.path.dirname(slot) orelse return error.MissingCacheDirectory;
+        var random: [16]u8 = undefined;
+        sio.io().random(&random);
+        const name = ".sa-current-" ++ std.fmt.bytesToHex(random, .lower) ++ ".o";
+        const path = try std.fs.path.join(self.allocator, &.{ parent, name });
+        errdefer self.allocator.free(path);
+        const reserved = try sio.cwd().createFile(path, .{ .exclusive = true });
+        reserved.close();
+        self.paths.appendAssumeCapacity(path);
+        return path;
+    }
+
+    fn publish(self: *CurrentObjects, slots: []const []const u8) !void {
+        for (self.paths.items, slots) |path, slot| {
+            if (std.fs.path.isAbsolute(slot)) {
+                try sio.renameAbsolute(path, slot);
+            } else {
+                try sio.cwd().rename(path, sio.cwd(), slot);
+            }
+            self.published += 1;
+        }
+    }
+
+    fn deinit(self: *CurrentObjects) void {
+        for (self.paths.items[self.published..]) |path| sio.cwd().deleteFile(path) catch {};
+        for (self.paths.items) |path| self.allocator.free(path);
+        self.paths.deinit(self.allocator);
+    }
+};
+
 pub fn buildIncrementalObject(
     allocator: std.mem.Allocator,
     project_root: []const u8,
@@ -750,6 +786,9 @@ pub fn buildIncrementalObject(
     const opt_level = emitOptLevel(debug, optimization);
     const emit_std_root = try stdRootFromEnv(allocator);
     defer allocator.free(emit_std_root);
+    const policy = NativeSource.classify(source_path).artifacts();
+    var current = CurrentObjects{ .allocator = allocator };
+    defer current.deinit();
     var object_paths = std.array_list.Managed([]const u8).init(allocator);
     defer {
         for (object_paths.items) |path| allocator.free(path);
@@ -785,8 +824,12 @@ pub fn buildIncrementalObject(
                     const object_path = try projectFunctionCachePath(allocator, project_root, cache_key, function_key);
                     var object_path_owned = true;
                     errdefer if (object_path_owned) allocator.free(object_path);
-                    if (!projectPathExists(object_path)) {
+                    if (policy == .current_only or !projectPathExists(object_path)) {
                         try ensureParentDir(object_path);
+                        const destination = switch (policy) {
+                            .current_only => try current.reserve(object_path),
+                            .allow_lookup => object_path,
+                        };
                         try emit_llvm_llvmc.emitLlvmcToObject(
                             allocator,
                             compiled.verified,
@@ -803,9 +846,11 @@ pub fn buildIncrementalObject(
                                 .fast_math = compile_options.fast_math,
                                 .std_root = emit_std_root,
                             },
-                            object_path,
+                            destination,
                             opt_level,
                         );
+                        if (policy == .current_only and (try sio.cwd().statFile(destination)).size == 0)
+                            return error.MissingCurrentObject;
                     }
                     try function_keys.append(function_key);
                     function_key_owned = false;
@@ -825,11 +870,13 @@ pub fn buildIncrementalObject(
     }
 
     try ensureParentDir(out_path);
-    driver.compileRelocatableObj(allocator, object_paths.items, out_path, stderr) catch |err| switch (err) {
+    const inputs = try policy.mergeInputs(object_paths.items, current.paths.items);
+    driver.compileRelocatableObj(allocator, inputs, out_path, stderr) catch |err| switch (err) {
         error.ChildProcessFailed => return error.ChildProcessFailed,
         else => return err,
     };
 
+    if (policy == .current_only) try current.publish(object_paths.items);
     const manifest_path = try projectFunctionCacheManifestPath(allocator, project_root, cache_key);
     defer allocator.free(manifest_path);
     try ensureParentDir(manifest_path);
