@@ -375,7 +375,7 @@ pub const LocalEvidence = struct {
     origins: []const ?u32 = &.{},
     locks: []const u16 = &.{},
 
-    fn checkRoot(self: LocalEvidence, masks: []const u16, at: u32, count: u32, mode: ?ledger.Access) !void {
+    pub fn checkRoot(self: LocalEvidence, masks: []const u16, at: u32, count: u32, mode: ?ledger.Access) !void {
         if (at >= masks.len or at >= self.origins.len or at >= self.locks.len) return error.MissingPlace;
         if (self.origins[at] != null or self.locks[at] != count) return error.MissingEvidence;
         const mask = masks[at] & ~maskOf(.immutable);
@@ -388,7 +388,7 @@ pub const LocalEvidence = struct {
         } else if (mask != maskOf(.locked_read) or mode == .exclusive) return error.MissingEvidence;
     }
 
-    fn checkView(self: LocalEvidence, masks: []const u16, at: u32, parent: ?u32) !void {
+    pub fn checkView(self: LocalEvidence, masks: []const u16, at: u32, parent: ?u32) !void {
         if (at >= masks.len or at >= self.origins.len or at >= self.locks.len) return error.MissingPlace;
         if (self.origins[at] != parent or self.locks[at] != 0) return error.MissingEvidence;
         const required = if (parent == null) 0 else maskOf(.active) | maskOf(.borrow_view);

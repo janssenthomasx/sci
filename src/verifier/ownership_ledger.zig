@@ -289,6 +289,15 @@ pub const Ledger = struct {
         return null;
     }
 
+    pub fn liveCount(self: *const Ledger) usize {
+        var it = self.bindings.valueIterator();
+        var count: usize = 0;
+        while (it.next()) |cell| {
+            if (cell.* == .live) count += 1;
+        }
+        return count;
+    }
+
     /// Count the duties, not bindings. A loan is never an extra release.
     pub fn outstanding(self: *const Ledger) usize {
         var it = self.resources.valueIterator();
@@ -369,6 +378,89 @@ pub const Forward = struct {
         if (identical) return .{ .exact = binding.ref };
         if (held and different_roots and !locked) return .per_path;
         return error.MissingEvidence;
+    }
+};
+
+/// Hold exactly the common *live* obligations. Settled historical slots
+/// are not projected as evidence of a release in another block. Previous
+/// incompleteness or any unmodelled recipient forbids this projection.
+fn liveCopy(from: *const Ledger) !Ledger {
+    if (from.incomplete) return error.MissingEvidence;
+    var result = from.session.start(from.allocator);
+    errdefer result.deinit();
+    var duties = from.resources.iterator();
+    while (duties.next()) |entry| {
+        const item = entry.value_ptr.*;
+        if (item.duty == .released) continue;
+        if (item.duty != .local or item.received) return error.MissingEvidence;
+        const place = item.duty.local.place;
+        if (from.localHeap(place) != entry.key_ptr.*) return error.MissingEvidence;
+        try result.resources.putNoClobber(from.allocator, entry.key_ptr.*, item);
+    }
+    var entries = from.bindings.iterator();
+    while (entries.next()) |entry| {
+        if (entry.value_ptr.* != .live) continue;
+        if (!result.resources.contains(entry.value_ptr.live.root)) return error.MissingEvidence;
+        try result.bindings.putNoClobber(from.allocator, entry.key_ptr.*, entry.value_ptr.*);
+    }
+    return result;
+}
+
+/// Streaming reduction of explicit predecessors. Equality of the complete
+/// live set is transitive; no edge can silently drop a disputed duty and
+/// the result cannot depend on which predecessor arrived first.
+pub const Incoming = struct {
+    expected: usize = 0,
+    seen: usize = 0,
+    common: ?Ledger = null,
+
+    pub fn deinit(self: *Incoming) void {
+        if (self.common) |*state| state.deinit();
+        self.common = null;
+    }
+
+    pub fn observe(self: *Incoming, edge: *const Ledger) !void {
+        self.seen += 1;
+        if (self.seen == 1) {
+            self.common = liveCopy(edge) catch |err| switch (err) {
+                error.MissingEvidence => null,
+                else => return err,
+            };
+        } else if (self.common) |*first| {
+            if (!matches(first, edge)) self.deinit();
+        }
+    }
+
+    fn matches(first: *const Ledger, edge: *const Ledger) bool {
+        if (edge.incomplete or first.session != edge.session) return false;
+        const pair = Forward{ .edges = &.{ first, edge } };
+        var live: usize = 0;
+        var entries = edge.bindings.iterator();
+        while (entries.next()) |entry| {
+            if (entry.value_ptr.* != .live) continue;
+            const fact = pair.at(entry.key_ptr.*) catch return false;
+            if (fact != .exact) return false;
+            live += 1;
+        }
+        if (live != first.bindings.count()) return false;
+        var duties = edge.resources.iterator();
+        var count: usize = 0;
+        while (duties.next()) |entry| {
+            const r = entry.value_ptr.*;
+            if (r.duty == .released) continue;
+            if (r.duty != .local or r.received) return false;
+            const prior = first.resources.get(entry.key_ptr.*) orelse return false;
+            if (!prior.duty.local.same(r.duty.local) or prior.loans != r.loans or prior.exclusive != r.exclusive) return false;
+            count += 1;
+        }
+        return count == first.resources.count();
+    }
+
+    pub fn take(self: *Incoming, terminated: bool, backedge: bool) ?Ledger {
+        if (!terminated or backedge or self.expected == 0 or self.seen != self.expected) return null;
+        const result = self.common orelse return null;
+        self.common = null;
+        return result;
     }
 };
 
@@ -625,4 +717,60 @@ test "text ledger: an exact receiving owner keeps a duty through a local move" {
     try testing.expectError(error.UnsettledDuty, state.checkExit());
     _ = try state.apply(.{ .handoff = .{ .from = next, .recipient = .caller } });
     try testing.expectError(error.MissingEvidence, state.checkExit());
+}
+
+test "text ledger: explicit complete live projections are order independent" {
+    var session: Session = .{};
+    var local = session.start(std.testing.allocator);
+    defer local.deinit();
+    const owner = (try local.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
+    var other = session.start(std.testing.allocator);
+    defer other.deinit();
+    _ = try other.apply(.{ .acquire = .{ .at = 1, .origin = .heap } });
+    var missing = session.start(std.testing.allocator);
+    defer missing.deinit();
+    var with_view = try local.fork();
+    defer with_view.deinit();
+    const view = (try with_view.apply(.{ .lend = .{ .from = owner, .to = 2, .access = .shared, .scope = 3 } })).?;
+    var twin = try with_view.fork();
+    defer twin.deinit();
+    const temp = (try twin.apply(.{ .acquire = .{ .at = 4, .origin = .heap } })).?;
+    _ = try twin.apply(.{ .release = temp });
+    var independent = try local.fork();
+    defer independent.deinit();
+    _ = try independent.apply(.{ .lend = .{ .from = owner, .to = 2, .access = .shared, .scope = 3 } });
+    var unproven = try with_view.fork();
+    defer unproven.deinit();
+    unproven.incomplete = true;
+
+    for ([_]bool{ false, true }) |swap| {
+        var yes: Incoming = .{ .expected = 2 };
+        defer yes.deinit();
+        try yes.observe(if (swap) &twin else &with_view);
+        try std.testing.expect(yes.take(true, false) == null);
+        try yes.observe(if (swap) &with_view else &twin);
+        try std.testing.expect(yes.take(false, false) == null); // implicit predecessor
+        try std.testing.expect(yes.take(true, true) == null); // backedge
+        var joined = yes.take(true, false) orelse return error.TestUnexpectedResult;
+        defer joined.deinit();
+        try std.testing.expect(yes.take(true, false) == null);
+        try std.testing.expectEqual(2, joined.bindings.count());
+        try std.testing.expectEqual(1, joined.outstanding());
+        try std.testing.expect(owner.same(try joined.directParent(view, 3)));
+        _ = try joined.apply(.{ .end = view });
+        _ = try joined.apply(.{ .release = owner });
+        try joined.checkExit();
+        try std.testing.expectEqual(1, try with_view.directCount(owner));
+
+        for ([_]*const Ledger{ &missing, &other, &independent, &unproven, &local }) |alternative| {
+            const common = if (alternative == &other or alternative == &missing) &local else &with_view;
+            var no: Incoming = .{ .expected = 3 };
+            defer no.deinit();
+            try no.observe(if (swap) alternative else common);
+            try no.observe(if (swap) common else alternative);
+            try no.observe(common); // later agreement cannot revive a conflict
+            try std.testing.expect(no.take(true, false) == null);
+            try std.testing.expectEqual(1, common.outstanding());
+        }
+    }
 }

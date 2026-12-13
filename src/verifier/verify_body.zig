@@ -19,6 +19,7 @@ const freeAnnotated = @import("clear_borrow_ctx.zig").freeAnnotated;
 const isDecl = @import("const_trap.zig").isDecl;
 const legacyIsExecKind = @import("const_trap.zig").isExecKind;
 const text_effects = @import("text_effects.zig");
+const forward = @import("text_forward.zig");
 const localizeInstructionRegs = @import("sax_trap_report.zig").localizeInstructionRegs;
 const maskOf = @import("reg_state_change.zig").maskOf;
 const regFlagEphemeralScalar = @import("reg_state_change.zig").regFlagEphemeralScalar;
@@ -188,12 +189,8 @@ pub fn verifyBody(
             }
         }
         for (instructions, 0..) |item, idx| {
-            const targets: []const u32 = switch (item.kind) {
-                .jmp => &.{item.operands[1].label},
-                .br, .br_null => &.{ item.operands[1].label, item.operands[3].label },
-                else => &.{},
-            };
-            for (targets) |target| {
+            for (forward.destinations(&item)) |slot| {
+                const target = slot orelse continue;
                 if (label_pos.get(target)) |def_idx| {
                     if (def_idx < idx) try vb.backedge_labels.put(target, {});
                 }
@@ -201,9 +198,11 @@ pub fn verifyBody(
         }
     }
 
+    var joins: forward.Blocks = .{};
+    defer joins.deinit(allocator);
     const call_depth: u16 = 0;
     for (vb.instructions, 0..) |raw_item, inst_idx| {
-        if (try verifyBodyStep(&vb, raw_item, inst_idx)) |r| return r;
+        if (try verifyBodyStep(&vb, &joins, raw_item, inst_idx)) |r| return r;
     }
 
     if (vb.body_seen and !vb.terminated) {
@@ -468,7 +467,7 @@ test "text try: collect ordinary return state before a new block, not twice at t
     try expect(!returnBeforeBlock(true, null, false, .label));
 }
 
-fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usize) !?VerifyBodyResult {
+fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Instruction, inst_idx: usize) !?VerifyBodyResult {
     var item = raw_item;
     // Single-use adjacency evidence, even across skipped or non-body
     // instructions. No stale store can follow a label or declaration.
@@ -659,6 +658,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
         if (vb.current_scope) |scope| {
             seedConstSymbols(vb.state, vb.flags, &scope, &vb.metadata.const_ids);
         }
+        try joins.begin(vb, vb.instructions[inst_idx + 1 ..]);
 
         try vb.annotated.append(.{
             .base = item,
@@ -672,6 +672,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
         return null;
     }
 
+    const terminated = vb.terminated;
     if (vb.terminated) {
         if (!label) {
             return trapReport(.fallthrough_forbidden, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "basic blocks must end with jmp, br, br_null, or return", "insert an explicit terminator before the next declaration");
@@ -695,6 +696,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
         if (updateLabel(item, &vb.labels, vb.state, vb.origins, vb.locks, vb.flags, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, vb.interior_root, vb.interior_offset, vb.interior_offset_known, vb.alloc_size, vb.alloc_size_known, vb.allocator, vb.current_function_text, vb.current_is_ffi_wrapper)) |tr| {
             return tr;
         }
+        joins.enter(vb, item.operands[1].label, terminated);
         // MEM-EXT: the snapshot has now been restored into the live state.
         // A label with no backward edge can never be branched to again past
         // this point in the linear scan, so retain nothing for it; otherwise
@@ -881,6 +883,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
                 else => trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "local ownership transition lacks matching evidence", null),
             };
         };
+        try joins.step(vb, &item, step);
     }
     try vb.annotated.append(.{
         .base = item,
