@@ -988,11 +988,15 @@ pub const ExitPlan = struct {
     fork: ?Fork = null,
     loop: ?Linear = null,
     leaf: ?struct { target: ledger.Formal, requested: bool = false } = null,
-    adjacent: ?struct { pair: ScalarPair, call: *const isa.Instruction, unwrap: *const isa.Instruction } = null,
+    adjacent: ?Adjacent = null,
+    scalar_proof: ?*CallProof = null,
 
     send: ?Link = null,
     following: ?Link = null,
     receive: ?Link = null,
+
+    // Index into this declaration's immutable input, including its header.
+    const Adjacent = struct { pair: ScalarPair, at: usize };
 
     // Each declaration owns a distinct endpoint. An internal leaf has
     // no caller of its own; never nominate one sender to stand in for it.
@@ -1068,6 +1072,10 @@ pub const ExitPlan = struct {
 
     pub fn endpointCount(self: *const ExitPlan) usize {
         return if (self.following != null) 2 else @intFromBool(self.link() != null);
+    }
+
+    pub fn receiptCount(self: *const ExitPlan) usize {
+        return if (self.leaf != null or self.adjacent != null) 1 else self.endpointCount();
     }
 
     fn linkAt(self: *const ExitPlan, ordinal: usize) ?*const Link {
@@ -1231,11 +1239,19 @@ pub const ExitPlan = struct {
         };
     }
 
-    // One optional linear hop to a concrete sink. No relay-to-relay
-    // dependency, recursive calls, or general call-graph assumption. Sharing
-    // a callee does not share a resource or a receipt slot.
-    pub fn linkOwners(plans: []ExitPlan) bool {
+    // Link both kinds of call before any worker runs. A scalar question
+    // must target a requested scalar leaf, an owned handoff may have one
+    // linear hop. Sharing a callee never shares a caller's receipt.
+    pub fn linkCalls(plans: []ExitPlan) bool {
         for (plans, 0..) |*plan, i| {
+            if (plan.leaf != null or plan.adjacent != null) {
+                if (plan.link() != null or plan.following != null) return false;
+                if (plan.leaf) |*leaf| {
+                    if (plan.adjacent != null or leaf.target.declaration != i) return false;
+                    leaf.requested = false;
+                }
+                continue;
+            }
             if (plan.following != null and plan.send == null) return false;
             if (plan.send) |*sender| if (sender.relay) |*forward| {
                 if (plan.following != null or sender.read_offset != null or
@@ -1246,7 +1262,14 @@ pub const ExitPlan = struct {
             if (plan.send != null or plan.following != null or leaf.caller != null or leaf.point != null or leaf.target.declaration != i) return false;
             leaf.leaf = null;
         }
-        for (plans, 0..) |*plan, i| if (plan.send) |*edge| {
+        for (plans, 0..) |*plan, i| if (plan.adjacent) |call| {
+            const target = call.pair.target;
+            if (call.pair.scope != i or target.declaration >= plans.len) return false;
+            const receiver = &plans[target.declaration];
+            const leaf = if (receiver.leaf) |*v| v else return false;
+            if (plan.scope.issuer != receiver.scope.issuer or !std.meta.eql(leaf.target, target)) return false;
+            leaf.requested = true;
+        } else if (plan.send) |*edge| {
             const target = edge.target.declaration;
             const first = edge.point orelse return false;
             if (first.begin != 1 or edge.ordinal != 0) return false;
@@ -1271,7 +1294,9 @@ pub const ExitPlan = struct {
             }
             receiver.leaf = receiver;
         };
-        for (plans) |*plan| if (plan.receive) |*r| {
+        for (plans) |*plan| if (plan.leaf) |leaf| {
+            if (!leaf.requested) return false;
+        } else if (plan.receive) |*r| {
             if (r.leaf != r) return false;
         } else if (plan.send) |sender| {
             if (sender.relay) |via| if (via.upstream == null) return false;
@@ -1280,6 +1305,10 @@ pub const ExitPlan = struct {
     }
 
     fn attach(self: *ExitPlan, slots: []CallProof) void {
+        if (self.leaf != null or self.adjacent != null) {
+            self.scalar_proof = &slots[0];
+            return;
+        }
         if (self.send) |*edge| edge.proof = &slots[0] else self.receive.?.proof = &slots[0];
         if (self.following) |*edge| edge.proof = &slots[1];
     }
@@ -1290,9 +1319,9 @@ pub const ExitPlan = struct {
         // Immutable after routing. The same endpoint owns its worker's
         // receipt and its position in the batch-wide signing order.
         node: Node = .{},
-        finished: ?End = null,
+        finished: ?union(enum) { resource: End, scalar: ScalarEnd } = null,
         trace: Trace = .{},
-        final: union(enum) { pending, signed: Authority, claimed: Claim } = .pending,
+        final: union(enum) { pending, signed: Authority, claimed: Claim, scalar_leaf: ledger.Formal, question: *const CallProof } = .pending,
 
         const Node = struct {
             index: ?usize = null,
@@ -1321,7 +1350,7 @@ pub const ExitPlan = struct {
                 @memset(slots, .{});
                 var at: usize = 0;
                 for (plans) |*p| {
-                    const n = p.endpointCount();
+                    const n = p.receiptCount();
                     if (n > slots.len - at) return error.MissingTextReceiver;
                     if (n != 0) p.attach(slots[at..][0..n]);
                     at += n;
@@ -1331,6 +1360,16 @@ pub const ExitPlan = struct {
                 // later in the input. Ordering cannot create a receiver.
                 at = 0;
                 for (plans, 0..) |*p, id| {
+                    if (p.scalar_proof) |sender| {
+                        if (sender != &slots[at]) return error.WrongTextReceiver;
+                        if (p.adjacent) |call_site| {
+                            const target = call_site.pair.target.declaration;
+                            if (target >= plans.len) return error.WrongTextReceiver;
+                            sender.node.recipient = plans[target].scalar_proof orelse return error.MissingTextReceiver;
+                        }
+                        at += 1;
+                        continue;
+                    }
                     var prior: ?*CallProof = null;
                     for (0..p.endpointCount()) |i| {
                         const edge = p.endpointAt(plans, @intCast(id), i) orelse return error.WrongTextReceiver;
@@ -1398,9 +1437,19 @@ pub const ExitPlan = struct {
                     const slot = current orelse return false;
                     const node = &slot.node;
                     if (!node.belongs(self.slots) or node.state != .next or slot.final != .pending) return false;
-                    const end = if (slot.finished) |*e| e else return false;
-                    if (node.edge != end.edge) return false;
-                    const body = end.bind(slot, issuer, input, result) orelse return false;
+                    const receipt = if (slot.finished) |*e| e else return false;
+                    const bound = switch (receipt.*) {
+                        inline else => |*end| bind(end, issuer, input, result) orelse return false,
+                    };
+                    current = node.state.next;
+                    if (receipt.* == .scalar) {
+                        if (!receipt.scalar.resolve(slot, issuer, bound)) return false;
+                        continue;
+                    }
+                    const end = &receipt.resource;
+                    const edge = bound.plan.endpointAt(issuer.exit_plans, end.signature.id, end.edge.ordinal) orelse return false;
+                    if (node.edge != edge or edge != end.edge or edge.proof != slot or edge.ty != end.signature.return_ty) return false;
+                    const body = bound.body;
                     if (node.recipient) |target| {
                         const claim = target.accept(end) orelse return false;
                         if (!slot.trace.matches(end.edge, body)) return false;
@@ -1411,7 +1460,6 @@ pub const ExitPlan = struct {
                     } else {
                         slot.final = .{ .signed = slot.certify(issuer, body) orelse return false };
                     }
-                    current = node.state.next;
                 }
                 return current == null;
             }
@@ -1485,6 +1533,35 @@ pub const ExitPlan = struct {
                     self.actual.root != previous.actual.root and self.actual.generation != previous.actual.generation;
             }
         };
+        const Bound = struct { plan: *const ExitPlan, body: []const regs.AnnotatedInstruction };
+
+        fn matchesScope(end: anytype, scope: Scope) bool {
+            return end.issuer == scope.issuer and std.meta.eql(end.signature, scope.decl.*) and
+                std.meta.eql(end.input, scope.input) and scope.input.len != 0 and
+                end.terminal == &scope.input[scope.input.len - 1];
+        }
+
+        // Same transferred body/signature check for every receipt. Only
+        // after joining ALL workers and recovering every original instruction.
+        fn bind(receipt: anytype, issuer: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) ?Bound {
+            const id = receipt.signature.id;
+            const starts = issuer.function_starts.items;
+            if (id >= issuer.exit_plans.len or id >= starts.len or id >= result.function_sigs.len) return null;
+            const plan = &issuer.exit_plans[id];
+            if (plan.scope.issuer != @as(*const anyopaque, issuer)) return null;
+            const start = starts[id];
+            const end = if (id + 1 < starts.len) starts[id + 1] else input.len;
+            if (start >= end or end > input.len or end > result.annotated.len) return null;
+            const body = input[start..end];
+            // Never dereference plan.scope.decl after signature transfer.
+            if (!std.meta.eql(body, plan.scope.input) or !matchesScope(receipt, .{
+                .issuer = issuer,
+                .decl = &result.function_sigs[id],
+                .input = body,
+            }) or result.annotated[start].delta.changes.len != 0) return null;
+            return .{ .plan = plan, .body = result.annotated[start..end] };
+        }
+
         const End = struct {
             issuer: *const anyopaque,
             edge: *const Link,
@@ -1497,33 +1574,63 @@ pub const ExitPlan = struct {
             terminal: *const isa.Instruction,
 
             fn matches(self: *const End, scope: Scope, edge: *const Link) bool {
-                return self.issuer == scope.issuer and self.edge == edge and
-                    std.meta.eql(self.signature, scope.decl.*) and std.meta.eql(self.input, scope.input) and
-                    scope.input.len != 0 and self.terminal == &scope.input[scope.input.len - 1];
-            }
-
-            // Only after joining ALL workers and recovering each original
-            // instruction from the final, localized annotation stream.
-            fn bind(self: *const End, slot: *const CallProof, issuer: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) ?[]const regs.AnnotatedInstruction {
-                const id = self.signature.id;
-                const starts = issuer.function_starts.items;
-                if (id >= issuer.exit_plans.len or id >= starts.len or id >= result.function_sigs.len or self.edge.proof != slot) return null;
-                const plan = &issuer.exit_plans[id];
-                const edge = plan.endpointAt(issuer.exit_plans, id, self.edge.ordinal) orelse return null;
-                if (plan.scope.issuer != @as(*const anyopaque, issuer) or self.signature.return_ty != edge.ty) return null;
-                const start = starts[id];
-                const end = if (id + 1 < starts.len) starts[id + 1] else input.len;
-                if (start >= end or end > input.len or end > result.annotated.len) return null;
-                const body = input[start..end];
-                // Never dereference plan.scope.decl after signature transfer.
-                if (!std.meta.eql(body, plan.scope.input) or !self.matches(.{
-                    .issuer = issuer,
-                    .decl = &result.function_sigs[id],
-                    .input = body,
-                }, edge) or result.annotated[start].delta.changes.len != 0) return null;
-                return result.annotated[start..end];
+                return self.edge == edge and matchesScope(self, scope);
             }
         };
+
+        // A scalar call introduces no resource or ownership claim. Export
+        // the checked window only after the local early AND normal exits
+        // have both settled, without retaining the worker's ledger domain.
+        const ScalarEnd = struct {
+            issuer: *const anyopaque,
+            signature: sig.FunctionSig,
+            input: []const isa.Instruction,
+            terminal: *const isa.Instruction,
+            window: ?Adjacent,
+
+            fn resolve(self: *const ScalarEnd, slot: *CallProof, issuer: *const regs.CollectResult, bound: Bound) bool {
+                const plan = bound.plan;
+                if (self.issuer != @as(*const anyopaque, issuer) or slot.node.edge != null or slot.node.earlier != null or plan.scalar_proof != slot or
+                    !std.meta.eql(self.window, plan.adjacent)) return false;
+                if (self.window) |call_site| {
+                    const target = slot.node.recipient orelse return false;
+                    const pair = call_site.pair;
+                    const id = pair.target.declaration;
+                    if (pair.scope != self.signature.id or id >= issuer.exit_plans.len or
+                        issuer.exit_plans[id].scalar_proof != target or target.final != .scalar_leaf or
+                        !std.meta.eql(target.final.scalar_leaf, pair.target)) return false;
+                    const body = bound.body;
+                    if (call_site.at >= body.len or body.len - call_site.at < 3 or
+                        !ReadVisit.change(body[call_site.at], pair.source, 0, maskOf(.fallible)) or
+                        !ReadVisit.change(body[call_site.at + 1], pair.payload, 0, maskOf(.active)) or
+                        !ReadVisit.change(body[body.len - 1], pair.payload, maskOf(.active), maskOf(.consumed))) return false;
+                    slot.final = .{ .question = target };
+                } else {
+                    const leaf = plan.leaf orelse return false;
+                    const table = issuer.checked_receivers orelse return false;
+                    const proof = (table.entries.get(self.signature.name) orelse return false) orelse return false;
+                    if (slot.node.recipient != null or !leaf.requested or proof != .scalar or
+                        !std.meta.eql(leaf.target, proof.scalar) or
+                        !std.meta.eql(proof.scalar, Receivers.scalar(&self.signature) orelse return false) or
+                        !Receivers.scalarResult(bound.body)) return false;
+                    slot.final = .{ .scalar_leaf = proof.scalar };
+                }
+                return true;
+            }
+        };
+
+        fn recordScalar(self: *CallProof, gate: *const ExitCoverage) bool {
+            const scope = gate.seal() orelse return false;
+            const row = gate.receipts[0] orelse return false;
+            if (self.finished != null or gate.plan.scalar_proof != self or self.final != .pending or
+                row.result.source != .binding or row.result.source.binding.calculated != null) return false;
+            var window: ?Adjacent = null;
+            if (gate.plan.adjacent != null) {
+                window = gate.checkedQuestion(row) orelse return false;
+            } else if (gate.plan.leaf == null or row.result.source.binding.at != 0) return false;
+            self.finished = .{ .scalar = .{ .issuer = scope.issuer, .signature = scope.decl.*, .input = scope.input, .terminal = row.terminal, .window = window } };
+            return true;
+        }
 
         fn record(self: *CallProof, scope: Scope, edge: *const Link, role: Disposition, terminal: *const isa.Instruction, actual: ?Actual) bool {
             const inbound = role == .disposed or role == .read;
@@ -1532,8 +1639,13 @@ pub const ExitPlan = struct {
                 scope.decl.id != (if (inbound) edge.target.declaration else edge.caller) or
                 scope.input.len == 0 or terminal != &scope.input[scope.input.len - 1]) return false;
             if (actual) |value| if (value.edge != edge) return false;
-            self.finished = .{ .issuer = scope.issuer, .edge = edge, .role = role, .actual = actual, .signature = scope.decl.*, .input = scope.input, .terminal = terminal };
+            self.finished = .{ .resource = .{ .issuer = scope.issuer, .edge = edge, .role = role, .actual = actual, .signature = scope.decl.*, .input = scope.input, .terminal = terminal } };
             return true;
+        }
+
+        fn resource(self: *const CallProof) ?*const End {
+            const receipt = if (self.finished) |*end| end else return null;
+            return if (receipt.* == .resource) &receipt.resource else null;
         }
 
         // A by-value scalar is the only result in either contract. The
@@ -1559,7 +1671,7 @@ pub const ExitPlan = struct {
         };
 
         fn certify(self: *const CallProof, issuer: *const regs.CollectResult, body: []const regs.AnnotatedInstruction) ?Authority {
-            const leaf = if (self.finished) |*end| end else return null;
+            const leaf = self.resource() orelse return null;
             if (leaf.edge.caller != null or leaf.actual != null) return null;
             const target = &leaf.signature;
             const prior = leaf.edge.prechecked(issuer.checked_receivers, target) orelse return null;
@@ -1584,7 +1696,7 @@ pub const ExitPlan = struct {
             if (self.final == .signed) return self.final.signed.claim(sender);
             if (self.final != .claimed) return null;
             const prior = &self.final.claimed;
-            const middle = if (self.finished) |*end| end else return null;
+            const middle = self.resource() orelse return null;
             const relay = next.relay orelse return null;
             const actual = sender.actual orelse return null;
             const leaf = (next.leaf orelse return null).proof orelse return null;
@@ -1656,40 +1768,12 @@ pub const ExitPlan = struct {
             const index = metadata.sig_index_by_name.get(parsed.callee) orelse return null;
             if (index >= metadata.sigs.items.len) return null;
             const pair = ScalarPair.contract(decl, 0, &metadata.sigs.items[index], @intCast(slot), @intCast(slot + 1)) orelse return null;
-            goal.adjacent = .{ .pair = pair, .call = first, .unwrap = next };
+            goal.adjacent = .{ .pair = pair, .at = at + 1 };
             at += 2;
             slot += 2;
         }
         if (slot != decl.reg_ids.len or goal.adjacent == null) return null;
         return goal;
-    }
-
-    /// Bind the expected leaf by its actual declaration and sole formal
-    /// regardless of declaration order. No lone fallible declaration is
-    /// promoted. Receiver preflight and final body verification still run.
-    pub fn linkQuestions(plans: []ExitPlan) bool {
-        for (plans) |*plan| if (plan.adjacent) |call| {
-            const target = call.pair.target;
-            if (target.declaration >= plans.len) return false;
-            const leaf = if (plans[target.declaration].leaf) |*v| v else return false;
-            if (!std.meta.eql(leaf.target, target)) return false;
-            leaf.requested = true;
-        };
-        for (plans) |*plan| if (plan.leaf) |leaf| {
-            if (!leaf.requested) return false;
-        };
-        return true;
-    }
-
-    /// Check both the separately verified local receiver and the actual
-    /// transferred final annotations. Never dereference an old signature
-    /// address after passing ownership of the declaration array.
-    pub fn checkLeaf(self: *const ExitPlan, checked: ?*const Receivers, decl: *const sig.FunctionSig, body: []const regs.AnnotatedInstruction) bool {
-        const leaf = self.leaf orelse return true;
-        const table = checked orelse return false;
-        const proof = (table.entries.get(decl.name) orelse return false) orelse return false;
-        return leaf.requested and proof == .scalar and std.meta.eql(leaf.target, proof.scalar) and
-            std.meta.eql(leaf.target, Receivers.scalar(decl) orelse return false) and Receivers.scalarResult(body);
     }
 
     /// Same structural recognizer as the induction walk. Restrict its
@@ -1898,10 +1982,13 @@ pub const ExitPlan = struct {
             };
         }
         if (self.adjacent) |call_site| {
+            const at = call_site.at;
+            const body = self.scope.input;
+            if (at >= body.len or body.len - at < 3) return null;
             return switch (cursor) {
-                0 => .{ .question = .{ .phase = .call, .source = call_site.call } },
-                1 => .{ .question = .{ .phase = .early, .source = call_site.unwrap } },
-                2 => .{ .question = .{ .phase = .success, .source = call_site.unwrap } },
+                0 => .{ .question = .{ .phase = .call, .source = &body[at] } },
+                1 => .{ .question = .{ .phase = .early, .source = &body[at + 1] } },
+                2 => .{ .question = .{ .phase = .success, .source = &body[at + 1] } },
                 3 => .{ .terminal = &self.scope.input[self.scope.input.len - 1] },
                 else => null,
             };
@@ -2607,6 +2694,10 @@ pub const ExitCoverage = struct {
         } else if (!integers.localExit(vb, result, self.number)) return error.MissingLocalDischarge;
         if (!self.record(scope, .{ .discharge = drop, .terminal = raw, .result = result }))
             return error.WrongTextTerminal;
+        if (self.plan.adjacent != null or self.plan.leaf != null) {
+            const proof = self.plan.scalar_proof orelse return error.MissingTextReceiver;
+            if (!proof.recordScalar(self)) return error.WrongTextQuestion;
+        }
         for (0..self.plan.endpointCount()) |i| {
             const connection = self.plan.linkAt(i) orelse return error.WrongTextSender;
             // Export only the disposition just proved by the actual
@@ -2632,6 +2723,17 @@ pub const ExitCoverage = struct {
             };
             if (self.seal() == null or !slot.record(scope, connection, role, raw, actual)) return error.WrongTextReceiver;
         }
+    }
+
+    fn checkedQuestion(self: *const ExitCoverage, row: Receipt) ?ExitPlan.Adjacent {
+        const call_site = self.plan.adjacent orelse return null;
+        const called = self.issued orelse return null;
+        const failed = self.early orelse return null;
+        const payload = self.success orelse return null;
+        if (called.domain != row.result.domain or !std.meta.eql(called.pair, call_site.pair) or
+            !std.meta.eql(called, failed) or !std.meta.eql(called, payload) or row.result.source != .binding or
+            row.result.source.binding.at != call_site.pair.payload or row.result.source.binding.calculated != null) return null;
+        return .{ .pair = called.pair, .at = call_site.at };
     }
 
     fn record(self: *ExitCoverage, scope: ExitPlan.Scope, row: Receipt) bool {
@@ -2668,12 +2770,7 @@ pub const ExitCoverage = struct {
                 row.result.domain != basis.control.domain or row.result.source != .binding or
                 row.result.source.binding.calculated != null or row.result.source.binding.at != 2) return false;
         } else if (row.discharge != null or self.basis != null) return false;
-        if (self.plan.adjacent) |call_site| {
-            const expected = PairProof{ .domain = row.result.domain, .pair = call_site.pair };
-            if (!std.meta.eql(expected, self.issued orelse return false) or !std.meta.eql(expected, self.early orelse return false) or
-                !std.meta.eql(expected, self.success orelse return false) or row.result.source != .binding or
-                row.result.source.binding.at != call_site.pair.payload or row.result.source.binding.calculated != null) return false;
-        }
+        if (self.plan.adjacent != null and self.checkedQuestion(row) == null) return false;
         if (self.plan.readOnly()) {
             const seen = self.read[self.plan.endpointCount() - 1] orelse return false;
             if (row.result.domain != seen.result.domain or row.result.source != .binding or
@@ -4584,18 +4681,30 @@ test "text dispatch: scalar question evidence is bound to its phase and one veri
     const pair = ScalarPair.capture(&caller, 0, &receivers, &leaf, 2, 3).?;
     // Opaque source positions and pure ledger facts only.
     var sites: [10]isa.Instruction = undefined;
-    const scope = ExitPlan.Scope{ .issuer = &receivers, .input = sites[2..], .decl = &caller };
+    // Only the batch identity, plan array and checked receiver table are
+    // consulted here. There are no source instructions or emitted bodies.
+    var batch_owner: regs.CollectResult = undefined;
+    batch_owner.checked_receivers = null;
+    const scope = ExitPlan.Scope{ .issuer = &batch_owner, .input = sites[2..], .decl = &caller };
     var plans = [_]ExitPlan{
-        .{ .scope = .{ .issuer = &receivers, .input = sites[0..2], .decl = &leaf }, .leaf = .{ .target = target } },
-        .{ .scope = scope, .adjacent = .{ .pair = pair, .call = &sites[5], .unwrap = &sites[6] } },
+        .{ .scope = .{ .issuer = &batch_owner, .input = sites[0..2], .decl = &leaf }, .leaf = .{ .target = target } },
+        .{ .scope = scope, .adjacent = .{ .pair = pair, .at = 3 } },
     };
-    try expect(!ExitPlan.linkQuestions(plans[0..1]));
+    try expect(!ExitPlan.linkCalls(plans[0..1]));
     plans[1].adjacent.?.pair.target.symbol += 1;
-    try expect(!ExitPlan.linkQuestions(&plans));
+    try expect(!ExitPlan.linkCalls(&plans));
     plans[1].adjacent.?.pair = pair;
-    try expect(ExitPlan.linkQuestions(&plans));
-    try expect(!plans[0].checkLeaf(null, &leaf, &.{}));
-    try expect(!plans[0].checkLeaf(&receivers, &leaf, &.{}));
+    plans[0].scope.issuer = &other;
+    try expect(!ExitPlan.linkCalls(&plans));
+    plans[0].scope.issuer = &batch_owner;
+    batch_owner.exit_plans = &plans;
+    try expect(ExitPlan.linkCalls(&plans));
+    const batch = try ExitPlan.CallProof.Plan.prepare(a, &plans, 2);
+    defer a.free(batch.slots);
+    const sender = plans[1].scalar_proof.?;
+    const receiver = plans[0].scalar_proof.?;
+    try expect(batch.first == receiver and receiver.node.state.next == sender and
+        sender.node.recipient == receiver and sender.node.state.next == null);
     const plan = &plans[1];
     const row = T.Receipt{
         .discharge = null,
@@ -4641,6 +4750,33 @@ test "text dispatch: scalar question evidence is bound to its phase and one veri
     other_result.result.source.binding.at = pair.input;
     try expect(!missed.record(scope, other_result));
     try expect(gate.record(scope, row) and gate.seal() != null);
+    // A sealed terminal by itself must never sign either successor.
+    inline for (.{ "issued", "early", "success" }) |field| {
+        var incomplete = gate;
+        @field(incomplete, field) = null;
+        try expect(!sender.recordScalar(&incomplete));
+        var foreign = gate;
+        @field(foreign, field).?.domain = &other;
+        try expect(!sender.recordScalar(&foreign));
+    }
+    try expect(!receiver.recordScalar(&gate));
+    try expect(sender.recordScalar(&gate) and !sender.recordScalar(&gate));
+    try expect(sender.resource() == null and receiver.finished == null and sender.final == .pending);
+    try expect(std.meta.eql(sender.finished.?.scalar.window.?, plans[1].adjacent.?));
+    const leaf_row = T.Receipt{
+        .discharge = null,
+        .terminal = &sites[1],
+        .result = .{ .domain = &other, .scope = leaf.id, .ty = .u64, .source = .{ .binding = .{ .at = 0, .name = "cents" } } },
+    };
+    var local = T{ .plan = &plans[0] };
+    try expect(local.record(plans[0].scope, leaf_row) and receiver.recordScalar(&local));
+    const checked = &receiver.finished.?.scalar;
+    const absent = ExitPlan.CallProof.Bound{ .plan = &plans[0], .body = &.{} };
+    try expect(!checked.resolve(receiver, &batch_owner, absent));
+    batch_owner.checked_receivers = &receivers;
+    try expect(!checked.resolve(receiver, &batch_owner, absent));
+    try expect(!sender.finished.?.scalar.resolve(sender, &batch_owner, .{ .plan = &plans[1], .body = &.{} }));
+    try expect(receiver.final == .pending and sender.final == .pending);
 }
 
 // Explicitly supplied test positions. Production positions are resolved
@@ -4797,22 +4933,22 @@ test "text dispatch: leaf authority issues independent claims even for equal loc
     try expect(!callee.record(receiver, &formal, .disposed, &sites[1], null));
     try expect(callee.record(receiver, &formal, .disposed, &sites[2], null));
     try expect(!callee.record(receiver, &formal, .disposed, &sites[2], null));
-    const receipt = &callee.finished.?;
+    const receipt = callee.resource().?;
     const authority = Pair.Authority{ .verified = receipt, .effect = .consumes };
     try expect(receipt.matches(receiver, &formal) and authority.claim(receipt) == null);
-    const a = authority.claim(&first.finished.?).?;
+    const a = authority.claim(first.resource().?).?;
     try expect(second.finished == null);
     try expect(!second.record(peer, &sibling, .delivered, &sites[10], tokens[0]));
     try expect(second.record(peer, &sibling, .delivered, &sites[10], tokens[1]));
-    const b = authority.claim(&second.finished.?).?;
+    const b = authority.claim(second.resource().?).?;
     try expect(a.source == b.source and a.actual.edge != b.actual.edge);
     try expect(!b.follows(a) and !a.follows(a));
     var twin = edge;
-    try expect(!first.finished.?.matches(sender, &twin));
-    var from_other = first.finished.?;
+    try expect(!first.resource().?.matches(sender, &twin));
+    var from_other = first.resource().?.*;
     from_other.edge = &twin;
     try expect(authority.claim(&from_other) == null);
-    from_other = first.finished.?;
+    from_other = first.resource().?.*;
     from_other.issuer = &issuers[1];
     try expect(authority.claim(&from_other) == null);
     var other = receiver;
@@ -4845,17 +4981,17 @@ test "text dispatch: leaf authority issues independent claims even for equal loc
     outer.target = inner.relay.?.formal;
     outer.leaf = &inner;
     inner.relay.?.upstream = &outer;
-    var upper = second.finished.?;
+    var upper = second.resource().?.*;
     upper.edge = &outer;
     upper.actual.?.edge = &outer;
-    var lower = first.finished.?;
+    var lower = first.resource().?.*;
     lower.signature = relay;
     lower.edge = &inner;
     lower.actual.?.edge = &inner;
-    inner_slot.finished = lower;
+    inner_slot.finished = .{ .resource = lower };
     try expect(inner_slot.accept(&upper) == null and authority.claim(&upper) == null);
     callee.final = .{ .signed = authority };
-    inner_slot.final = .{ .claimed = callee.accept(&inner_slot.finished.?).? };
+    inner_slot.final = .{ .claimed = callee.accept(inner_slot.resource().?).? };
     const composed = inner_slot.accept(&upper).?;
     try expect(composed.source == &callee.final.signed and composed.via == &inner_slot.final.claimed);
     try expect(composed.actual.edge == &outer and composed.via.?.actual.edge == &inner);
@@ -4911,10 +5047,10 @@ test "text dispatch: a one-way handoff and a formal release need distinct bound 
         .{ .scope = .{ .issuer = &sites, .input = sites[0..3], .decl = &leaf }, .receive = .{ .target = target, .ty = .u32 } },
         .{ .scope = .{ .issuer = &sites, .input = sites[3..], .decl = &caller }, .send = .{ .caller = caller.id, .point = TestSites.first, .target = other, .ty = .u32 } },
     };
-    try expect(!ExitPlan.linkOwners(plans[0..1]));
-    try expect(!ExitPlan.linkOwners(&plans));
+    try expect(!ExitPlan.linkCalls(plans[0..1]));
+    try expect(!ExitPlan.linkCalls(&plans));
     plans[1].send.?.target = target;
-    try expect(ExitPlan.linkOwners(&plans));
+    try expect(ExitPlan.linkCalls(&plans));
     const anchor = plans[0].endpoint(&plans, 0).?;
     const connection = plans[1].endpoint(&plans, 1).?;
     try expect(anchor != connection and connection.leaf == anchor);
@@ -5050,11 +5186,11 @@ test "text dispatch: a single read keeps the actual generation owed until its ow
         .{ .scope = .{ .issuer = &sites, .input = sites[0..3], .decl = &leaf }, .receive = .{ .target = target, .ty = .u64, .read_offset = 0 } },
         .{ .scope = .{ .issuer = &sites, .input = sites[3..], .decl = &caller }, .send = .{ .caller = caller.id, .point = TestSites.read, .target = target, .ty = .u64 } },
     };
-    try expect(!ExitPlan.linkOwners(&plans));
+    try expect(!ExitPlan.linkCalls(&plans));
     plans[1].send.?.read_offset = 8;
-    try expect(!ExitPlan.linkOwners(&plans));
+    try expect(!ExitPlan.linkCalls(&plans));
     plans[1].send.?.read_offset = 0;
-    try expect(ExitPlan.linkOwners(&plans));
+    try expect(ExitPlan.linkCalls(&plans));
     const leaf_link = plans[0].endpoint(&plans, leaf.id).?;
     const edge = plans[1].endpoint(&plans, caller.id).?;
     try expect(edge != leaf_link and edge.leaf == leaf_link);

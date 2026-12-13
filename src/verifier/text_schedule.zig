@@ -154,8 +154,7 @@ pub const Selection = union(enum) {
         var plans: []effects.ExitPlan = &.{};
         var moved = false;
         var has_loop = false;
-        var has_fallible = false;
-        var endpoints: usize = 0;
+        var receipts: usize = 0;
         defer if (!moved) allocator.free(plans);
         for (decls, starts, 0..) |*decl, start, i| {
             const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
@@ -169,11 +168,9 @@ pub const Selection = union(enum) {
             if (i == 0) plans = try allocator.alloc(effects.ExitPlan, decls.len);
             plans[i] = goal;
             has_loop = has_loop or goal.loop != null;
-            has_fallible = has_fallible or decl.return_fallible;
-            endpoints += goal.endpointCount();
+            receipts += goal.receiptCount();
         }
-        if (has_fallible and !effects.ExitPlan.linkQuestions(plans)) return .compatibility;
-        if (endpoints != 0 and !effects.ExitPlan.linkOwners(plans)) return .compatibility;
+        if (receipts != 0 and !effects.ExitPlan.linkCalls(plans)) return .compatibility;
         if (has_loop and starts.len > 1) {
             // The existing typed backedge inventory is worker-wide. Do
             // not issue a strict loop plan whose label could be mistaken
@@ -187,7 +184,7 @@ pub const Selection = union(enum) {
         }
         // A leaf and every occurrence in each independent caller have
         // distinct slots, each written by that declaration's worker.
-        const calls = try effects.ExitPlan.CallProof.Plan.prepare(allocator, plans, endpoints);
+        const calls = try effects.ExitPlan.CallProof.Plan.prepare(allocator, plans, receipts);
         moved = true;
         return .{ .strict = .{ .issuer = metadata, .input = input, .plans = plans, .calls = calls } };
     }
@@ -211,8 +208,6 @@ pub const Selection = union(enum) {
                         return error.WrongTextDeclaration;
                     const end = if (i + 1 < starts.len) starts[i + 1] else plan.input.len;
                     if (start >= end or end > plan.input.len or (i == 0 and start != 0)) return error.WrongTextDeclaration;
-                    if (!plan.plans[i].checkLeaf(plan.issuer.checked_receivers, decl, result.annotated[start..end]))
-                        return error.MissingTextReceiver;
                     for (plan.input[start..end], result.annotated[start..end], 0..) |*item, *annotation, j| {
                         // The typed walk localizes body operands. Recover
                         // the exact input symbols from THIS signature,
@@ -849,9 +844,11 @@ test "text dispatch: strict scalar question requires a checked leaf and both rea
         \\    return amount
     ;
     const extra = plainSibling;
+    const interleaved = caller ++ "\n\n" ++ DirectExamples.receive ++ "\n\n" ++
+        DirectExamples.sender ++ "\n\n" ++ leaf ++ "\n\n" ++ DirectExamples.leaf ++ "\n\n" ++ DirectExamples.send;
     for ([_][]const u8{
-        leaf ++ "\n\n" ++ caller, caller ++ "\n\n" ++ leaf, leaf, extra ++ leaf ++ "\n\n" ++ caller, sumSibling ++ leaf ++ "\n\n" ++ caller,
-    }, [_]bool{ true, true, false, false, true }) |source, strict| {
+        leaf ++ "\n\n" ++ caller, caller ++ "\n\n" ++ leaf, leaf, extra ++ leaf ++ "\n\n" ++ caller, sumSibling ++ leaf ++ "\n\n" ++ caller, interleaved,
+    }, [_]bool{ true, true, false, false, true, true }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(alloc, source);
         defer flat.deinit(alloc);
         for ([_]usize{ 1, 2 }) |jobs| {
