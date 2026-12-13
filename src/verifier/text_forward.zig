@@ -90,7 +90,11 @@ pub const Blocks = struct {
         if (decl.is_variadic or decl.ignored) return;
         if (decl.return_fallible and ((decl.return_cap orelse .by_value) != .by_value or decl.return_nominal != null or
             !@import("../common/signature.zig").isScalarPrimType(decl.return_ty))) return;
-        for (decl.params) |p| if (effects.parameter(p) != .scalar) return;
+        const plans = vb.metadata.exit_plans;
+        const receiving = decl.id < plans.len and plans[decl.id].receive != null;
+        if (!receiving) {
+            for (decl.params) |p| if (effects.parameter(p) != .scalar) return;
+        }
         var count: usize = 0;
         for (body) |*item| {
             if (effects.site(item.kind) == .declaration) break;
@@ -107,7 +111,6 @@ pub const Blocks = struct {
                 entry.value_ptr.expected += 1;
             }
         }
-        const plans = vb.metadata.exit_plans;
         if (plans.len != 0) {
             if (decl.id >= plans.len) return error.WrongTextDeclaration;
             const plan = &plans[decl.id];
@@ -136,9 +139,10 @@ pub const Blocks = struct {
                 if (pair.common_release) self.release_join = pair.join;
             }
         }
-        // A fresh scalar-input body starts with no incoming duties, even
-        // on a straight-line path with no label between entry and return.
+        // Only a linked private sink may import one owner. Other
+        // admitted bodies still begin with no incoming duties.
         vb.local_owners.incomplete = false;
+        if (receiving) try self.exits.?.openOwner(vb, &vb.instructions[vb.current_function_start]);
     }
 
     /// Inspect the second arm while it still has its own state. The
@@ -180,7 +184,11 @@ pub const Blocks = struct {
         switch (route) {
             .local => {
                 if (self.exits) |*exits| {
-                    if (item.kind == .release) exits.release(vb, raw, plan, if (self.alternatives) |*paths| paths else null);
+                    if (exits.plan.send != null and item.kind == .alloc) {
+                        try exits.openOwner(vb, raw);
+                    } else if (exits.plan.send != null or exits.plan.receive != null) {
+                        try exits.closeOwner(vb, raw, plan);
+                    } else if (item.kind == .release) exits.release(vb, raw, plan, if (self.alternatives) |*paths| paths else null);
                 }
                 return .step;
             },

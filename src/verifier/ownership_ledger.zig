@@ -150,6 +150,39 @@ pub const Ledger = struct {
         return b.root;
     }
 
+    /// A one-way call uses two *local* projections linked by the caller's
+    /// exact edge and the callee's formal. Their token namespaces need
+    /// not (and for parallel verification cannot) be the same.
+    pub const Single = struct {
+        ref: Ref,
+        root: ResourceId,
+        origin: Origin,
+
+        pub fn capture(self: *const Ledger, origin: Origin) ?Single {
+            if (self.incomplete or self.trial != null or self.resources.count() != 1 or self.bindings.count() != 1) return null;
+            const current_ref = (self.current(0) orelse return null).ref;
+            const id = self.owner(current_ref) catch return null;
+            const value = self.resources.get(id) orelse return null;
+            if (value.origin != origin or value.received or value.revision != null or value.exclusive) return null;
+            return .{ .ref = current_ref, .root = id, .origin = origin };
+        }
+
+        /// A sender must have handed this resource to this formal. The
+        /// formal must have actually released its input. Never substitute
+        /// a generic settled exit, or treat either witness as the other.
+        pub fn ended(self: Single, state: *const Ledger, formal: Formal) bool {
+            if (state.session != self.ref.domain or state.incomplete or state.trial != null or
+                state.resources.count() != 1 or state.bindings.count() != 1 or
+                (state.bindings.get(self.ref.place) orelse return false) != .spent) return false;
+            const resource = state.resources.get(self.root) orelse return false;
+            if (resource.origin != self.origin or resource.received or resource.loans != 0 or resource.revision != null or resource.exclusive) return false;
+            return switch (self.origin) {
+                .heap => resource.duty == .handed and resource.duty.handed == .callee and std.meta.eql(formal, resource.duty.handed.callee),
+                .owned_parameter => resource.duty == .released,
+            };
+        }
+    };
+
     /// The external owns_children bit alone is not a receipt.
     pub fn receivedAt(self: *const Ledger, at: Place) bool {
         const id = self.localHeap(at) orelse return false;

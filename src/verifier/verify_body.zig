@@ -765,6 +765,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     // A literal and a binding must both settle this exact path.
     const account = text_effects.ScalarResult.observe(vb, &item, operand, previous_number);
     var evidence = text_effects.LocalEvidence{
+        .one_way = if (joins.exits) |*gate| gate.one_way else null,
         .previous_field = previous_field,
         .scalar_access = if ((item.kind == .load or item.kind == .store or item.kind == .assign or item.kind == .op) and vb.isOrdinaryTextBody() and
             joins.targets.count() == 0 and vb.defined_labels.count() == 0)

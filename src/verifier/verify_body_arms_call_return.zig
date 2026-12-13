@@ -37,9 +37,8 @@ var counted_arguments: if (is_test) std.atomic.Value(usize) else void = if (is_t
 /// unresolved destination is not equivalent to having no destination.
 fn ownedArgument(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed: *const @import("../referee/call.zig").ParsedCall, resolved: ?*const sig.FunctionSig, argument: u32, destination: ?u32) ?effects.ArgumentSite {
     const checked = vb.metadata.checked_receivers orelse return null;
-    if (!vb.isOrdinaryTextBody() or item.kind != .call or parsed.is_indirect or parsed.args.len != 1 or parsed.args[0].prefix != .move) return null;
+    if (!vb.isOrdinaryTextBody() or item.kind != .call or !effects.ArgumentSite.direct(parsed)) return null;
     if (parsed.dest != null and destination == null) return null;
-    if (std.mem.startsWith(u8, parsed.callee, "sys_") or builtinArgSpec(parsed.callee) != null) return null;
     const decl = resolved orelse return null;
     return effects.ArgumentSite.capture(&vb.local_owners, &vb.current_sig.?, @import("clear_borrow_ctx.zig").liveBinding(vb, argument), checked, decl, destination);
 }

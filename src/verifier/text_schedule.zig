@@ -31,6 +31,7 @@ pub fn route(kind: isa.InstKind, plan: effects.LocalPlan) Route {
         .no_resource => if (plan == .no_resource) .local else .needs,
         .jump, .branch => if (plan == .needs and plan.needs == rule) .successors else .needs,
         .call => switch (plan) {
+            .delivered => .local,
             .scalar_call, .returned_input => .forget_integers,
             .boundary => .boundary,
             // An argument handoff alone says nothing about the result.
@@ -139,6 +140,7 @@ pub const Selection = union(enum) {
         var moved = false;
         var has_loop = false;
         var has_fallible = false;
+        var has_owner = false;
         defer if (!moved) allocator.free(plans);
         for (decls, starts, 0..) |*decl, start, i| {
             const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
@@ -153,8 +155,10 @@ pub const Selection = union(enum) {
             plans[i] = goal;
             has_loop = has_loop or goal.loop != null;
             has_fallible = has_fallible or decl.return_fallible;
+            has_owner = has_owner or goal.send != null or goal.receive != null;
         }
         if (has_fallible and !effects.ExitPlan.linkQuestions(plans)) return .compatibility;
+        if (has_owner and !effects.ExitPlan.linkOwners(plans)) return .compatibility;
         if (has_loop and starts.len > 1) {
             // The existing typed backedge inventory is worker-wide. Do
             // not issue a strict loop plan whose label could be mistaken
@@ -189,7 +193,8 @@ pub const Selection = union(enum) {
                         return error.WrongTextDeclaration;
                     const end = if (i + 1 < starts.len) starts[i + 1] else plan.input.len;
                     if (start >= end or end > plan.input.len or (i == 0 and start != 0)) return error.WrongTextDeclaration;
-                    if (!plan.plans[i].checkLeaf(plan.issuer.checked_receivers, decl, result.annotated[start..end]))
+                    if (!plan.plans[i].checkOwner(plan.plans, plan.issuer.checked_receivers, decl, result.annotated[start..end]) or
+                        !plan.plans[i].checkLeaf(plan.issuer.checked_receivers, decl, result.annotated[start..end]))
                         return error.MissingTextReceiver;
                     for (plan.input[start..end], result.annotated[start..end], 0..) |*item, *annotation, j| {
                         // The typed walk localizes body operands. Recover
@@ -767,6 +772,44 @@ test "text dispatch: strict scalar question requires a checked leaf and both rea
                 .trap => return error.TestUnexpectedResult,
             };
             defer out.checked.deinit(alloc);
+            try std.testing.expectEqual(strict, out.admission == .strict);
+            if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
+}
+
+test "text dispatch: one actual handoff to one releasing receiver forms a strict pair" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const receive =
+        \\@credit(^voucher: ptr) -> u32:
+        \\    !voucher
+        \\    return 3
+    ;
+    const send =
+        \\@export deposit() -> u32:
+        \\    parcel = alloc 8
+        \\    balance = call @credit(^parcel)
+        \\    return balance
+    ;
+    const extra =
+        \\@export payment() -> u32:
+        \\    payment_slip = alloc 8
+        \\    charged = call @credit(^payment_slip)
+        \\    return charged
+    ;
+    for ([_][]const u8{
+        receive ++ "\n\n" ++ send, send ++ "\n\n" ++ receive,
+        receive,                   receive ++ "\n\n" ++ send ++ "\n\n" ++ extra,
+    }, [_]bool{ true, true, false, false }) |source, strict| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
             try std.testing.expectEqual(strict, out.admission == .strict);
             if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
         }
