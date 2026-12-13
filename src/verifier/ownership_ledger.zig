@@ -11,8 +11,9 @@ const LoanId = enum(u64) { _ };
 pub const Origin = enum { heap, owned_parameter };
 // Check a particular binding at handoff. Store the resource, never its
 // current place: responsibility follows a subsequent move of the receiver.
-pub const Recipient = union(enum) { caller, callee, container: Ref };
-pub const RecordedRecipient = union(enum) { caller, callee, container: ResourceId };
+pub const Formal = struct { declaration: u32, symbol: u32 };
+pub const Recipient = union(enum) { caller, callee: Formal, container: Ref };
+pub const RecordedRecipient = union(enum) { caller, callee: Formal, container: ResourceId };
 pub const Access = enum { shared, exclusive };
 
 /// One stable issuer per verification domain, shared by every fork, never
@@ -232,7 +233,7 @@ pub const Ledger = struct {
                 const to = h.recipient orelse return error.MissingRecipient;
                 const recorded: RecordedRecipient = switch (to) {
                     .caller => .caller,
-                    .callee => .callee,
+                    .callee => |formal| .{ .callee = formal },
                     .container => |receiver| blk: {
                         const target = try self.owner(receiver);
                         if (target == try self.owner(h.from)) return error.SameResource;
@@ -509,7 +510,7 @@ test "text ledger: U4 meet is order-independent and never fabricates a joint own
     _ = try a.apply(.{ .release = first });
     try expectJoin(error.PhiConflict, .{ &a, &empty, &held });
     try testing.expectError(error.UnsettledDuty, held.checkExit());
-    _ = try b.apply(.{ .handoff = .{ .from = second, .recipient = .callee } });
+    _ = try b.apply(.{ .handoff = .{ .from = second, .recipient = .{ .callee = .{ .declaration = 8, .symbol = 41 } } } });
     try expectJoin(.no_rights, .{ &a, &b, &empty });
     _ = try held.apply(.{ .release = first });
     try held.checkExit();

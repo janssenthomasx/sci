@@ -209,7 +209,12 @@ pub fn localAction(
             if (!pair.matches(item)) return error.NeedsReceiver;
             return .{ .handoff = .{ .from = pair.from, .recipient = .{ .container = pair.into } } };
         },
-        .function, .call, .indirect_call => return error.NeedsContract,
+        .function, .indirect_call => return error.NeedsContract,
+        .call => {
+            const argument = evidence.argument orelse return error.NeedsContract;
+            if (argument.scope != evidence.scope) return error.MissingScope;
+            return .{ .handoff = .{ .from = argument.from, .recipient = .{ .callee = argument.target } } };
+        },
         .normal_exit => {
             const result = evidence.result orelse return error.NeedsSuccessors;
             if (result.scope != evidence.scope) return error.MissingScope;
@@ -237,6 +242,76 @@ pub fn localOwner(state: *const ledger.Ledger, decl: *const sig.FunctionSig, own
     } else if (owner.state != maskOf(.active) and owner.state != regs.allocDefaultMask(true)) return null;
     return state.current(owner.reg).?.ref;
 }
+
+/// Indexed by the already parsed call name, but accepted only when the
+/// declaration ID and sole formal symbol match a checked body. Never infer
+/// a receiving capability from the spelling, a prefix or a return type.
+pub const Receivers = struct {
+    entries: std.StringHashMapUnmanaged(?ledger.Formal) = .empty,
+
+    pub fn request(self: *Receivers, allocator: std.mem.Allocator, name: []const u8) !void {
+        if (self.entries.contains(name)) return;
+        const key = try allocator.dupe(u8, name);
+        errdefer allocator.free(key);
+        try self.entries.put(allocator, key, null);
+    }
+
+    pub fn deinit(self: *Receivers, allocator: std.mem.Allocator) void {
+        var keys = self.entries.keyIterator();
+        while (keys.next()) |key| allocator.free(key.*);
+        self.entries.deinit(allocator);
+    }
+
+    pub fn formal(decl: *const sig.FunctionSig) ?ledger.Formal {
+        if (decl.kind != .normal or decl.is_ffi_wrapper or decl.is_variadic or decl.ignored or decl.return_fallible) return null;
+        if (decl.params.len != 1 or decl.param_ids.len != 1 or decl.reg_ids.len == 0) return null;
+        const p = decl.params[0];
+        if (p.cap != .move or p.ty != .ptr or p.nominal != null or decl.param_ids[0] != decl.reg_ids[0]) return null;
+        return .{ .declaration = decl.id, .symbol = decl.param_ids[0] };
+    }
+
+    /// No call graph or speculative forward-summary assumption here.
+    /// Only straight-line ordinary leaves ending in one normal return.
+    pub fn leaf(body: []const isa.Instruction) bool {
+        if (body.len < 2 or body[0].kind != .func_decl or body[body.len - 1].kind != .return_) return false;
+        for (body[1 .. body.len - 1]) |inst| switch (rule(inst.kind)) {
+            .read, .write, .read_write, .operation, .no_resource, .acquire, .copy_or_move, .lend, .end_or_release => {},
+            else => return false,
+        };
+        return true;
+    }
+
+    /// Given an already successful typed body, require one confirmed
+    /// disposition of the original formal, not a later reuse of slot 0.
+    pub fn settled(decl: *const sig.FunctionSig, body: []const regs.AnnotatedInstruction) bool {
+        var done = false;
+        for (body) |step| for (step.delta.changes) |delta| {
+            if (delta.reg != 0) continue;
+            if (done or delta.before != maskOf(.active) or delta.after != maskOf(.consumed)) return false;
+            switch (rule(step.base.kind)) {
+                .end_or_release => {},
+                .normal_exit => if (decl.return_cap != .move or decl.return_ty != .ptr or decl.return_nominal != null) return false,
+                else => return false,
+            }
+            done = true;
+        };
+        return done;
+    }
+};
+
+pub const ArgumentSite = struct {
+    scope: u32,
+    from: ledger.Ref,
+    target: ledger.Formal,
+
+    pub fn capture(state: *const ledger.Ledger, caller: *const sig.FunctionSig, owner: regs.LabelStateChange, receivers: *const Receivers, callee: *const sig.FunctionSig, dest: ?u32) ?ArgumentSite {
+        if (caller.id == callee.id or dest == owner.reg) return null;
+        const checked = (receivers.entries.get(callee.name) orelse return null) orelse return null;
+        if (!std.meta.eql(checked, Receivers.formal(callee) orelse return null)) return null;
+        const ref = localOwner(state, caller, owner) orelse return null;
+        return .{ .scope = caller.id, .from = ref, .target = checked };
+    }
+};
 
 /// A final result slot, not a claim about the caller's own bindings.
 /// The name cross-checks the typed operand but never identifies a resource.
@@ -295,6 +370,7 @@ pub const CheckedStore = struct {
 pub const LocalEvidence = struct {
     previous_store: ?CheckedStore = null,
     result: ?ResultSite = null,
+    argument: ?ArgumentSite = null,
     scope: ?u32 = null,
     origins: []const ?u32 = &.{},
     locks: []const u16 = &.{},
@@ -383,7 +459,12 @@ pub const LocalPlan = union(enum) {
                                 if (dest >= after.len or after[dest] != (maskOf(.active) | maskOf(.owns_children)))
                                     return error.MissingDestination;
                             },
-                            .callee => return error.MissingProof,
+                            .callee => |target| {
+                                const argument = evidence.argument orelse return error.MissingProof;
+                                if (argument.scope != evidence.scope) return error.MissingScope;
+                                if (!argument.from.same(op.from)) return error.StaleBinding;
+                                if (!std.meta.eql(target, argument.target)) return error.MissingDestination;
+                            },
                         }
                         try expectConsumed(after, op.from.place);
                     },
@@ -462,7 +543,10 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
             if (!pair.matches(item)) return .{ .needs = why };
         },
         .normal_exit => if (evidence.result == null) return .{ .needs = why },
-        .call, .indirect_call => return .{ .boundary = why },
+        // The argument is a separate, pre-destination step inside the
+        // typed call. The whole call still ends the local projection.
+        .call => if (evidence.argument == null) return .{ .boundary = why },
+        .indirect_call => return .{ .boundary = why },
         .unsupported_boundary => switch (item.kind) {
             .native, .assume_safe, .assume_borrow => return .{ .boundary = why },
             else => return .{ .needs = why },
@@ -815,4 +899,80 @@ test "text dispatch: a final owned result hands the current heap duty to the cal
     defer input.deinit();
     _ = try input.apply(.{ .acquire = .{ .at = 1, .origin = .owned_parameter } });
     try testing.expect(ResultSite.capture(&input, &decl, owner, "parcel", null) == null);
+}
+
+test "text dispatch: a requested single formal is not a receiver proof" {
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const ref = (try state.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
+    const resource = state.localHeap(1).?;
+    const caller = sig.FunctionSig{
+        .id = 9,
+        .name = "deliver",
+        .params = &.{},
+        .reg_ids = &.{ 17, 18, 19 },
+        .kind = .exported,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .ptr,
+        .return_cap = .move,
+    };
+    const formal = sig.ParamSpec{ .name = "book", .ty = .ptr, .cap = .move };
+    const target = sig.FunctionSig{
+        .id = 4,
+        .name = "keep",
+        .params = &.{formal},
+        .reg_ids = &.{27},
+        .param_ids = &.{27},
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .ptr,
+        .return_cap = .move,
+    };
+    const active = maskOf(.active);
+    const owner = regs.LabelStateChange{ .reg = 1, .state = active, .flags = 0, .locks = 0 };
+    var receivers = Receivers{};
+    defer receivers.deinit(testing.allocator);
+    try receivers.request(testing.allocator, target.name);
+    try testing.expect(ArgumentSite.capture(&state, &caller, owner, &receivers, &target, 2) == null);
+    const checked = Receivers.formal(&target).?;
+    receivers.entries.getPtr(target.name).?.* = checked;
+    var other = target;
+    other.kind = .external;
+    try testing.expect(Receivers.formal(&other) == null);
+    other = target;
+    other.params = &.{ formal, formal };
+    try testing.expect(Receivers.formal(&other) == null);
+    other = target;
+    other.id = 5;
+    try testing.expect(ArgumentSite.capture(&state, &caller, owner, &receivers, &other, 2) == null);
+    try testing.expect(ArgumentSite.capture(&state, &caller, owner, &receivers, &target, 1) == null);
+    var unknown = owner;
+    unknown.reg = 0;
+    try testing.expect(ArgumentSite.capture(&state, &caller, unknown, &receivers, &target, 2) == null);
+    const site_proof = ArgumentSite.capture(&state, &caller, owner, &receivers, &target, 2).?;
+    try testing.expect(site_proof.from.same(ref));
+
+    const direct = isa.makeInstruction(.call, 1, 1, null, "result = call @keep(^book)");
+    const ev = LocalEvidence{ .scope = caller.id, .argument = site_proof };
+    const masks = [_]u16{ 0, active, 0 };
+    const flags = [_]u8{ 0, 0, 0 };
+    const after = [_]u16{ 0, maskOf(.consumed), 0 };
+    const step = try planLocal(&state, &direct, &masks, &flags, ev);
+    try testing.expect(step == .action and step.action == .handoff);
+    try testing.expectError(error.MissingConsumption, step.commit(ev, &state, &masks, &.{}));
+    var different = ev;
+    different.argument.?.target.symbol = 7;
+    try testing.expectError(error.MissingDestination, step.commit(different, &state, &after, &.{}));
+    try testing.expectEqual(resource, state.localHeap(1).?);
+    try step.commit(ev, &state, &after, &.{});
+    try testing.expectEqualDeep(checked, state.resources.get(resource).?.duty.handed.callee);
+    try testing.expect(state.current(2) == null);
+    try testing.expectError(error.StaleBinding, step.commit(ev, &state, &after, &.{}));
+    const boundary = try planLocal(&state, &direct, &masks, &flags, .{});
+    try testing.expect(boundary == .boundary);
+    try boundary.commit(.{}, &state, &after, &.{});
+    try testing.expectError(error.MissingEvidence, state.checkExit());
 }

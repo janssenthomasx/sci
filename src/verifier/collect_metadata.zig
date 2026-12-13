@@ -54,6 +54,7 @@ pub fn collectMetadata(
     instructions: []const inst.Instruction,
     classified_lines: []const classifier.ClassifiedLine,
     const_decls: []const const_decl.ConstDecl,
+    requests: ?*@import("text_effects.zig").Receivers,
 ) !CollectResult {
     std.debug.assert(classified_lines.len == instructions.len);
     var symbols = symbol.SymbolTable.init(allocator);
@@ -159,6 +160,12 @@ pub fn collectMetadata(
         if (parseInstructionCallForVerifier(allocator, &symbols, item)) |parsed0| {
             var parsed = parsed0;
             defer parsed.deinit(allocator);
+            // Reuse the existing parser. A request is not a body proof;
+            // the target may be declared later in this same input.
+            if (requests) |set| {
+                if (item.kind == .call and !parsed.is_indirect and parsed.args.len == 1 and parsed.args[0].prefix == .move)
+                    try set.request(allocator, parsed.callee);
+            }
             if (parsed.dest) |dest| {
                 if (isIdentLike(dest)) {
                     if (symbols.findId(dest)) |id| {
@@ -166,7 +173,9 @@ pub fn collectMetadata(
                     }
                 }
             }
-        } else |_| {}
+        } else |err| {
+            if (requests != null and item.kind == .call and err == error.OutOfMemory) return err;
+        }
 
         switch (item.kind) {
             .label => {

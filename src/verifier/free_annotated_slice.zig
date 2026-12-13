@@ -519,6 +519,48 @@ pub fn checkGpuSubset(
     return null;
 }
 
+const Receivers = @import("text_effects.zig").Receivers;
+
+/// Prove each requested straight-line receiver before callers (including
+/// parallel workers) get the immutable table. Use the actual typed checker,
+/// not its declaration alone, with no incoming callee proofs. No recursion
+/// or joins are assumed. The regular verification pass remains authoritative
+/// for all diagnostics, annotations and gas accounting.
+fn checkReceivers(
+    allocator: std.mem.Allocator,
+    instructions: []const inst.Instruction,
+    classified: []const classifier.ClassifiedLine,
+    const_decls: []const const_decl.ConstDecl,
+    metadata: *const CollectResult,
+    options: VerifyOptions,
+    receivers: *Receivers,
+) !void {
+    const starts = metadata.function_starts.items;
+    for (metadata.sigs.items, 0..) |*decl, i| {
+        const proof = receivers.entries.getPtr(decl.name) orelse continue;
+        const first = metadata.sig_index_by_name.get(decl.name) orelse continue;
+        if (first != i) {
+            proof.* = null; // Ambiguous declarations cannot certify a target.
+            continue;
+        }
+        const target = Receivers.formal(decl) orelse continue;
+        if (i != target.declaration or i >= starts.len) continue;
+        const start = starts[i];
+        const end = if (i + 1 < starts.len) starts[i + 1] else instructions.len;
+        const body = instructions[start..end];
+        if (!Receivers.leaf(body)) continue;
+        const result = try verifyBody(allocator, body, classified[start..end], const_decls, metadata, i, true, options.package_grants, null, options.default_immutable);
+        switch (result) {
+            .trap => continue, // No proof. The ordinary pass orders reports.
+            .ok => |checked| {
+                defer freeAnnotatedSlice(allocator, checked.annotated);
+                if (checked.annotated.len == body.len and Receivers.settled(decl, checked.annotated))
+                    proof.* = target;
+            },
+        }
+    }
+}
+
 pub fn verifyWithOptions(
     allocator: std.mem.Allocator,
     instructions: []const inst.Instruction,
@@ -561,10 +603,13 @@ pub fn verifyInput(
     if (options.stage_reporter) |reporter| reporter.report("after_classify", classified_lines.len, instructions.len);
 
     const has_predecoded_metadata = options.predecoded_symbol_names.len != 0 or options.predecoded_function_sigs.len != 0;
+    const text_body = ordinary_text and !has_predecoded_metadata and options.sax_context == null;
+    var receivers: Receivers = .{};
+    defer receivers.deinit(allocator);
     var metadata = (if (has_predecoded_metadata)
         collectPredecodedMetadata(allocator, options.predecoded_symbol_names, options.predecoded_function_sigs, const_decls)
     else
-        collectMetadata(allocator, instructions, classified_lines, const_decls)) catch |err| {
+        collectMetadata(allocator, instructions, classified_lines, const_decls, if (text_body and options.check_exit_leaks) &receivers else null)) catch |err| {
         return .{ .trap = trapReportFromText(
             metadataTrapKind(err),
             1,
@@ -574,7 +619,7 @@ pub fn verifyInput(
             metadataTrapHint(err),
         ) };
     };
-    metadata.text_borrow_params = ordinary_text and !has_predecoded_metadata and options.sax_context == null;
+    metadata.text_borrow_params = text_body;
     defer freeSigs(allocator, &metadata.sigs);
     defer metadata.sig_index_by_name.deinit();
     defer freeConstVtables(allocator, &metadata.const_vtables);
@@ -586,6 +631,11 @@ pub fn verifyInput(
 
     if (try checkGpuSubset(allocator, instructions, &metadata)) |report| {
         return .{ .trap = report };
+    }
+
+    if (receivers.entries.count() != 0) {
+        try checkReceivers(allocator, instructions, classified_lines, const_decls, &metadata, options, &receivers);
+        metadata.checked_receivers = &receivers;
     }
 
     const chunks = try buildVerifyChunks(allocator, instructions);

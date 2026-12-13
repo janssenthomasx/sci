@@ -29,6 +29,21 @@ const saxReport = @import("sax_trap_report.zig").saxReport;
 const trapReport = @import("snapshot_merge_state_in_scope.zig").trapReport;
 const VerifyBodyCtx = @import("verify_body_ctx.zig").VerifyBodyCtx;
 
+const effects = @import("text_effects.zig");
+const is_test = @import("builtin").is_test;
+var counted_arguments: if (is_test) std.atomic.Value(usize) else void = if (is_test) .init(0) else {};
+
+/// Use the same resolved slots and checked prefix as the typed call. An
+/// unresolved destination is not equivalent to having no destination.
+fn ownedArgument(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed: *const @import("../referee/call.zig").ParsedCall, resolved: ?*const sig.FunctionSig, argument: u32, destination: ?u32) ?effects.ArgumentSite {
+    const checked = vb.metadata.checked_receivers orelse return null;
+    if (!vb.isOrdinaryTextBody() or item.kind != .call or parsed.is_indirect or parsed.args.len != 1 or parsed.args[0].prefix != .move) return null;
+    if (parsed.dest != null and destination == null) return null;
+    if (std.mem.startsWith(u8, parsed.callee, "sys_") or builtinArgSpec(parsed.callee) != null) return null;
+    const decl = resolved orelse return null;
+    return effects.ArgumentSite.capture(&vb.local_owners, &vb.current_sig.?, @import("clear_borrow_ctx.zig").liveBinding(vb, argument), checked, decl, destination);
+}
+
 pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
     _ = classified;
     var parsed = parseInstructionCallForLocalizedVerifier(vb.allocator, &vb.metadata.symbols, if (vb.current_scope) |*scope| scope else null, item) catch {
@@ -103,6 +118,12 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
         }
     }
 
+    const destination = if (parsed.dest) |name| slot: {
+        if (!isIdentLike(name)) break :slot null;
+        const scope = if (vb.current_scope) |*s| s else break :slot null;
+        break :slot resolveScopedRegId(scope, &vb.metadata.symbols, name);
+    } else null;
+
     for (parsed.args, 0..) |arg, arg_idx| {
         if (isIdentLike(arg.text)) {
             if (vb.current_scope) |scope| {
@@ -128,7 +149,30 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
                         } else {
                             if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
                         },
-                        .move => if (consumeSourceValue(vb, item, arg.text, arg_id, .argument)) |tr| return tr,
+                        .move => {
+                            const argument = ownedArgument(vb, &item, &parsed, sig_match, arg_id, destination);
+                            const evidence = effects.LocalEvidence{
+                                .argument = argument,
+                                .scope = if (vb.current_sig) |*decl| decl.id else null,
+                            };
+                            const plan = if (argument != null)
+                                effects.planLocal(&vb.local_owners, &item, vb.state, vb.flags, evidence) catch
+                                    return trapReport(.forbidden_syntax, item, vb.current_function_text, false, arg.text, null, null, "cannot prove the call receiver", null)
+                            else
+                                null;
+                            if (consumeSourceValue(vb, item, arg.text, arg_id, .argument)) |tr| return tr;
+                            // Confirm the argument only, before any result slot
+                            // is filled. No identity crosses the call boundary.
+                            if (plan) |step| {
+                                if (step != .action or step.action != .handoff)
+                                    return trapReport(.forbidden_syntax, item, vb.current_function_text, false, arg.text, null, null, "missing call ownership transition", null);
+                                step.commit(evidence, &vb.local_owners, vb.state, &.{}) catch |err| {
+                                    if (err == error.OutOfMemory) return err;
+                                    return trapReport(.forbidden_syntax, item, vb.current_function_text, false, arg.text, null, null, "call ownership transfer lacks matching evidence", null);
+                                };
+                                if (is_test) _ = counted_arguments.fetchAdd(1, .monotonic);
+                            }
+                        },
                     }
                 } else if (sig_match) |resolved| {
                     if (arg_idx < resolved.params.len and resolved.params[arg_idx].ty == .ptr) {
@@ -150,7 +194,7 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
     if (parsed.dest) |dest| {
         if (isIdentLike(dest)) {
             if (vb.current_scope) |scope| {
-                if (resolveScopedRegId(&scope, &vb.metadata.symbols, dest)) |dest_id| {
+                if (destination) |dest_id| {
                     const idx: usize = @intCast(dest_id);
                     // The stdlib VEC_PUSH macro expands to:
                     //   %vec_reg = call @sa_vec_push(^%vec_reg, %value, %elem_size)
@@ -311,4 +355,49 @@ pub fn armVaArg(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifi
 pub fn armVaEnd(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
     if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags)) |tr| return tr;
     return null;
+}
+
+test "text dispatch: an independently checked receiver gets exactly one local argument before the result" {
+    const a = std.testing.allocator;
+    const keep =
+        \\@keep(^book: ptr) -> ^ptr:
+        \\    return book
+    ;
+    const route =
+        \\@export route_by_call(weight: u64) -> ^ptr:
+        \\    book = alloc 8
+        \\    store book+0, weight as u64
+        \\    label = &book
+        \\    measured = load label+0 as u64
+        \\    !label
+        \\    !measured
+        \\    result = call @keep(^book)
+        \\    return result
+    ;
+    const check = @import("free_annotated_slice.zig");
+    for ([_][]const u8{ keep ++ "\n\n" ++ route, route ++ "\n\n" ++ keep }) |source| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            counted_arguments.store(0, .monotonic);
+            const result = try check.verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+            switch (result) {
+                .ok => |ok| {
+                    var owned = ok;
+                    defer owned.deinit(a);
+                    try std.testing.expectEqual(1, counted_arguments.load(.monotonic));
+                    var calls: usize = 0;
+                    for (owned.annotated) |step| {
+                        if (step.base.kind != .call) continue;
+                        calls += 1;
+                        try std.testing.expectEqual(2, step.delta.changes.len);
+                        try std.testing.expectEqual(maskOf(.consumed), step.delta.changes[0].after);
+                        try std.testing.expectEqual(maskOf(.active), step.delta.changes[1].after);
+                    }
+                    try std.testing.expectEqual(1, calls);
+                },
+                .trap => return error.TestUnexpectedResult,
+            }
+        }
+    }
 }

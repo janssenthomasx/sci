@@ -230,6 +230,9 @@ pub const CollectResult = struct {
     // Only an ordinary source-text check may rely on a freshly parsed
     // parameter declaration at a fallible early exit.
     text_borrow_params: bool = false,
+    // Frozen only after verification of requested local leaf bodies.
+    // Not persisted or exposed by VerifyOk.
+    checked_receivers: ?*const @import("text_effects.zig").Receivers = null,
     symbols: symbol.SymbolTable,
     sigs: std.array_list.Managed(sig.FunctionSig),
     sig_index_by_name: std.StringHashMap(usize),
