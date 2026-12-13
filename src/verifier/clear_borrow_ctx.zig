@@ -384,7 +384,7 @@ fn formalViewConflict(decl: *const sig.FunctionSig, saved: LabelStateChange, inc
 
 // Compare the actual local binding both at a join and at an exit.
 // Never infer identity from a name or the recorded allocation size.
-fn liveBinding(vb: *const VerifyBodyCtx, id: u32) LabelStateChange {
+pub fn liveBinding(vb: *const VerifyBodyCtx, id: u32) LabelStateChange {
     return .{
         .reg = id,
         .state = vb.state[id],
@@ -421,14 +421,7 @@ fn plainValueExit(exit: ExitKind, decl: *const sig.FunctionSig) bool {
 // An allocation that is still owned here must be accounted for on
 // this path (R4/R20). No exact identity means unknown, never consumed.
 fn currentLocalOwner(exit: ExitKind, decl: *const sig.FunctionSig, state: *const @import("ownership_ledger.zig").Ledger, owner: LabelStateChange) bool {
-    if (state.localHeap(owner.reg) == null or !plainValueExit(exit, decl)) return false;
-    if (owner.reg < decl.params.len or owner.reg >= decl.reg_ids.len) return false;
-    if (owner.flags != 0 or owner.locks != 0 or owner.origins != null) return false;
-    if (owner.interior_parent != null or owner.interior_root != null or owner.interior_first_child != null) return false;
-    // Do not let a confirmed receiving root disappear behind function
-    // history. The register bit alone is not evidence of that transfer.
-    if (owner.state == (maskOf(.active) | maskOf(.owns_children))) return state.receivedAt(owner.reg);
-    return owner.state == maskOf(.active) or owner.state == (maskOf(.active) | maskOf(.immutable));
+    return plainValueExit(exit, decl) and @import("text_effects.zig").localOwner(state, decl, owner) != null;
 }
 
 // R4/R5/R18: a scalar return cannot carry either side of a current

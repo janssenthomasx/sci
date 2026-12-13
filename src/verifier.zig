@@ -65,6 +65,10 @@ test "text return: a name and its localized slot have the same legal ownership r
         \\@export quote(cents: u64) -> u64:
         \\    total = add cents, cents
         \\    return total
+        \\
+        \\@export deliver() -> ^ptr:
+        \\    parcel = alloc 8
+        \\    return parcel
     ;
     const maskOf = @import("verifier/reg_state_change.zig").maskOf;
     const active = maskOf(.active);
@@ -72,12 +76,13 @@ test "text return: a name and its localized slot have the same legal ownership r
         .{ .reg = 0, .before = active, .after = maskOf(.consumed) },
         .{ .reg = 0, .before = active | maskOf(.borrow_view) | maskOf(.locked_read), .after = 0 },
         null, // The numeric addition is already untracked.
+        .{ .reg = 0, .before = active, .after = maskOf(.consumed) },
     };
     for ([_]usize{ 1, 2 }) |jobs| {
         var flat = try @import("flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         // Preserve the exact declared identifiers. Only the encoding of
-        // these three return operands changes between verification passes.
+        // these return operands changes between verification passes.
         for ([_]bool{ false, true }) |named| {
             var count: usize = 0;
             for (flat.instructions) |*item| {
@@ -90,7 +95,7 @@ test "text return: a name and its localized slot have the same legal ownership r
                 item.operands[0] = if (named) .{ .text = name } else .{ .reg = flat.symbols.findId(name).? };
                 count += 1;
             }
-            try std.testing.expectEqual(@as(usize, 3), count);
+            try std.testing.expectEqual(expected.len, count);
             const result = try @import("verifier/free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
             switch (result) {
                 .ok => |ok| {

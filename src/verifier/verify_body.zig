@@ -738,8 +738,20 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
     const snapshot_before = vb.snapshot_scratch[0..vb.state.len];
     @memcpy(snapshot_before, vb.state);
 
+    const returns = @import("verify_body_arms_call_return.zig");
+    const operand: returns.ReturnOperand = if (item.kind == .return_) returns.resolveReturn(vb, &item) else .literal;
     const evidence = text_effects.LocalEvidence{
         .previous_store = previous_store,
+        .result = if (operand == .binding and vb.isOrdinaryTextBody())
+            text_effects.ResultSite.capture(
+                &vb.local_owners,
+                &vb.current_sig.?,
+                @import("clear_borrow_ctx.zig").liveBinding(vb, operand.binding.id),
+                operand.binding.name,
+                if (inst_idx + 1 < vb.instructions.len) vb.instructions[inst_idx + 1].kind else null,
+            )
+        else
+            null,
         .scope = if (vb.current_sig) |*decl| decl.id else null,
         .origins = vb.origins,
         .locks = vb.locks,
@@ -833,7 +845,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
             if (try armTry(vb, item, classified)) |r| return r;
         },
         .return_ => {
-            if (try armReturn(vb, item, classified)) |r| return r;
+            if (armReturn(vb, item, operand)) |r| return r;
             // The result has now been handed off. Scan any remaining
             // obligations while this return's own registers are still live.
             if (vb.check_exit_leaks and returnBeforeBlock(

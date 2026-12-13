@@ -210,13 +210,57 @@ pub fn localAction(
             return .{ .handoff = .{ .from = pair.from, .recipient = .{ .container = pair.into } } };
         },
         .function, .call, .indirect_call => return error.NeedsContract,
-        .jump, .branch, .join, .normal_exit, .success_or_early_exit => return error.NeedsSuccessors,
+        .normal_exit => {
+            const result = evidence.result orelse return error.NeedsSuccessors;
+            if (result.scope != evidence.scope) return error.MissingScope;
+            if (!result.matches(ops[0])) return error.MissingBinding;
+            return .{ .handoff = .{ .from = result.from, .recipient = .caller } };
+        },
+        .jump, .branch, .join, .success_or_early_exit => return error.NeedsSuccessors,
         .abnormal_exit, .foreign_declaration, .other_declaration, .unsupported_boundary => return error.UnsupportedBoundary,
     }
 }
 
 const regs = @import("reg_state_change.zig");
 const maskOf = regs.maskOf;
+
+/// Both ordinary result handoff and the scalar exit scan require this
+/// same current, local, direct heap owner. A register bit cannot stand
+/// in for the receiving resource of a checked container transfer.
+pub fn localOwner(state: *const ledger.Ledger, decl: *const sig.FunctionSig, owner: regs.LabelStateChange) ?ledger.Ref {
+    if (owner.reg < decl.params.len or owner.reg >= decl.reg_ids.len) return null;
+    if (owner.flags != 0 or owner.locks != 0 or owner.origins != null) return null;
+    if (owner.interior_parent != null or owner.interior_root != null or owner.interior_first_child != null) return null;
+    if (state.localHeap(owner.reg) == null) return null;
+    if (owner.state == (maskOf(.active) | maskOf(.owns_children))) {
+        if (!state.receivedAt(owner.reg)) return null;
+    } else if (owner.state != maskOf(.active) and owner.state != regs.allocDefaultMask(true)) return null;
+    return state.current(owner.reg).?.ref;
+}
+
+/// A final result slot, not a claim about the caller's own bindings.
+/// The name cross-checks the typed operand but never identifies a resource.
+pub const ResultSite = struct {
+    scope: u32,
+    from: ledger.Ref,
+    name: []const u8,
+
+    pub fn capture(state: *const ledger.Ledger, decl: *const sig.FunctionSig, owner: regs.LabelStateChange, name: []const u8, next: ?isa.InstKind) ?ResultSite {
+        if (next) |kind| if (site(kind) != .declaration) return null;
+        if (decl.is_ffi_wrapper or (decl.kind != .normal and decl.kind != .exported)) return null;
+        if (decl.return_cap != .move or decl.return_fallible or decl.return_ty != .ptr or decl.return_nominal != null) return null;
+        const ref = localOwner(state, decl, owner) orelse return null;
+        return .{ .scope = decl.id, .from = ref, .name = name };
+    }
+
+    fn matches(self: ResultSite, operand: isa.Operand) bool {
+        return switch (operand) {
+            .reg => |id| id == self.from.place,
+            .text => |name| std.mem.eql(u8, self.name, name),
+            else => false,
+        };
+    }
+};
 
 /// One typed pointer store already checked by the ordinary address and
 /// value arms. The witness is consumed by the very next instruction.
@@ -250,6 +294,7 @@ pub const CheckedStore = struct {
 /// in this verification session, not a line or an allocation identifier.
 pub const LocalEvidence = struct {
     previous_store: ?CheckedStore = null,
+    result: ?ResultSite = null,
     scope: ?u32 = null,
     origins: []const ?u32 = &.{},
     locks: []const u16 = &.{},
@@ -325,12 +370,21 @@ pub const LocalPlan = union(enum) {
                     .end => |ref| try evidence.ended(state, after, ref),
                     .handoff => |op| {
                         const to = op.recipient orelse return error.MissingProof;
-                        if (to != .container) return error.MissingProof;
-                        const pair = evidence.previous_store orelse return error.MissingProof;
-                        if (!pair.into.same(to.container) or !pair.from.same(op.from)) return error.StaleBinding;
-                        const dest = to.container.place;
-                        if (dest >= after.len or after[dest] != (maskOf(.active) | maskOf(.owns_children)))
-                            return error.MissingDestination;
+                        switch (to) {
+                            .caller => {
+                                const result = evidence.result orelse return error.MissingProof;
+                                if (result.scope != evidence.scope) return error.MissingScope;
+                                if (!result.from.same(op.from)) return error.StaleBinding;
+                            },
+                            .container => |receiver| {
+                                const pair = evidence.previous_store orelse return error.MissingProof;
+                                if (!pair.into.same(receiver) or !pair.from.same(op.from)) return error.StaleBinding;
+                                const dest = receiver.place;
+                                if (dest >= after.len or after[dest] != (maskOf(.active) | maskOf(.owns_children)))
+                                    return error.MissingDestination;
+                            },
+                            .callee => return error.MissingProof,
+                        }
                         try expectConsumed(after, op.from.place);
                     },
                 }
@@ -407,6 +461,7 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
             const pair = evidence.previous_store orelse return .{ .needs = why };
             if (!pair.matches(item)) return .{ .needs = why };
         },
+        .normal_exit => if (evidence.result == null) return .{ .needs = why },
         .call, .indirect_call => return .{ .boundary = why },
         .unsupported_boundary => switch (item.kind) {
             .native, .assume_safe, .assume_borrow => return .{ .boundary = why },
@@ -691,4 +746,73 @@ test "text dispatch: only a matching checked store plans a container receipt" {
     try plan.commit(evidence, &state, masks, &.{});
     try testing.expect(state.receivedAt(box) and state.current(item) == null);
     try testing.expectEqual(1, state.outstanding());
+}
+
+test "text dispatch: a final owned result hands the current heap duty to the caller exactly once" {
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const first = (try state.apply(.{ .acquire = .{ .at = 0, .origin = .heap } })).?;
+    const root = state.localHeap(0).?;
+    const moved = (try state.apply(.{ .move = .{ .from = first, .to = 1 } })).?;
+    const decl = sig.FunctionSig{
+        .id = 9,
+        .name = "deliver",
+        .params = &.{},
+        .reg_ids = &.{ 17, 18 },
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .ptr,
+        .return_cap = .move,
+    };
+    const active = maskOf(.active);
+    const consumed = maskOf(.consumed);
+    const owner = regs.LabelStateChange{ .reg = 1, .state = active, .flags = 0, .locks = 0 };
+    const result = ResultSite.capture(&state, &decl, owner, "parcel", .export_decl).?;
+    try testing.expect(result.from.same(moved));
+    const evidence = LocalEvidence{ .result = result, .scope = decl.id };
+    var item = isa.makeInstruction(.return_, 1, 1, null, "return parcel");
+    const flags = [_]u8{ 0, 0 };
+    const before = [_]u16{ consumed, active };
+    const after = [_]u16{ consumed, consumed };
+    for ([_]isa.Operand{ .{ .reg = 1 }, .{ .text = "parcel" } }) |op| {
+        var edge = try state.fork();
+        defer edge.deinit();
+        item.operands[0] = op;
+        const plan = try planLocal(&edge, &item, &before, &flags, evidence);
+        try testing.expect(plan == .action and plan.action == .handoff and plan.action.handoff.recipient.? == .caller);
+        try testing.expectError(error.MissingProof, plan.commit(.{}, &edge, &after, &.{}));
+        var other = evidence;
+        other.scope = decl.id + 1;
+        try testing.expectError(error.MissingScope, plan.commit(other, &edge, &after, &.{}));
+        try testing.expectError(error.MissingConsumption, plan.commit(evidence, &edge, &before, &.{}));
+        const loan = (try edge.apply(.{ .lend = .{ .from = moved, .to = 2, .scope = decl.id, .access = .shared } })).?;
+        try testing.expectError(error.BorrowConflict, plan.commit(evidence, &edge, &after, &.{}));
+        _ = try edge.apply(.{ .end = loan });
+        try testing.expectEqual(root, edge.localHeap(1).?);
+        try plan.commit(evidence, &edge, &after, &.{});
+        try testing.expect(edge.resources.get(root).?.duty.handed == .caller);
+        try edge.checkExit();
+        const next = (try edge.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
+        try testing.expectError(error.StaleBinding, plan.commit(evidence, &edge, &after, &.{}));
+        try testing.expect(edge.current(1).?.ref.same(next));
+    }
+    try testing.expectEqual(root, state.localHeap(1).?);
+    const unresolved = try planLocal(&state, &item, &before, &flags, .{ .scope = decl.id });
+    try testing.expect(unresolved == .needs and unresolved.needs == .normal_exit);
+    try testing.expect(ResultSite.capture(&state, &decl, owner, "parcel", .label) == null);
+    var other = decl;
+    other.return_fallible = true;
+    try testing.expect(ResultSite.capture(&state, &other, owner, "parcel", null) == null);
+    other = decl;
+    other.return_cap = .borrow;
+    try testing.expect(ResultSite.capture(&state, &other, owner, "parcel", null) == null);
+    other = decl;
+    other.return_nominal = "Box";
+    try testing.expect(ResultSite.capture(&state, &other, owner, "parcel", null) == null);
+    var input = session.start(testing.allocator);
+    defer input.deinit();
+    _ = try input.apply(.{ .acquire = .{ .at = 1, .origin = .owned_parameter } });
+    try testing.expect(ResultSite.capture(&input, &decl, owner, "parcel", null) == null);
 }

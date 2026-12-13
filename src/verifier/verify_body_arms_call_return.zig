@@ -251,18 +251,29 @@ pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier
     return null;
 }
 
-pub fn armReturn(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
-    _ = classified;
+/// One resolution for the typed return and the local ownership plan.
+/// Preserve the original operand encoding (including the const policy).
+pub const ReturnOperand = union(enum) {
+    literal,
+    unknown: []const u8,
+    binding: struct { id: u32, name: []const u8 },
+};
+
+pub fn resolveReturn(vb: *const VerifyBodyCtx, item: *const inst.Instruction) ReturnOperand {
     const operand = item.operands[0];
-    if (operand == .reg or (operand == .text and isIdentLike(operand.text))) {
-        // Registers have already been localized. Resolve a name in the
-        // same function scope and hand both forms to the same gate.
-        const supplied = if (operand == .text) operand.text else "";
-        const scope = if (vb.current_scope) |*s| s else return unknownReturn(vb, item, supplied);
-        const symbols = &vb.metadata.symbols;
-        const id = if (operand == .reg) operand.reg else resolveScopedRegId(scope, symbols, supplied) orelse return unknownReturn(vb, item, supplied);
-        const name = scope.nameOf(symbols, id) orelse supplied;
-        if (consumeReturnValue(vb, item, name, id)) |tr| return tr;
+    if (operand != .reg and !(operand == .text and isIdentLike(operand.text))) return .literal;
+    const supplied = if (operand == .text) operand.text else "";
+    const scope = if (vb.current_scope) |*s| s else return .{ .unknown = supplied };
+    const symbols = &vb.metadata.symbols;
+    const id = if (operand == .reg) operand.reg else resolveScopedRegId(scope, symbols, supplied) orelse return .{ .unknown = supplied };
+    return .{ .binding = .{ .id = id, .name = scope.nameOf(symbols, id) orelse supplied } };
+}
+
+pub fn armReturn(vb: *VerifyBodyCtx, item: inst.Instruction, operand: ReturnOperand) ?VerifyBodyResult {
+    switch (operand) {
+        .unknown => |name| return unknownReturn(vb, item, name),
+        .binding => |value| if (consumeReturnValue(vb, item, value.name, value.id)) |tr| return tr,
+        .literal => {},
     }
     vb.terminated = true;
     return null;

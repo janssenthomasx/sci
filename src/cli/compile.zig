@@ -333,9 +333,9 @@ pub const SourceVerifier = enum {
     pristine,
 
     pub fn digest(self: SourceVerifier, flat: *const flattener.FlattenResult, default_immutable: bool) [32]u8 {
-        // Older domains do not bind a transferred owner to its receiver.
+        // Older domains do not check a local handoff to an owned return.
         // Keep bit zero for the immutability mode.
-        const domain: u8 = if (self == .text) 28 else 0;
+        const domain: u8 = if (self == .text) 30 else 0;
         return incr_verify.hashInstructionsMode(flat.instructions, verifyModeByte(default_immutable) | domain);
     }
 
