@@ -621,6 +621,14 @@ pub const ScalarResult = struct {
         return .{ .decimal = decimal(decl.return_ty, operand) orelse return null };
     }
 
+    // The native gate may select a domain, but must not issue a
+    // receipt on syntax alone. Reuse the exact typed literal rule.
+    pub fn literalDomain(decl: *const sig.FunctionSig, item: *const isa.Instruction) bool {
+        if (item.kind != .return_ or literal(decl, item.operands[0]) == null) return false;
+        for (item.operands[1..]) |value| if (value != .none) return false;
+        return true;
+    }
+
     pub fn observe(
         vb: *const @import("verify_body_ctx.zig").VerifyBodyCtx,
         item: *const isa.Instruction,

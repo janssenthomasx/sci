@@ -50,7 +50,19 @@ const NativeRequest = struct {
 
 // A distinct result type prevents using compileSource or a check-only
 // producer here. The text route can only return .ok after verify succeeds.
-const VerifiedNative = union(enum) { ok: CompileOk, trap: trap.TrapReport };
+const NativeModule = struct {
+    product: CompileOk,
+    admission: @import("../verifier/text_schedule.zig").Admission,
+
+    fn borrow(self: *const NativeModule) !*const CompileOk {
+        switch (self.admission) {
+            .strict => |permit| try permit.require(self.product.flat.instructions, &self.product.verified),
+            .compatibility => {}, // verified by the existing contract; no permit
+        }
+        return &self.product;
+    }
+};
+const VerifiedNative = union(enum) { ok: NativeModule, trap: trap.TrapReport };
 fn verifyNative(allocator: std.mem.Allocator, request: NativeRequest) !VerifiedNative {
     return compileFor(allocator, .text_native, request.source);
 }
@@ -69,7 +81,7 @@ const NativeInput = union(enum) {
         if (std.meta.activeTag(job.request.kind) != kind) return error.WrongCompilation;
         const binary = NativeSource.classify(job.request.source.source_path) == .binary;
         const result: *const CompileOk = switch (self.*) {
-            .text => |*unit| if (!binary) try unit.take(job) else return error.WrongCompilation,
+            .text => |*unit| if (!binary) try (try unit.take(job)).borrow() else return error.WrongCompilation,
             .binary => |*other| if (binary) other else return error.WrongCompilation,
         };
         const cmd = switch (kind) {
@@ -84,7 +96,7 @@ const NativeInput = union(enum) {
         // base fields live until all emit workers are joined and deinit
         // releases them through the checked annotations.
         if (kind == .executable) switch (self.*) {
-            .text => |*unit| unit.payload.releaseFlatInstructions(allocator),
+            .text => |*unit| unit.payload.product.releaseFlatInstructions(allocator),
             .binary => |*other| other.releaseFlatInstructions(allocator),
         };
         return result;
@@ -92,7 +104,7 @@ const NativeInput = union(enum) {
 
     pub fn deinit(self: *NativeInput, allocator: std.mem.Allocator) void {
         switch (self.*) {
-            .text => |*unit| unit.payload.deinit(allocator),
+            .text => |*unit| unit.payload.product.deinit(allocator),
             .binary => |*result| result.deinit(allocator),
         }
     }
@@ -331,7 +343,11 @@ fn compileFor(
     // result. A marker carries neither the current obligations nor their
     // annotations; use it for metrics and to avoid rewriting the marker.
     const verdict_hit = incr_verify.isVerified(content_hash, "build-exe");
-    const verified = try verifier.verify(allocator, &flat, .{ .jobs = options.jobs, .package_grants = package_grants, .stage_reporter = verifier_stage_reporter, .default_immutable = options.default_immutable });
+    const verify_options: referee.VerifyOptions = .{ .jobs = options.jobs, .package_grants = package_grants, .stage_reporter = verifier_stage_reporter, .default_immutable = options.default_immutable };
+    const verified = if (consumer == .text_native)
+        try @import("../verifier/free_annotated_slice.zig").verifyForEmission(allocator, flat.instructions, flat.const_decls, verify_options)
+    else
+        try verifier.verify(allocator, &flat, verify_options);
     const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
     if (memory_metrics) |*memory| {
         memory.updatePeak(verifier_stage_context.peak_rss_bytes);
@@ -341,11 +357,14 @@ fn compileFor(
     }
 
     return switch (verified) {
-        .ok => |ok| blk: {
+        .ok => |output| blk: {
+            const ok = if (consumer == .text_native) output.checked else output;
             if (!verdict_hit) incr_verify.recordVerified(content_hash, "build-exe");
             var metrics = computeCompileMetrics(&flat, &ok, if (options.profile) .{ .load_ns = load_ns, .setup_ns = setup_ns, .flatten_ns = flatten_ns, .verify_ns = verify_ns, .total_ns = if (total_start) |start| elapsedNs(start) else null } else null, memory_metrics);
             metrics.cache = .{ .kind = "verdict", .hit = verdict_hit };
-            break :blk .{ .ok = .{ .flat = flat, .verified = ok, .metrics = metrics } };
+            const product: CompileOk = .{ .flat = flat, .verified = ok, .metrics = metrics };
+            if (consumer == .text_native) break :blk .{ .ok = .{ .product = product, .admission = output.admission } };
+            break :blk .{ .ok = product };
         },
         .trap => |report| {
             var r = report;

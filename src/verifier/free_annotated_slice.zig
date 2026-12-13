@@ -595,12 +595,43 @@ pub fn verifyInput(
     options: VerifyOptions,
     ordinary_text: bool,
 ) !VerifyResult {
+    return verifyCore(allocator, instructions, const_decls, options, ordinary_text, false);
+}
+
+const VerifyOk = @import("reg_state_change.zig").VerifyOk;
+const NativeResult = union(enum) {
+    ok: struct { checked: VerifyOk, admission: schedule.Admission },
+    trap: trap.TrapReport,
+};
+
+/// The text/native job is the only consumer of this additional result.
+/// A check-only invocation cannot issue it, even when it reports coverage.
+pub fn verifyForEmission(
+    allocator: std.mem.Allocator,
+    instructions: []const inst.Instruction,
+    const_decls: []const const_decl.ConstDecl,
+    options: VerifyOptions,
+) !NativeResult {
+    if (!options.check_exit_leaks or options.sax_context != null or
+        options.predecoded_symbol_names.len != 0 or options.predecoded_function_sigs.len != 0)
+        return error.WrongTextVerificationMode;
+    return verifyCore(allocator, instructions, const_decls, options, true, true);
+}
+
+fn verifyCore(
+    allocator: std.mem.Allocator,
+    instructions: []const inst.Instruction,
+    const_decls: []const const_decl.ConstDecl,
+    options: VerifyOptions,
+    ordinary_text: bool,
+    comptime emit: bool,
+) !if (emit) NativeResult else VerifyResult {
     if (options.stage_reporter) |reporter| reporter.report("start", 0, instructions.len);
 
     if (instructions.len == 0) {
         const symbols = symbol.SymbolTable.init(allocator);
         if (options.stage_reporter) |reporter| reporter.report("empty", 0, 0);
-        return .{ .ok = .{
+        const empty: VerifyOk = .{
             .annotated = &.{},
             .function_sigs = &.{},
             .symbols = symbols,
@@ -611,7 +642,9 @@ pub fn verifyInput(
                 .call_depth = 0,
                 .has_unbounded_loop = false,
             },
-        } };
+        };
+        if (emit) return .{ .ok = .{ .checked = empty, .admission = .compatibility } };
+        return .{ .ok = empty };
     }
 
     const classified_lines = try classifyInstructions(allocator, instructions, options.predecoded_symbol_names);
@@ -649,6 +682,7 @@ pub fn verifyInput(
         return .{ .trap = report };
     }
 
+    const selection = if (emit) try schedule.Selection.choose(&metadata, instructions, const_decls.len != 0) else {};
     if (receivers.entries.count() != 0) {
         try checkReceivers(allocator, instructions, classified_lines, const_decls, &metadata, options, &receivers);
         metadata.checked_receivers = &receivers;
@@ -680,12 +714,23 @@ pub fn verifyInput(
                 allocator.free(sigs_slice);
             }
 
+            const checked: VerifyOk = .{
+                .annotated = owned_body.annotated,
+                .function_sigs = sigs_slice,
+                .symbols = metadata.symbols,
+                .const_decls = const_decls,
+                .gas = body.gas,
+            };
+            const admission = if (emit) try selection.finish(body.schedule, &checked) else {};
             symbols_moved = true;
             finalized = true;
             if (options.stage_reporter) |reporter| {
+                if (emit) reporter.report(switch (admission) {
+                    .strict => "text_route_strict",
+                    .compatibility => "text_route_compatibility",
+                }, owned_body.annotated.len, instructions.len);
                 if (text_body) {
-                    // Observation only. Do not promote a partial schedule
-                    // to a whole-module guarantee or change acceptance.
+                    // Schedule telemetry is independent of native admission.
                     const status: schedule.Status = if (body.schedule) |proof| proof.status(&metadata, instructions) else .pending;
                     reporter.report(switch (status) {
                         .complete => "text_schedule_complete",
@@ -695,13 +740,8 @@ pub fn verifyInput(
                 }
                 reporter.report("after_finalize", owned_body.annotated.len, instructions.len);
             }
-            return .{ .ok = .{
-                .annotated = owned_body.annotated,
-                .function_sigs = sigs_slice,
-                .symbols = metadata.symbols,
-                .const_decls = const_decls,
-                .gas = body.gas,
-            } };
+            if (emit) return .{ .ok = .{ .checked = checked, .admission = admission } };
+            return .{ .ok = checked };
         },
     }
 }

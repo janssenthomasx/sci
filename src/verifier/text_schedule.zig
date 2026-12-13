@@ -6,6 +6,8 @@ const std = @import("std");
 const isa = @import("../common/instruction.zig");
 const effects = @import("text_effects.zig");
 const Rules = std.enums.EnumSet(effects.Rule);
+const regs = @import("reg_state_change.zig");
+const sig = @import("../common/signature.zig");
 
 /// Selected *after* commit. A request for more evidence is not an empty
 /// step. Only the ordinary branch machinery may promote an edge; only
@@ -62,10 +64,103 @@ pub const Span = struct {
         return self.sealed and self.issuer == issuer and self.input.ptr == input.ptr and self.input.len == input.len and input.len != 0;
     }
 
+    fn require(sealed: ?Span, issuer: *const anyopaque, input: []const isa.Instruction) !void {
+        const receipt = sealed orelse return error.MissingTextSchedule;
+        if (!receipt.matches(issuer, input)) return error.WrongTextSchedule;
+        if (receipt.status(issuer, input) != .complete) return error.IncompleteTextSchedule;
+    }
+
     pub fn status(self: Span, issuer: *const anyopaque, input: []const isa.Instruction) Status {
         if (!self.matches(issuer, input)) return .pending;
         if (self.outside.count() != 0) return .boundary;
         return if (self.gap or self.pending.count() != 0) .pending else .complete;
+    }
+};
+
+/// Private, borrowed, and meaningful only up to the one-shot native
+/// job's take(). Compatibility has no field in which to carry a proof.
+/// The compiler keeps these allocations live and immutable through take.
+pub const Admission = union(enum) {
+    compatibility,
+    strict: Permit,
+
+    const Permit = struct {
+        input: []const isa.Instruction,
+        annotated: []const regs.AnnotatedInstruction,
+        signatures: []const sig.FunctionSig,
+
+        pub fn require(self: Permit, input: []const isa.Instruction, result: *const regs.VerifyOk) !void {
+            if (!std.meta.eql(self.input, input) or
+                !std.meta.eql(self.annotated, @as([]const regs.AnnotatedInstruction, result.annotated)) or
+                !std.meta.eql(self.signatures, @as([]const sig.FunctionSig, result.function_sigs)) or
+                result.const_decls.len != 0)
+                return error.WrongTextAdmission;
+        }
+    };
+};
+
+/// Fixed after the declaration pass, before any body is checked. Start
+/// with entire modules of plain zero-argument fixed-integer leaves. Other
+/// modules still undergo normal verification, but even a fully observed
+/// walk cannot upgrade them to strict. No plan is chosen from statistics.
+pub const Selection = union(enum) {
+    compatibility,
+    strict: struct { issuer: *const regs.CollectResult, input: []const isa.Instruction },
+
+    pub fn choose(metadata: *const regs.CollectResult, input: []const isa.Instruction, has_constants: bool) !Selection {
+        if (has_constants or input.len == 0 or input.len % 2 != 0) return .compatibility;
+        for (0..input.len / 2) |i| {
+            switch (input[i * 2].kind) {
+                .func_decl, .export_decl => {},
+                else => return .compatibility,
+            }
+            if (input[i * 2 + 1].kind != .return_) return .compatibility;
+        }
+        const decls = metadata.sigs.items;
+        if (decls.len != input.len / 2) return error.WrongTextDeclaration;
+        for (decls, 0..) |*decl, i| {
+            if (decl.kind != .normal and decl.kind != .exported) return .compatibility;
+            if (decl.params.len != 0 or decl.is_variadic or decl.is_ffi_wrapper or decl.ignored or decl.should_panic or
+                !effects.ScalarResult.literalDomain(decl, &input[i * 2 + 1]))
+                return .compatibility;
+        }
+        // A missing or mismatched declaration in the selected domain is
+        // a verification error, never a reason to try compatibility.
+        if (metadata.function_starts.items.len != decls.len) return error.WrongTextDeclaration;
+        for (decls, metadata.function_starts.items, 0..) |*decl, start, i| {
+            const kind = @import("sax_trap_report.zig").parseDeclKind(input[i * 2].kind) orelse
+                return error.WrongTextDeclaration;
+            if (start != i * 2 or decl.id != i or decl.kind != kind or
+                metadata.sig_index_by_name.get(decl.name) != i)
+                return error.WrongTextDeclaration;
+        }
+        return .{ .strict = .{ .issuer = metadata, .input = input } };
+    }
+
+    /// Called while the original collector and the sealed body still
+    /// coexist. Bind the *transferred* signature slice, not the temporary
+    /// pre-transfer ArrayList address, nor a pointer to the collector.
+    pub fn finish(self: Selection, sealed: ?Span, result: *const regs.VerifyOk) !Admission {
+        switch (self) {
+            .compatibility => return .compatibility,
+            .strict => |plan| {
+                try Span.require(sealed, plan.issuer, plan.input);
+                if (result.annotated.len != plan.input.len or result.function_sigs.len != plan.input.len / 2 or
+                    result.const_decls.len != 0) return error.WrongTextAdmission;
+                for (plan.input, result.annotated) |*item, *annotation| {
+                    if (!std.meta.eql(item.*, annotation.base)) return error.WrongTextAnnotation;
+                }
+                for (result.function_sigs, 0..) |*decl, i| {
+                    if (decl.id != i or plan.issuer.sig_index_by_name.get(decl.name) != i)
+                        return error.WrongTextDeclaration;
+                }
+                return .{ .strict = .{
+                    .input = plan.input,
+                    .annotated = result.annotated,
+                    .signatures = result.function_sigs,
+                } };
+            },
+        }
     }
 };
 
@@ -172,6 +267,11 @@ test "text dispatch: missing or foreign evidence never completes a schedule" {
     try expect(Status.complete, checked.status(&stamps[0], first));
     try expect(Status.pending, checked.status(&stamps[1], first));
     try expect(Status.pending, checked.status(&stamps[0], last));
+    try Span.require(checked, &stamps[0], first);
+    try std.testing.expectError(error.MissingTextSchedule, Span.require(null, &stamps[0], first));
+    try std.testing.expectError(error.WrongTextSchedule, Span.require(checked, &stamps[1], first));
+    try std.testing.expectError(error.WrongTextSchedule, Span.require(checked, &stamps[0], last));
+    try std.testing.expectError(error.IncompleteTextSchedule, Span.require(open.finish(), &stamps[0], first));
 
     var second = Walk.start(&stamps[0], last);
     second.accept(&last[0], .enter);
@@ -250,5 +350,53 @@ test "text dispatch: the actual scalar exit receipt is required across all chunk
             defer ok.deinit(a);
             try std.testing.expectEqual(expected, seen.only orelse return error.TestUnexpectedResult);
         }
+    }
+}
+
+test "text dispatch: a native strict permit belongs to three live slices of one verification" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const source = "@export tariff() -> u16:\n    return 7\n\n@main() -> i32:\n    return 0\n";
+    var flat = try @import("../flattener.zig").flatten(a, source);
+    defer flat.deinit(a);
+    var other = try @import("../flattener.zig").flatten(a, source);
+    defer other.deinit(a);
+
+    // Equal source and no reporter. Different invocations own different
+    // results. Swap only borrowed views in the abstract pairing checks.
+    var first = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = 1 })) {
+        .ok => |out| out,
+        .trap => return error.TestUnexpectedResult,
+    };
+    defer first.checked.deinit(a);
+    var second = switch (try verify(a, other.instructions, other.const_decls, .{ .jobs = 2 })) {
+        .ok => |out| out,
+        .trap => return error.TestUnexpectedResult,
+    };
+    defer second.checked.deinit(a);
+    try std.testing.expect(first.admission == .strict and second.admission == .strict);
+    const proof = first.admission.strict;
+    try proof.require(flat.instructions, &first.checked);
+    try second.admission.strict.require(other.instructions, &second.checked);
+    try std.testing.expectError(error.WrongTextAdmission, proof.require(other.instructions, &first.checked));
+    var view = first.checked;
+    view.annotated = second.checked.annotated;
+    try std.testing.expectError(error.WrongTextAdmission, proof.require(flat.instructions, &view));
+    view = first.checked;
+    view.function_sigs = second.checked.function_sigs;
+    try std.testing.expectError(error.WrongTextAdmission, proof.require(flat.instructions, &view));
+
+    // A second, otherwise fully scheduled body keeps the entire module
+    // on compatibility if that body is outside the initial strict domain.
+    const sibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
+    for ([_][]const u8{ sibling ++ source, source ++ "\n" ++ sibling }) |text| {
+        var mixed = try @import("../flattener.zig").flatten(a, text);
+        defer mixed.deinit(a);
+        var result = switch (try verify(a, mixed.instructions, mixed.const_decls, .{ .jobs = 2 })) {
+            .ok => |out| out,
+            .trap => return error.TestUnexpectedResult,
+        };
+        defer result.checked.deinit(a);
+        try std.testing.expect(result.admission == .compatibility);
     }
 }
