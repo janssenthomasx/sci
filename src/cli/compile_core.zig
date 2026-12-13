@@ -39,7 +39,7 @@ const CompileOk = @import("types.zig").CompileOk;
 const Source = struct { source_path: []const u8, options: CompileOptions };
 
 const NativeSource = @import("text_unit.zig").NativeSource;
-const EmitKind = @import("text_unit.zig").Product(@import("types.zig").LibContract, @import("types.zig").LibKind);
+const EmitKind = @import("text_unit.zig").Product(@import("types.zig").LibContract, @import("types.zig").LibKind, @import("../test_meta.zig").TestSelection);
 const NativeRequest = struct {
     kind: EmitKind,
     source: Source,
@@ -88,6 +88,7 @@ const NativeInput = union(enum) {
             .object => "sa build-obj",
             .executable => "sa build-exe",
             .library => "sa build-lib",
+            .test_inspection => "sa test",
         };
         @import("compile.zig").rejectNpmBindsUnlessJs(cmd, &result.flat, stderr) catch return null;
 
@@ -125,6 +126,58 @@ pub fn compileNative(allocator: std.mem.Allocator, job: *NativeJob) !NativeResul
         .trap => |report| .{ .trap = report },
     };
 }
+
+// A caller chooses its route before consulting project metadata. Keep
+// compatibility products out of NativeInput and never retry a failed
+// inspection via compileSource. Both routes own exactly one result.
+pub const TestCompilation = union(enum) {
+    inspection: NativeJob,
+    existing: Source,
+
+    const Input = union(enum) {
+        inspection: NativeInput,
+        existing: CompileOk,
+
+        pub fn deinit(self: *Input, allocator: std.mem.Allocator) void {
+            switch (self.*) {
+                inline else => |*module| module.deinit(allocator),
+            }
+        }
+
+        pub fn take(self: *Input, allocator: std.mem.Allocator, request: *TestCompilation, stderr: anytype) !?*const CompileOk {
+            switch (self.*) {
+                .inspection => |*unit| {
+                    if (request.* != .inspection) return error.WrongCompilation;
+                    return unit.take(allocator, &request.inspection, .test_inspection, stderr);
+                },
+                .existing => |*product| {
+                    if (request.* != .existing) return error.WrongCompilation;
+                    @import("compile.zig").rejectNpmBindsUnlessJs("sa test", &product.flat, stderr) catch return null;
+                    return product;
+                },
+            }
+        }
+    };
+
+    const Result = union(enum) { ok: Input, trap: trap.TrapReport };
+
+    pub fn run(self: *TestCompilation, allocator: std.mem.Allocator) !Result {
+        switch (self.*) {
+            .inspection => |*job| {
+                if (job.request.kind != .test_inspection or NativeSource.classify(job.request.source.source_path) != .text)
+                    return error.WrongCompilation;
+                return switch (try compileNative(allocator, job)) {
+                    .ok => |unit| .{ .ok = .{ .inspection = unit } },
+                    .trap => |report| .{ .trap = report },
+                };
+            },
+            .existing => |source| return switch (try compileSource(allocator, source.source_path, source.options)) {
+                .ok => |product| .{ .ok = .{ .existing = product } },
+                .trap => |report| .{ .trap = report },
+            },
+        }
+    }
+};
 
 pub fn compileSource(allocator: std.mem.Allocator, source_path: []const u8, options: CompileOptions) !CompileResult {
     return compileFor(allocator, .general, .{ .source_path = source_path, .options = options });

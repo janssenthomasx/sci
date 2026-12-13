@@ -54,13 +54,37 @@ pub const NativeSource = enum {
     }
 };
 
+// Decide before any cache access. A list or compile-only request on
+// ordinary text must use this job's signatures, never a stored list
+// or executable. Running tests and affected-only selection keep their
+// existing, separate contracts; neither receives an inspection job.
+pub const TestRoute = union(enum) {
+    existing,
+    inspect: enum { list, compile_only },
+
+    pub fn select(source: NativeSource, affected: bool, list: bool, compile_only: bool) TestRoute {
+        if (affected or source != .text) return .existing;
+        if (list) return .{ .inspect = .list };
+        if (compile_only) return .{ .inspect = .compile_only };
+        return .existing;
+    }
+
+    pub fn lookup(self: TestRoute, comptime Key: type, store_key: ?Key) ?Key {
+        return switch (self) {
+            .inspect => NativeSource.text.wholeLookup(Key, store_key),
+            .existing => store_key,
+        };
+    }
+};
+
 // A library build also borrows the exact parsed export contract. This
 // binds a request, not a statement that external ABI pairs were audited.
-pub fn Product(comptime Contract: type, comptime Linkage: type) type {
+pub fn Product(comptime Contract: type, comptime Linkage: type, comptime Selection: type) type {
     return union(enum) {
         object,
         executable,
         library: struct { contract: *const Contract, linkage: Linkage },
+        test_inspection: struct { intent: @FieldType(TestRoute, "inspect"), selection: Selection },
     };
 }
 
@@ -106,7 +130,7 @@ pub fn Job(comptime Request: type, comptime Checked: type, comptime verify: fn (
 const ExampleRequest = struct {
     module: []const u8,
     immutable: bool,
-    kind: Product(u32, enum { shared, static }) = .object,
+    kind: Product(u32, enum { shared, static }, []const u8) = .object,
 };
 const ExampleResult = union(enum) { ok: struct { annotations: usize }, trap: void };
 fn exampleCheck(_: std.mem.Allocator, request: ExampleRequest) !ExampleResult {
@@ -202,4 +226,37 @@ test "text unit: incremental merge takes only the current batch" {
     try std.testing.expectError(error.WrongCurrentObject, policy.mergeInputs(&slots, &slots));
     const batch = try policy.mergeInputs(&slots, &issued);
     try std.testing.expect(batch.ptr == issued[0..].ptr and batch.len == issued.len);
+}
+
+test "text unit: test inspection binds a fresh module to one action and selection" {
+    const expect = std.testing.expect;
+    const list = TestRoute.select(.text, false, true, false);
+    const compile = TestRoute.select(.text, false, false, true);
+    try expect(list.inspect == .list and compile.inspect == .compile_only);
+    // --list retains precedence if both flags are supplied.
+    try expect(TestRoute.select(.text, false, true, true).inspect == .list);
+    for ([_]TestRoute{ list, compile }) |route| {
+        try expect(route.lookup(u32, null) == null);
+        try expect(route.lookup(u32, 7) == null);
+        const request = ExampleRequest{
+            .module = "orders",
+            .immutable = false,
+            .kind = .{ .test_inspection = .{ .intent = route.inspect, .selection = "first" } },
+        };
+        var ok = Example{ .request = request };
+        const unit = (try ok.run(std.testing.allocator)).ok;
+        try expect((try unit.take(&ok)).annotations == 6);
+        try std.testing.expectError(error.WrongCompilation, unit.take(&ok));
+        var changed = Example{ .request = request };
+        const other = (try changed.run(std.testing.allocator)).ok;
+        changed.request.kind.test_inspection.intent = if (route.inspect == .list) .compile_only else .list;
+        try std.testing.expectError(error.WrongCompilation, other.take(&changed));
+        var filtered = Example{ .request = request };
+        const selection = (try filtered.run(std.testing.allocator)).ok;
+        filtered.request.kind.test_inspection.selection = "second";
+        try std.testing.expectError(error.WrongCompilation, selection.take(&filtered));
+    }
+    try expect(TestRoute.select(.text, false, false, false) == .existing);
+    try expect(TestRoute.select(.text, true, true, false) == .existing);
+    try expect(TestRoute.select(.text, true, false, true) == .existing);
 }

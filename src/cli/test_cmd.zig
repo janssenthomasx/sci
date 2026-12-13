@@ -25,7 +25,7 @@ const projectCacheHit = @import("cache.zig").projectCacheHit;
 const makeExecutable = @import("build_exe.zig").makeExecutable;
 const test_runner = @import("../test_runner.zig");
 const elapsedNs = @import("compile.zig").elapsedNs;
-const rejectNpmBindsUnlessJs = @import("compile.zig").rejectNpmBindsUnlessJs;
+const text_unit = @import("text_unit.zig");
 const appendNativePluginLinkInputs = @import("build_exe.zig").appendNativePluginLinkInputs;
 const stdRootFromEnv = @import("cache.zig").stdRootFromEnv;
 const emit_llvm_llvmc = @import("../emit_llvm_llvmc.zig");
@@ -229,7 +229,8 @@ pub fn executeTestInner(
     else
         null;
 
-    if (cache_key) |key| cached: {
+    const route = text_unit.TestRoute.select(text_unit.NativeSource.classify(source_path), test_options.affected, test_options.list, test_options.compile_only);
+    if (route.lookup(ProjectCacheKey, cache_key)) |key| cached: {
         var cached_test_list = projectCacheReadTestMetadata(allocator, project_root, key) catch |err| {
             _ = @errorName(err);
             break :cached;
@@ -293,18 +294,26 @@ pub fn executeTestInner(
     }
 
     const compile_start = if (compile_options.profile) std.Io.Clock.awake.now(sio.io()) else null;
-    const compiled = try compileSource(allocator, source_path, effective_compile_options);
+    var request: @import("compile_core.zig").TestCompilation = switch (route) {
+        .inspect => |intent| .{ .inspection = .{ .request = .{
+            .kind = .{ .test_inspection = .{ .intent = intent, .selection = test_options.selection } },
+            .source = .{ .source_path = source_path, .options = effective_compile_options },
+            .debug = false,
+            .optimization = test_options.optimization,
+            .incremental = false,
+        } } },
+        .existing => .{ .existing = .{ .source_path = source_path, .options = effective_compile_options } },
+    };
+    var compiled = try request.run(allocator);
     const compile_ns = if (compile_start) |start| elapsedNs(start) else null;
     switch (compiled) {
         .trap => |report| {
             try printTrapReport(stderr, report, diagnostics_mode);
             return 1;
         },
-        .ok => |ok| {
-            var owned = ok;
-            defer owned.deinit(allocator);
-
-            rejectNpmBindsUnlessJs("sa test", &owned.flat, stderr) catch return 1;
+        .ok => |*module| {
+            defer module.deinit(allocator);
+            const owned = try module.take(allocator, &request, stderr) orelse return 1;
             var compiled_test_list: ?test_meta.TestList = null;
             defer if (compiled_test_list) |*list| list.deinit(allocator);
             if (sab_selected_test_list == null) {
