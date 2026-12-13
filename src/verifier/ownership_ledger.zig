@@ -159,8 +159,15 @@ pub const Ledger = struct {
         origin: Origin,
 
         pub fn capture(self: *const Ledger, origin: Origin) ?Single {
-            if (self.incomplete or self.trial != null or self.resources.count() != 1 or self.bindings.count() != 1) return null;
-            const current_ref = (self.current(0) orelse return null).ref;
+            if (self.resources.count() != 1 or self.bindings.count() != 1) return null;
+            return captureAt(self, origin, 0);
+        }
+
+        // One particular resource, never a certificate for the whole
+        // ledger. The caller also checks the complete prefix at exit.
+        pub fn captureAt(self: *const Ledger, origin: Origin, at: Place) ?Single {
+            if (self.incomplete or self.trial != null) return null;
+            const current_ref = (self.current(at) orelse return null).ref;
             const id = self.owner(current_ref) catch return null;
             const value = self.resources.get(id) orelse return null;
             if (value.origin != origin or value.received or value.revision != null or value.exclusive) return null;
@@ -171,8 +178,11 @@ pub const Ledger = struct {
         /// formal must have actually released its input. Never substitute
         /// a generic settled exit, or treat either witness as the other.
         pub fn ended(self: Single, state: *const Ledger, formal: Formal) bool {
+            return state.resources.count() == 1 and state.bindings.count() == 1 and self.endedAt(state, formal);
+        }
+
+        pub fn endedAt(self: Single, state: *const Ledger, formal: Formal) bool {
             if (state.session != self.ref.domain or state.incomplete or state.trial != null or
-                state.resources.count() != 1 or state.bindings.count() != 1 or
                 (state.bindings.get(self.ref.place) orelse return false) != .spent) return false;
             const resource = state.resources.get(self.root) orelse return false;
             if (resource.origin != self.origin or resource.received or resource.loans != 0 or resource.revision != null or resource.exclusive) return false;

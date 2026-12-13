@@ -170,7 +170,7 @@ pub const Selection = union(enum) {
             plans[i] = goal;
             has_loop = has_loop or goal.loop != null;
             has_fallible = has_fallible or decl.return_fallible;
-            endpoints += @intFromBool(goal.send != null or goal.receive != null);
+            endpoints += goal.endpointCount();
         }
         if (has_fallible and !effects.ExitPlan.linkQuestions(plans)) return .compatibility;
         if (endpoints != 0 and !effects.ExitPlan.linkOwners(plans)) return .compatibility;
@@ -185,15 +185,16 @@ pub const Selection = union(enum) {
                 if ((try labels.getOrPut(allocator, item.operands[1].label)).found_existing) return .compatibility;
             }
         }
-        // A leaf and each of its independent callers have distinct slots,
-        // each written only by that declaration's own worker.
+        // A leaf and every occurrence in each independent caller have
+        // distinct slots, each written by that declaration's worker.
         const calls = try allocator.alloc(effects.ExitPlan.CallProof, endpoints);
         @memset(calls, .{});
         var next: usize = 0;
         if (endpoints != 0) for (plans) |*p| {
-            if (p.send != null or p.receive != null) {
-                p.attach(&calls[next]);
-                next += 1;
+            const length = p.endpointCount();
+            if (length != 0) {
+                p.attach(calls[next..][0..length]);
+                next += length;
             }
         };
         moved = true;
@@ -900,6 +901,49 @@ const DirectExamples = struct {
         \\    return quoted
     ;
 };
+
+test "text dispatch: successive calls claim separate receipts against one checked leaf" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const d = DirectExamples;
+    const receipts =
+        \\@export deposit_pair() -> u32:
+        \\    parcel = alloc 8
+        \\    balance = call @credit(^parcel)
+        \\    payment_slip = alloc 8
+        \\    charged = call @credit(^payment_slip)
+        \\    return charged
+    ;
+    const quotes =
+        \\@export price_pair(value: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    store parcel+0, value as u64
+        \\    quoted = call @inspect_fee(&parcel)
+        \\    !parcel
+        \\    invoice = alloc 8
+        \\    store invoice+0, value as u64
+        \\    charge = call @inspect_fee(&invoice)
+        \\    !invoice
+        \\    return charge
+    ;
+    for ([_][]const u8{
+        d.receive ++ "\n\n" ++ receipts,                     receipts ++ "\n\n" ++ d.receive,
+        d.leaf ++ "\n\n" ++ quotes,                          quotes ++ "\n\n" ++ d.leaf,
+        receipts ++ "\n\n" ++ d.receive ++ "\n\n" ++ d.send, d.sender ++ "\n\n" ++ d.leaf ++ "\n\n" ++ quotes,
+    }) |source| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try std.testing.expect(out.admission == .strict);
+            try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
+}
 
 test "text dispatch: single-call summaries remain independent in either declaration order" {
     const a = std.testing.allocator;
