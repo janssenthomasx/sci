@@ -87,22 +87,24 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
         }
     }
 
-    const compiled = try compileSource(allocator, source_path, compile_options);
+    const core = @import("compile_core.zig");
+    var job = core.NativeJob{ .request = .{
+        .kind = .executable,
+        .source = .{ .source_path = source_path, .options = compile_options },
+        .debug = debug,
+        .optimization = optimization,
+        .incremental = incremental,
+    } };
+    var compiled = try core.compileNative(allocator, &job);
     switch (compiled) {
         .trap => |report| {
             try printTrapReport(stderr, report, diagnostics_mode);
             return 1;
         },
-        .ok => |ok| {
-            var owned = ok;
-            defer owned.deinit(allocator);
-            rejectNpmBindsUnlessJs("sa build-exe", &owned.flat, stderr) catch return 1;
-            // verify->emit seam: rejectNpmBindsUnlessJs is the last reader
-            // of owned.flat above; everything below consumes owned.verified
-            // (plus flat.loc_table / flat.def_dict only). Release the flat
-            // instruction store before emit so its residency does not
-            // stack under the emit peak.
-            owned.releaseFlatInstructions(allocator);
+        .ok => |*unit| {
+            defer unit.deinit(allocator);
+            const owned = try unit.take(allocator, &job, .executable, stderr) orelse return 1;
+            var metrics = owned.metrics;
             const emit_std_root = try stdRootFromEnv(allocator);
             defer allocator.free(emit_std_root);
             const std_archive_path = saStdArchivePathForTarget(allocator, compile_options.target_triple) catch |err| {
@@ -135,13 +137,13 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
                 const incr_obj_path = try std.fmt.allocPrint(allocator, "{s}.incr.o", .{out_path});
                 defer allocator.free(incr_obj_path);
                 const emit_start = if (compile_options.profile) std.Io.Clock.awake.now(sio.io()) else null;
-                buildIncrementalObject(allocator, project_root, incremental_key, &owned, source_path, incr_obj_path, debug, optimization, compile_options, stderr) catch |err| {
+                buildIncrementalObject(allocator, project_root, incremental_key, owned, source_path, incr_obj_path, debug, optimization, compile_options, stderr) catch |err| {
                     try printLlvmcEmitError(stderr, err, diagnostics_mode);
                     return 1;
                 };
                 const emit_ns = if (emit_start) |start| elapsedNs(start) else null;
-                recordMetricMemoryAfterEmit(&owned.metrics);
-                if (owned.metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_emit", memory.after_emit_rss_bytes, memory.after_verify_rss_bytes);
+                recordMetricMemoryAfterEmit(&metrics);
+                if (metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_emit", memory.after_emit_rss_bytes, memory.after_verify_rss_bytes);
 
                 var link_inputs = std.array_list.Managed([]const u8).init(allocator);
                 defer link_inputs.deinit();
@@ -157,17 +159,17 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
                     else => return err,
                 };
                 const link_ns = if (link_start) |start| elapsedNs(start) else null;
-                recordMetricMemoryAfterLink(&owned.metrics);
-                if (owned.metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_link", memory.after_link_rss_bytes, memory.after_emit_rss_bytes);
-                recordMetricMemoryEnd(&owned.metrics);
-                if (owned.metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "end", memory.end_rss_bytes, memoryEndPrevious(memory));
-                finishProfileMetrics(&owned.metrics, emit_ns, link_ns, if (total_start) |start| elapsedNs(start) else null);
+                recordMetricMemoryAfterLink(&metrics);
+                if (metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_link", memory.after_link_rss_bytes, memory.after_emit_rss_bytes);
+                recordMetricMemoryEnd(&metrics);
+                if (metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "end", memory.end_rss_bytes, memoryEndPrevious(memory));
+                finishProfileMetrics(&metrics, emit_ns, link_ns, if (total_start) |start| elapsedNs(start) else null);
                 if (cache_key) |key| try projectCacheStore(allocator, project_root, .build_exe, key, out_path, out_path);
-                attachBackendIrMetrics(&owned.metrics, &owned.verified, debug);
-                if (cache_key != null) owned.metrics.cache = .{ .kind = BuildCacheKind.build_exe.dirName(), .hit = false };
+                attachBackendIrMetrics(&metrics, &owned.verified, debug);
+                if (cache_key != null) metrics.cache = .{ .kind = BuildCacheKind.build_exe.dirName(), .hit = false };
 
-                if (stageTimingEnabled()) printStageTiming(stderr, &owned.metrics);
-                try writeSuccessDiagnostics(stderr, owned.metrics, diagnostics_mode);
+                if (stageTimingEnabled()) printStageTiming(stderr, &metrics);
+                try writeSuccessDiagnostics(stderr, metrics, diagnostics_mode);
                 return 0;
             }
 
@@ -346,8 +348,8 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
                     }
                 }
                 const emit_ns = if (emit_start) |start| elapsedNs(start) else null;
-                recordMetricMemoryAfterEmit(&owned.metrics);
-                if (owned.metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_emit", memory.after_emit_rss_bytes, memory.after_verify_rss_bytes);
+                recordMetricMemoryAfterEmit(&metrics);
+                if (metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_emit", memory.after_emit_rss_bytes, memory.after_verify_rss_bytes);
 
                 var link_inputs = std.array_list.Managed([]const u8).init(allocator);
                 defer link_inputs.deinit();
@@ -377,11 +379,11 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
                     else => return err,
                 };
                 const link_ns = if (link_start) |start| elapsedNs(start) else null;
-                recordMetricMemoryAfterLink(&owned.metrics);
-                if (owned.metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_link", memory.after_link_rss_bytes, memory.after_emit_rss_bytes);
-                recordMetricMemoryEnd(&owned.metrics);
-                if (owned.metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "end", memory.end_rss_bytes, memoryEndPrevious(memory));
-                finishProfileMetrics(&owned.metrics, emit_ns, link_ns, if (total_start) |start| elapsedNs(start) else null);
+                recordMetricMemoryAfterLink(&metrics);
+                if (metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_link", memory.after_link_rss_bytes, memory.after_emit_rss_bytes);
+                recordMetricMemoryEnd(&metrics);
+                if (metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "end", memory.end_rss_bytes, memoryEndPrevious(memory));
+                finishProfileMetrics(&metrics, emit_ns, link_ns, if (total_start) |start| elapsedNs(start) else null);
                 // CGU emission produces no whole-module bitcode artifact, so
                 // record the linked executable as the artifact payload: the
                 // build-exe cache entry must still be stored, otherwise every
@@ -398,8 +400,8 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
                     return 1;
                 };
                 const emit_ns = if (emit_start) |start| elapsedNs(start) else null;
-                recordMetricMemoryAfterEmit(&owned.metrics);
-                if (owned.metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_emit", memory.after_emit_rss_bytes, memory.after_verify_rss_bytes);
+                recordMetricMemoryAfterEmit(&metrics);
+                if (metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_emit", memory.after_emit_rss_bytes, memory.after_verify_rss_bytes);
 
                 const link_start = if (compile_options.profile) std.Io.Clock.awake.now(sio.io()) else null;
                 var link_inputs = std.array_list.Managed([]const u8).init(allocator);
@@ -424,18 +426,18 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
                     else => return err,
                 };
                 const link_ns = if (link_start) |start| elapsedNs(start) else null;
-                recordMetricMemoryAfterLink(&owned.metrics);
-                if (owned.metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_link", memory.after_link_rss_bytes, memory.after_emit_rss_bytes);
-                recordMetricMemoryEnd(&owned.metrics);
-                if (owned.metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "end", memory.end_rss_bytes, memoryEndPrevious(memory));
-                finishProfileMetrics(&owned.metrics, emit_ns, link_ns, if (total_start) |start| elapsedNs(start) else null);
+                recordMetricMemoryAfterLink(&metrics);
+                if (metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "after_link", memory.after_link_rss_bytes, memory.after_emit_rss_bytes);
+                recordMetricMemoryEnd(&metrics);
+                if (metrics.memory) |memory| try writeMemoryStageSampleForOptions(compile_options, "end", memory.end_rss_bytes, memoryEndPrevious(memory));
+                finishProfileMetrics(&metrics, emit_ns, link_ns, if (total_start) |start| elapsedNs(start) else null);
                 if (cache_key) |key| try projectCacheStore(allocator, project_root, .build_exe, key, artifact_path, out_path);
             }
-            attachBackendIrMetrics(&owned.metrics, &owned.verified, debug);
-            if (cache_key != null) owned.metrics.cache = .{ .kind = BuildCacheKind.build_exe.dirName(), .hit = false };
+            attachBackendIrMetrics(&metrics, &owned.verified, debug);
+            if (cache_key != null) metrics.cache = .{ .kind = BuildCacheKind.build_exe.dirName(), .hit = false };
 
-            if (stageTimingEnabled()) printStageTiming(stderr, &owned.metrics);
-            try writeSuccessDiagnostics(stderr, owned.metrics, diagnostics_mode);
+            if (stageTimingEnabled()) printStageTiming(stderr, &metrics);
+            try writeSuccessDiagnostics(stderr, metrics, diagnostics_mode);
             return 0;
         },
     }
@@ -466,13 +468,14 @@ pub fn executeBuildObj(allocator: std.mem.Allocator, source_path: []const u8, ou
     }
 
     const core = @import("compile_core.zig");
-    var job = core.ObjectJob{ .request = .{
+    var job = core.NativeJob{ .request = .{
+        .kind = .object,
         .source = .{ .source_path = source_path, .options = compile_options },
         .debug = debug,
         .optimization = optimization,
         .incremental = incremental,
     } };
-    var compiled = try core.compileObject(allocator, &job);
+    var compiled = try core.compileNative(allocator, &job);
     switch (compiled) {
         .trap => |report| {
             try printTrapReport(stderr, report, diagnostics_mode);
@@ -480,9 +483,8 @@ pub fn executeBuildObj(allocator: std.mem.Allocator, source_path: []const u8, ou
         },
         .ok => |*unit| {
             defer unit.deinit(allocator);
-            const owned = try unit.take(&job);
+            const owned = try unit.take(allocator, &job, .object, stderr) orelse return 1;
             var metrics = owned.metrics;
-            rejectNpmBindsUnlessJs("sa build-obj", &owned.flat, stderr) catch return 1;
             const emit_std_root = try stdRootFromEnv(allocator);
             defer allocator.free(emit_std_root);
             try ensureParentDir(artifact_path);

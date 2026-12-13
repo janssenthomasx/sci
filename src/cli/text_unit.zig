@@ -43,7 +43,11 @@ pub fn Job(comptime Request: type, comptime Checked: type, comptime verify: fn (
     };
 }
 
-const ExampleRequest = struct { module: []const u8, immutable: bool };
+const ExampleRequest = struct {
+    module: []const u8,
+    immutable: bool,
+    kind: enum { object, executable } = .object,
+};
 const ExampleResult = union(enum) { ok: struct { annotations: usize }, trap: void };
 fn exampleCheck(_: std.mem.Allocator, request: ExampleRequest) !ExampleResult {
     if (request.module.len == 0) return .trap;
@@ -80,4 +84,17 @@ test "text unit: a declined job cannot deliver or be rebound" {
     try std.testing.expect((try declined.run(std.testing.allocator)) == .trap);
     declined.request.module = "orders";
     try std.testing.expectError(error.WrongCompilation, declined.run(std.testing.allocator));
+}
+
+test "text unit: bind the emitter and share one result across its readers" {
+    var obj = Example{ .request = .{ .module = "orders", .immutable = false } };
+    const mismatch = (try obj.run(std.testing.allocator)).ok;
+    obj.request.kind = .executable;
+    try std.testing.expectError(error.WrongCompilation, mismatch.take(&obj));
+    var exe = Example{ .request = obj.request };
+    const current = (try exe.run(std.testing.allocator)).ok;
+    const shared = try current.take(&exe);
+    const readers = [_]@TypeOf(shared){ shared, shared };
+    try std.testing.expectError(error.WrongCompilation, current.take(&exe));
+    for (readers) |reader| try std.testing.expectEqual(6, reader.annotations);
 }

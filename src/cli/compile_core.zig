@@ -38,7 +38,9 @@ const writeMemoryStageSampleForOptions = @import("compile.zig").writeMemoryStage
 const CompileOk = @import("types.zig").CompileOk;
 const Source = struct { source_path: []const u8, options: CompileOptions };
 
-const ObjectRequest = struct {
+const EmitKind = enum { object, executable };
+const NativeRequest = struct {
+    kind: EmitKind,
     source: Source,
     debug: bool,
     optimization: @import("../driver/zigcc.zig").Optimization,
@@ -47,28 +49,43 @@ const ObjectRequest = struct {
 
 // A distinct result type prevents using compileSource or a check-only
 // producer here. The text route can only return .ok after verify succeeds.
-const VerifiedObject = union(enum) { ok: CompileOk, trap: trap.TrapReport };
-fn verifyObject(allocator: std.mem.Allocator, request: ObjectRequest) !VerifiedObject {
-    return compileFor(allocator, .text_object, request.source);
+const VerifiedNative = union(enum) { ok: CompileOk, trap: trap.TrapReport };
+fn verifyNative(allocator: std.mem.Allocator, request: NativeRequest) !VerifiedNative {
+    return compileFor(allocator, .text_native, request.source);
 }
 
-pub const ObjectJob = @import("text_unit.zig").Job(ObjectRequest, VerifiedObject, verifyObject);
+pub const NativeJob = @import("text_unit.zig").Job(NativeRequest, VerifiedNative, verifyNative);
 
 // Keep the existing binary route disjoint. Neither a plain CompileResult
 // nor a verdict-shell VerifyOk can be passed to the text lowering seam.
-const ObjectInput = union(enum) {
-    text: ObjectJob.Unit,
+const NativeInput = union(enum) {
+    text: NativeJob.Unit,
     binary: CompileOk,
 
-    pub fn take(self: *const ObjectInput, job: *ObjectJob) !*const CompileOk {
+    // Consume once per module, before any sharding. All emit workers
+    // borrow the same checked result, never a separate receipt or flat.
+    pub fn take(self: *NativeInput, allocator: std.mem.Allocator, job: *NativeJob, comptime kind: EmitKind, stderr: anytype) !?*const CompileOk {
+        if (job.request.kind != kind) return error.WrongCompilation;
         const binary = std.mem.endsWith(u8, job.request.source.source_path, ".sab");
-        return switch (self.*) {
-            .text => |*unit| if (!binary) unit.take(job) else error.WrongCompilation,
-            .binary => |*result| if (binary) result else error.WrongCompilation,
+        const result: *const CompileOk = switch (self.*) {
+            .text => |*unit| if (!binary) try unit.take(job) else return error.WrongCompilation,
+            .binary => |*other| if (binary) other else return error.WrongCompilation,
         };
+        const cmd = if (kind == .executable) "sa build-exe" else "sa build-obj";
+        @import("compile.zig").rejectNpmBindsUnlessJs(cmd, &result.flat, stderr) catch return null;
+
+        // Keep the original executable memory seam: after the last flat
+        // inspection, drop only the redundant instruction store. Shared
+        // base fields live until all emit workers are joined and deinit
+        // releases them through the checked annotations.
+        if (kind == .executable) switch (self.*) {
+            .text => |*unit| unit.payload.releaseFlatInstructions(allocator),
+            .binary => |*other| other.releaseFlatInstructions(allocator),
+        };
+        return result;
     }
 
-    pub fn deinit(self: *ObjectInput, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *NativeInput, allocator: std.mem.Allocator) void {
         switch (self.*) {
             .text => |*unit| unit.payload.deinit(allocator),
             .binary => |*result| result.deinit(allocator),
@@ -76,9 +93,9 @@ const ObjectInput = union(enum) {
     }
 };
 
-const ObjectResult = union(enum) { ok: ObjectInput, trap: trap.TrapReport };
+const NativeResult = union(enum) { ok: NativeInput, trap: trap.TrapReport };
 
-pub fn compileObject(allocator: std.mem.Allocator, job: *ObjectJob) !ObjectResult {
+pub fn compileNative(allocator: std.mem.Allocator, job: *NativeJob) !NativeResult {
     const source = job.request.source;
     if (std.mem.endsWith(u8, source.source_path, ".sab")) {
         return switch (try compileSource(allocator, source.source_path, source.options)) {
@@ -96,13 +113,13 @@ pub fn compileSource(allocator: std.mem.Allocator, source_path: []const u8, opti
     return compileFor(allocator, .general, .{ .source_path = source_path, .options = options });
 }
 
-const Consumer = enum { general, text_object };
+const Consumer = enum { general, text_native };
 
 fn compileFor(
     allocator: std.mem.Allocator,
     comptime consumer: Consumer,
     source_request: Source,
-) !if (consumer == .text_object) VerifiedObject else CompileResult {
+) !if (consumer == .text_native) VerifiedNative else CompileResult {
     const source_path = source_request.source_path;
     const options = source_request.options;
     var memory_metrics: ?CompileMemoryMetrics = if (options.mem_report) .{} else null;
@@ -305,7 +322,7 @@ fn compileFor(
 
     const verifier = @import("compile.zig").SourceVerifier.text;
     const content_hash = verifier.digest(&flat, options.default_immutable);
-    // For build-obj, markers measure reuse only. After all transforms the
+    // For build-obj/exe, markers measure reuse only. After transforms the
     // current text verifier must produce the actual annotations, symbols
     // and signatures. Other consumers retain their existing fast path.
     const verdict_hit = incr_verify.isVerified(content_hash, "build-exe");
