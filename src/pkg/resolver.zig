@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 pub const sio = @import("sio");
+const cache_ref = @import("cache_ref.zig");
 const module_locator = @import("../module_resolver/locator.zig");
 const module_spec = @import("../module_resolver/spec.zig");
 const tree_digest_cache = @import("tree_digest_cache.zig");
@@ -438,13 +439,6 @@ fn validateIdentity(identity: []const u8) ResolveError!void {
     if (std.mem.containsAtLeast(u8, trimmed, 1, "../")) return error.InvalidImportPath;
 }
 
-fn validateRef(ref: []const u8) ResolveError!void {
-    const trimmed = trim(ref);
-    if (trimmed.len == 0) return error.InvalidImportPath;
-    if (trimmed[0] == '-') return error.InvalidImportPath;
-    if (std.mem.indexOfAny(u8, trimmed, " \t\r\n\x00") != null) return error.InvalidImportPath;
-}
-
 fn isPackageIdentity(import_path: []const u8) bool {
     const trimmed = trim(import_path);
     if (trimmed.len == 0) return false;
@@ -848,6 +842,7 @@ fn localVendorRoot(allocator: std.mem.Allocator, project_root: []const u8, ident
 }
 
 fn globalCacheRoot(allocator: std.mem.Allocator, home_dir: []const u8, identity: []const u8, ref: []const u8) ResolveError![]u8 {
+    if (!cache_ref.valid(ref)) return error.InvalidImportPath;
     const leaf = try std.fmt.allocPrint(allocator, "{s}@{s}", .{ identity, ref });
     errdefer allocator.free(leaf);
     const root = try pathJoin(allocator, &.{ home_dir, ".sa", "pkg", leaf });
@@ -985,7 +980,7 @@ pub fn resolveImport(
     const pinned_dependency = try requireEntryForIdentity(dependencies, import_path);
     if (pinned_dependency) |entry| {
         try validateIdentity(entry.url);
-        try validateRef(entry.ref);
+        if (!cache_ref.valid(entry.ref)) return error.InvalidImportPath;
     }
 
     const project_root = try projectRootPath(allocator, options);
@@ -1009,7 +1004,6 @@ pub fn resolveImport(
 
     const require_entry = pinned_dependency orelse return error.PackageNotResolved;
     try validateIdentity(require_entry.url);
-    try validateRef(require_entry.ref);
 
     const home_dir = try homeDirPath(allocator, options);
     defer allocator.free(home_dir);

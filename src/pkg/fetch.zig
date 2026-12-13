@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sio = @import("sio");
 
+const cache_ref = @import("cache_ref.zig");
 const audit = @import("audit.zig");
 const manifest = @import("manifest.zig");
 const mirror = @import("mirror.zig");
@@ -50,13 +51,6 @@ fn validateIdentity(identity: []const u8) FetchError!void {
     }
 }
 
-fn validateRef(ref: []const u8) FetchError!void {
-    const trimmed = trim(ref);
-    if (trimmed.len == 0) return error.InvalidUrl;
-    if (trimmed[0] == '-') return error.InvalidUrl;
-    if (std.mem.indexOfAny(u8, trimmed, " \t\r\n\x00") != null) return error.InvalidUrl;
-}
-
 fn inheritEnvIfPresent(allocator: std.mem.Allocator, env_map: *sio.EnvMap, key: []const u8) !void {
     const value = sio.getEnvVarOwned(allocator, key) catch |err| switch (err) {
         error.EnvironmentVariableNotFound => return,
@@ -78,14 +72,6 @@ fn homeDir(allocator: std.mem.Allocator) ![]u8 {
 
 fn vendorRoot(allocator: std.mem.Allocator, identity: []const u8) ![]u8 {
     return try pathJoin(allocator, &.{ "sa_vendor", identity });
-}
-
-fn globalRoot(allocator: std.mem.Allocator, home: []const u8, identity: []const u8, ref: []const u8) ![]u8 {
-    const leaf = try std.fmt.allocPrint(allocator, "{s}@{s}", .{ identity, ref });
-    errdefer allocator.free(leaf);
-    const joined = try pathJoin(allocator, &.{ home, ".sa", "pkg", leaf });
-    allocator.free(leaf);
-    return joined;
 }
 
 fn looksLikeRemote(identity: []const u8) bool {
@@ -294,6 +280,7 @@ fn runGitClone(allocator: std.mem.Allocator, identity: []const u8, ref: []const 
 }
 
 fn fetchTargetRoot(allocator: std.mem.Allocator, identity: []const u8, ref: []const u8, global: bool) ![]u8 {
+    if (!cache_ref.valid(ref)) return error.InvalidUrl;
     if (global) {
         const home = try homeDir(allocator);
         defer allocator.free(home);
@@ -306,7 +293,6 @@ fn fetchTargetRoot(allocator: std.mem.Allocator, identity: []const u8, ref: []co
 
 pub fn fetchPackage(allocator: std.mem.Allocator, identity: []const u8, ref: []const u8, options: FetchOptions) !FetchResult {
     try validateIdentity(identity);
-    try validateRef(ref);
 
     const target_root = try fetchTargetRoot(allocator, identity, ref, options.global);
     errdefer allocator.free(target_root);

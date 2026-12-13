@@ -1,4 +1,5 @@
 const std = @import("std");
+const cache_ref = @import("../cache_ref.zig");
 const Capability = @import("mergeworkspacememberset.zig").Capability;
 const MirrorRule = @import("mergeworkspacememberset.zig").MirrorRule;
 const PackageDecl = @import("mergeworkspacememberset.zig").PackageDecl;
@@ -239,6 +240,7 @@ pub fn parseRequireEntry(
     const ref_token = nextToken(line, &pos) orelse return ParseError.InvalidFormat;
     const sha_token = nextToken(line, &pos) orelse return ParseError.InvalidFormat;
     if (ref_token.len < 2 or ref_token[0] != '@') return ParseError.InvalidFormat;
+    if (!cache_ref.valid(ref_token[1..])) return ParseError.InvalidFormat;
 
     const url = try allocator.dupe(u8, url_token);
     errdefer allocator.free(url);
