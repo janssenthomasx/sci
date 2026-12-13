@@ -911,6 +911,67 @@ pub const ExitPlan = struct {
         input: []const isa.Instruction,
         decl: *const sig.FunctionSig,
     };
+
+    /// A failed *selection* obligation, never a verifier verdict. Offsets
+    /// are relative to the current declaration, including its header. A
+    /// composite domain (e.g. a loop) is anchored to its entry, not to a
+    /// guessed failing instruction inside it.
+    pub const Requirement = struct {
+        pub const Kind = enum {
+            declaration,
+            fallible_contract,
+            explicit_terminator,
+            trailing_block,
+            formal_effect,
+            direct_call,
+            calculation_contract,
+            calculation_operands,
+            result_binding,
+            scalar_contract,
+            one_param_terminal,
+            local_producer,
+            field_pair,
+            fresh_binding,
+            disjoint_move,
+            loop_invariant,
+            branch_contract,
+            split_owner,
+            split_loan,
+            successors,
+            explicit_block,
+            separate_exit,
+            predecessor,
+            joint_exit,
+        };
+        kind: Kind,
+        at: usize,
+        predecessor: ?usize = null,
+
+        fn need(kind: Kind, at: usize) Requirement {
+            return .{ .kind = kind, .at = at };
+        }
+
+        pub fn belongs(self: Requirement, body: []const isa.Instruction) bool {
+            if (self.at >= body.len) return false;
+            const via = self.predecessor orelse return self.kind != .predecessor;
+            return self.kind == .predecessor and via > 0 and via < self.at and body[via].kind == .label;
+        }
+    };
+
+    pub const Choice = union(enum) {
+        selected: ExitPlan,
+        missing: Requirement,
+
+        fn outside(kind: Requirement.Kind, at: usize) Choice {
+            return .{ .missing = Requirement.need(kind, at) };
+        }
+
+        fn incoming(head: usize, arm: Block) Choice {
+            // Recognition required the whole predecessor, including
+            // this actual terminator. Keep its label and terminator.
+            return .{ .missing = .{ .kind = .predecessor, .at = head + arm.body.len, .predecessor = head } };
+        }
+    };
     const Arm = struct {
         head: *const isa.Instruction,
         label: u32,
@@ -1947,84 +2008,97 @@ pub const ExitPlan = struct {
                 rest.* = rest.*[i + 1 ..];
                 return result;
             },
-            .join, .abnormal_exit, .success_or_early_exit => return null,
+            .join, .abnormal_exit, .success_or_early_exit => {
+                rest.* = rest.*[i..];
+                return null;
+            },
             else => {},
         };
+        rest.* = rest.*[rest.*.len..];
         return null;
     }
 
-    pub fn choose(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, input: []const isa.Instruction, default_immutable: bool) !?ExitPlan {
+    pub fn choose(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, input: []const isa.Instruction, default_immutable: bool) !Choice {
+        const outside = Choice.outside;
         if (input.len < 2 or (decl.kind != .normal and decl.kind != .exported) or decl.is_variadic or
-            decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return null;
+            decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return outside(.declaration, 0);
         const scope = Scope{ .issuer = metadata, .input = input, .decl = decl };
-        if (decl.return_fallible) return fallibleDomain(metadata, scope);
+        if (decl.return_fallible) return .{ .selected = try fallibleDomain(metadata, scope) orelse return outside(.fallible_contract, 0) };
         var rest = input[1..];
-        const entry = block(&rest) orelse return null;
+        const entry = block(&rest) orelse return outside(.explicit_terminator, @min(input.len - rest.len, input.len - 1));
         const last = &entry[entry.len - 1];
         if (last.kind == .return_) {
-            if (rest.len != 0) return null;
+            if (rest.len != 0) return outside(.trailing_block, input.len - rest.len);
             if (Receivers.formal(decl) != null or Receivers.pointerFormal(decl, .borrow) != null)
-                return directPair(metadata, scope);
-            for (entry) |item| if (item.kind == .call) return directPair(metadata, scope);
+                return .{ .selected = try directPair(metadata, scope) orelse return outside(.formal_effect, 0) };
+            for (entry, 1..) |item, at| if (item.kind == .call)
+                return .{ .selected = try directPair(metadata, scope) orelse return outside(.direct_call, at) };
             const calculation = if (entry.len >= 2 and entry[entry.len - 2].kind == .op) blk: {
                 if (decl.params.len != 0 or decl.return_ty != .i64 or decl.return_nominal != null or
-                    (decl.return_cap orelse .by_value) != .by_value) return null;
+                    (decl.return_cap orelse .by_value) != .by_value) return outside(.calculation_contract, 0);
                 const producer = &entry[entry.len - 2];
-                const exact = Calculation.capture(producer) orelse return null;
-                if (returnedSymbol(metadata, last) != producer.operands[0].reg) return null;
+                const exact = Calculation.capture(producer) orelse return outside(.calculation_operands, entry.len - 1);
+                if (returnedSymbol(metadata, last) != producer.operands[0].reg) return outside(.result_binding, entry.len);
                 break :blk exact;
             } else null;
-            if (!try directDomain(metadata, decl, entry, calculation != null, default_immutable)) return null;
-            return .{ .scope = scope, .calculation = calculation };
+            if (try directRequirement(metadata, decl, entry, calculation != null, default_immutable)) |missing|
+                return .{ .missing = missing };
+            return .{ .selected = .{ .scope = scope, .calculation = calculation } };
         }
 
         if (last.kind == .jmp) {
-            const loop = loopDomain(metadata, decl, input[1..]) orelse return null;
-            return .{ .scope = scope, .loop = loop };
+            const loop = loopDomain(metadata, decl, input[1..]) orelse return outside(.loop_invariant, entry.len);
+            return .{ .selected = .{ .scope = scope, .loop = loop } };
         }
 
         // Normalize successor order independently of lexical block order.
         // One heap token reaches exactly one explicit release on each
         // path. An exit can be shared only by two explicit predecessors.
-        if (last.kind != .br or entry.len > 3) return null;
+        if (last.kind != .br or entry.len > 3) return outside(.branch_contract, entry.len);
         const has_view = entry.len == 3;
         if (decl.params.len != 1 or decl.param_ids.len != 1 or decl.reg_ids.len != (if (has_view) @as(usize, 3) else 2) or
             decl.param_ids[0] != decl.reg_ids[0] or decl.reg_ids[0] == decl.reg_ids[1] or
-            parameter(decl.params[0]) != .scalar or IntegerBinding.width(decl.params[0].ty) == null) return null;
+            parameter(decl.params[0]) != .scalar or IntegerBinding.width(decl.params[0].ty) == null) return outside(.branch_contract, 0);
         const local: ?u32 = if (entry.len == 1) decl.reg_ids[1] else null;
-        if (local == null and !heap(&entry[0], decl.reg_ids[1])) return null;
+        if (local == null and !heap(&entry[0], decl.reg_ids[1])) return outside(.split_owner, 1);
         if (has_view) {
             const loan = entry[1].operands;
             if (entry[1].kind != .borrow or borrowAccess(loan) != .shared or
                 loan[0] != .reg or loan[0].reg != decl.reg_ids[2] or loan[1] != .reg or loan[1].reg != decl.reg_ids[1] or
-                decl.reg_ids[2] == decl.reg_ids[0] or decl.reg_ids[2] == decl.reg_ids[1]) return null;
+                decl.reg_ids[2] == decl.reg_ids[0] or decl.reg_ids[2] == decl.reg_ids[1]) return outside(.split_loan, 2);
         }
         const edge = last.operands;
         if (edge[0] != .reg or edge[0].reg != decl.param_ids[0] or edge[1] != .label or
             edge[2] != .label or edge[3] != .label or edge[1].label != edge[2].label or
-            edge[1].label == edge[3].label) return null;
-        const first = Block.read(&rest) orelse return null;
-        const second = Block.read(&rest) orelse return null;
-        if ((first.label != edge[1].label and first.label != edge[3].label) or
-            second.label != (if (first.label == edge[1].label) edge[3].label else edge[1].label)) return null;
+            edge[1].label == edge[3].label) return outside(.successors, entry.len);
+        const left = input.len - rest.len;
+        const first = Block.read(&rest) orelse return outside(.explicit_block, @min(input.len - rest.len, input.len - 1));
+        const right = input.len - rest.len;
+        const second = Block.read(&rest) orelse return outside(.explicit_block, @min(input.len - rest.len, input.len - 1));
+        if (first.label != edge[1].label and first.label != edge[3].label) return outside(.successors, left);
+        if (second.label != (if (first.label == edge[1].label) edge[3].label else edge[1].label)) return outside(.successors, right);
         var fork = Fork{ .branch = last, .successors = .{ edge[1].label, edge[3].label }, .flow = undefined };
         if (rest.len == 0) {
-            if (local != null or has_view) return null;
+            if (local != null or has_view) return outside(.separate_exit, entry.len);
             fork.flow = .{ .separate = .{
-                first.exit(metadata, decl) orelse return null, second.exit(metadata, decl) orelse return null,
+                first.exit(metadata, decl) orelse return outside(.separate_exit, left),
+                second.exit(metadata, decl) orelse return outside(.separate_exit, right),
             } };
         } else {
-            const common = Block.read(&rest) orelse return null;
-            if (rest.len != 0 or common.label == first.label or common.label == second.label) return null;
+            const join = input.len - rest.len;
+            const common = Block.read(&rest) orelse return outside(.explicit_block, @min(input.len - rest.len, input.len - 1));
+            if (rest.len != 0) return outside(.trailing_block, input.len - rest.len);
+            if (common.label == first.label or common.label == second.label) return outside(.joint_exit, join);
             fork.flow = .{ .joined = .{
                 .incoming = .{
-                    first.incoming(common.label, local) orelse return null, second.incoming(common.label, local) orelse return null,
+                    first.incoming(common.label, local) orelse return Choice.incoming(left, first),
+                    second.incoming(common.label, local) orelse return Choice.incoming(right, second),
                 },
-                .exit = common.exit(metadata, decl) orelse return null,
+                .exit = common.exit(metadata, decl) orelse return outside(.joint_exit, join),
                 .per_path = local != null,
             } };
         }
-        return .{ .scope = scope, .fork = fork };
+        return .{ .selected = .{ .scope = scope, .fork = fork } };
     }
 
     const Phase = enum { call, early, success };
@@ -2909,7 +2983,8 @@ pub const ExitCoverage = struct {
 /// slots. Keep just static producer classes, never a second liveness or
 /// ownership ledger. Only commit and the final local discharge can prove
 /// the order, loan counts, actual consumption and return value.
-fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, body: []const isa.Instruction, calculated: bool, default_immutable: bool) !bool {
+fn directRequirement(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, body: []const isa.Instruction, calculated: bool, default_immutable: bool) !?ExitPlan.Requirement {
+    const need = ExitPlan.Requirement.need;
     const last = &body[body.len - 1];
     const allocator = metadata.sigs.allocator;
     // Only one declared numeric type, with no conversions or rebinding.
@@ -2917,91 +2992,97 @@ fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSi
     var defs: std.AutoHashMapUnmanaged(u32, Producer) = .empty;
     defer defs.deinit(allocator);
     switch (decl.params.len) {
-        0 => if (!calculated and !ScalarResult.literalDomain(decl, last)) return false,
+        0 => if (!calculated and !ScalarResult.literalDomain(decl, last)) return need(.result_binding, body.len),
         1 => {
             const p = decl.params[0];
-            if (body.len == 1 or last.kind != .return_ or parameter(p) != .scalar or IntegerBinding.width(p.ty) == null or
+            if (body.len == 1) return need(.one_param_terminal, 1);
+            if (last.kind != .return_ or parameter(p) != .scalar or IntegerBinding.width(p.ty) == null or
                 decl.return_fallible or decl.return_nominal != null or (decl.return_cap orelse .by_value) != .by_value or
                 decl.return_ty != p.ty or decl.param_ids.len != 1 or decl.reg_ids.len == 0 or
-                decl.param_ids[0] != decl.reg_ids[0]) return false;
-            for (last.operands[1..]) |op| if (op != .none) return false;
+                decl.param_ids[0] != decl.reg_ids[0]) return need(.scalar_contract, 0);
+            for (last.operands[1..]) |op| if (op != .none) return need(.result_binding, body.len);
             try defs.put(allocator, decl.param_ids[0], .integer);
         },
-        else => return false,
+        else => return need(.scalar_contract, 0),
     }
     // The assignment arm copies immutable bindings. Do not select a
     // move based on the spelling alone, or carry any alias/field facts
     // into this domain. This is independent of instruction order.
-    var moves_owner = false;
-    var has_view_or_field = false;
+    var move_at: ?usize = null;
+    var access_at: ?usize = null;
+    var store_at: usize = 0;
     var pending: ?FieldShape = null;
     for (body[0 .. body.len - 1], 0..) |*item, i| {
+        const at = i + 1;
+        const missing = need(.local_producer, at);
         const ops = item.operands;
-        if (ops[0] != .reg) return false;
-        if (pending != null and item.kind != .load and !fieldTransparent(item)) return false;
+        if (ops[0] != .reg) return missing;
+        if (pending != null and item.kind != .load and !fieldTransparent(item)) return need(.field_pair, at);
         const producer: Producer = switch (rule(item.kind)) {
-            .operation => if (calculated and i + 2 == body.len) .integer else return false,
+            .operation => if (calculated and i + 2 == body.len) .integer else return missing,
             .acquire => if (ops[1] == .imm_u64 and ops[1].imm_u64 > 0 and ops[2] == .none and ops[3] == .none)
                 .{ .heap = ops[1].imm_u64 }
             else
-                return false,
+                return missing,
             .lend => blk: {
-                if (ops[1] != .reg or (defs.get(ops[1].reg) orelse return false) != .heap or borrowAccess(ops) == null)
-                    return false;
-                has_view_or_field = true;
+                if (ops[1] != .reg or (defs.get(ops[1].reg) orelse return missing) != .heap or borrowAccess(ops) == null)
+                    return missing;
+                access_at = access_at orelse at;
                 break :blk .direct_view;
             },
             .copy_or_move => blk: {
-                if (!fieldTransparent(item)) return false;
-                switch (defs.get(ops[1].reg) orelse return false) {
+                if (!fieldTransparent(item)) return missing;
+                switch (defs.get(ops[1].reg) orelse return missing) {
                     .integer => break :blk .integer,
-                    .direct_view => return false,
+                    .direct_view => return missing,
                     .heap, .relocated => {
-                        if (default_immutable) return false;
-                        moves_owner = true;
+                        if (default_immutable) return missing;
+                        move_at = move_at orelse at;
                         break :blk .relocated;
                     },
                 }
             },
             .write, .read => blk: {
-                has_view_or_field = true;
-                const field = FieldShape.decode(item) orelse return false;
-                const base = defs.get(field.root) orelse return false;
-                if (base != .heap or field.ty != decl.return_ty or !field.fits(base.heap)) return false;
+                access_at = access_at orelse at;
+                const field = FieldShape.decode(item) orelse return missing;
+                const base = defs.get(field.root) orelse return missing;
+                if (base != .heap or field.ty != decl.return_ty or !field.fits(base.heap)) return missing;
                 // Pair the same explicit field through any intervening
                 // fresh numeric definitions. The live plan checks identity.
                 if (item.kind == .store) {
-                    if (ops[2] != .text or !regs.isIdentLike(ops[2].text)) return false;
-                    const value = metadata.symbols.findId(ops[2].text) orelse return false;
-                    if ((defs.get(value) orelse return false) != .integer) return false;
+                    if (ops[2] != .text or !regs.isIdentLike(ops[2].text)) return missing;
+                    const value = metadata.symbols.findId(ops[2].text) orelse return missing;
+                    if ((defs.get(value) orelse return missing) != .integer) return missing;
                     pending = field;
+                    store_at = at;
                     continue;
                 }
-                if (!std.meta.eql(pending orelse return false, field)) return false;
+                if (!std.meta.eql(pending orelse return need(.field_pair, at), field)) return need(.field_pair, at);
                 pending = null;
                 break :blk .integer;
             },
             .end_or_release => {
-                for (ops[1..]) |op| if (op != .none) return false;
-                if ((defs.get(ops[0].reg) orelse return false) == .integer) return false;
+                for (ops[1..]) |op| if (op != .none) return missing;
+                if ((defs.get(ops[0].reg) orelse return missing) == .integer) return missing;
                 continue;
             },
-            else => return false,
+            else => return missing,
         };
         const def = try defs.getOrPut(allocator, ops[0].reg);
-        if (def.found_existing) return false;
+        if (def.found_existing) return need(.fresh_binding, at);
         def.value_ptr.* = producer;
     }
-    if (pending != null or (moves_owner and has_view_or_field)) return false;
+    if (pending != null) return need(.field_pair, store_at);
+    if (move_at != null and access_at != null) return need(.disjoint_move, @max(move_at.?, access_at.?));
     if (decl.params.len != 0 or calculated) {
         const result = switch (last.operands[0]) {
             .reg => |id| id,
-            .text => |name| metadata.symbols.findId(name) orelse return false,
-            else => return false,
+            .text => |name| metadata.symbols.findId(name) orelse return need(.result_binding, body.len),
+            else => return need(.result_binding, body.len),
         };
-        if ((defs.get(result) orelse return false) != .integer) return false;
+        if ((defs.get(result) orelse return need(.result_binding, body.len)) != .integer) return need(.result_binding, body.len);
     }
-    return true;
+    return null;
 }
 
 /// One sparse table per declaration, outside the resource/loan namespace.

@@ -100,11 +100,25 @@ const Gap = union(enum) {
     empty,
     constants,
     declaration: usize,
-    exit_plan: Site,
+    exit_plan: struct { site: Site, end: usize, requirement: effects.ExitPlan.Requirement },
     call_link: Site,
     label_owner: struct { first: usize, again: usize },
 
-    const Site = struct { ordinal: usize, start: usize };
+    const Site = struct {
+        ordinal: usize,
+        start: usize,
+
+        fn anchored(self: Site, input: []const isa.Instruction, result: *const regs.VerifyOk) bool {
+            return self.start < input.len and effects.rule(input[self.start].kind) == .function and
+                self.ordinal < result.function_sigs.len and result.function_sigs[self.ordinal].id == self.ordinal;
+        }
+
+        fn matches(self: Site, issuer: *const regs.CollectResult, result: *const regs.VerifyOk) bool {
+            const starts = issuer.function_starts.items;
+            return self.ordinal < starts.len and starts[self.ordinal] == self.start and
+                issuer.sig_index_by_name.get(result.function_sigs[self.ordinal].name) == self.ordinal;
+        }
+    };
 
     fn anchored(self: Gap, input: []const isa.Instruction, result: *const regs.VerifyOk) bool {
         if (input.len == 0) return self == .empty and result.annotated.len == 0 and result.function_sigs.len == 0;
@@ -112,8 +126,9 @@ const Gap = union(enum) {
         return switch (self) {
             .empty, .constants => false,
             .declaration => |at| at < input.len and effects.rule(input[at].kind) != .function,
-            .exit_plan, .call_link => |site| site.start < input.len and effects.rule(input[site.start].kind) == .function and
-                site.ordinal < result.function_sigs.len and result.function_sigs[site.ordinal].id == site.ordinal,
+            .call_link => |site| site.anchored(input, result),
+            .exit_plan => |gap| gap.site.anchored(input, result) and gap.site.start < gap.end and gap.end <= input.len and
+                gap.requirement.belongs(input[gap.site.start..gap.end]),
             .label_owner => |pair| pair.first < pair.again and pair.again < input.len and
                 input[pair.first].kind == .label and input[pair.again].kind == .label and
                 input[pair.first].operands[1] == .label and input[pair.again].operands[1] == .label and
@@ -126,7 +141,16 @@ const Gap = union(enum) {
             .empty => reporter.report("text_compat_empty", 0, len),
             .constants => reporter.report("text_compat_constants", 0, len),
             .declaration => |at| reporter.report("text_compat_declaration", at, len),
-            .exit_plan => |site| reporter.report("text_compat_exit_plan", site.start, len),
+            .exit_plan => |gap| {
+                // Keep the declaration event and locate the obligation
+                // recorded by that same plan constructor, without a scan.
+                const base = gap.site.start;
+                reporter.report("text_compat_exit_plan", base, len);
+                if (gap.requirement.predecessor) |head| reporter.report("text_plan_from", base + head, len);
+                switch (gap.requirement.kind) {
+                    inline else => |kind| reporter.report("text_plan_" ++ @tagName(kind), base + gap.requirement.at, len),
+                }
+            },
             .call_link => |site| reporter.report("text_compat_call_link", site.start, len),
             .label_owner => |pair| reporter.report("text_compat_label_owner", pair.again, len),
         }
@@ -258,8 +282,14 @@ pub const Selection = union(enum) {
                 return error.WrongTextDeclaration;
             if (decl.id != i or decl.kind != kind or metadata.sig_index_by_name.get(decl.name) != i)
                 return error.WrongTextDeclaration;
-            const goal = (try effects.ExitPlan.choose(metadata, decl, input[start..end], default_immutable)) orelse
-                return origin.outside(.{ .exit_plan = .{ .ordinal = i, .start = start } });
+            const goal = switch (try effects.ExitPlan.choose(metadata, decl, input[start..end], default_immutable)) {
+                .selected => |plan| plan,
+                .missing => |requirement| return origin.outside(.{ .exit_plan = .{
+                    .site = .{ .ordinal = i, .start = start },
+                    .end = end,
+                    .requirement = requirement,
+                } }),
+            };
             if (i == 0) plans = try allocator.alloc(effects.ExitPlan, decls.len);
             plans[i] = goal;
             has_loop = has_loop or goal.loop != null;
@@ -306,11 +336,12 @@ pub const Selection = union(enum) {
                 // The header's expanded line isn't an instruction
                 // index. Use the original collector's exact offsets.
                 switch (chosen.reason) {
-                    .exit_plan, .call_link => |site| {
+                    .call_link => |site| if (!site.matches(origin.issuer, result)) return error.WrongTextCompatibility,
+                    .exit_plan => |gap| {
+                        if (!gap.site.matches(origin.issuer, result)) return error.WrongTextCompatibility;
                         const starts = origin.issuer.function_starts.items;
-                        if (site.ordinal >= starts.len or starts[site.ordinal] != site.start or
-                            origin.issuer.sig_index_by_name.get(result.function_sigs[site.ordinal].name) != site.ordinal)
-                            return error.WrongTextCompatibility;
+                        const next = gap.site.ordinal + 1;
+                        if (gap.end != (if (next < starts.len) starts[next] else origin.input.len)) return error.WrongTextCompatibility;
                     },
                     .declaration, .constants, .label_owner => {},
                     .empty => return error.WrongTextCompatibility, // No walk exists for an empty module.
@@ -664,9 +695,18 @@ test "text dispatch: compatibility keeps the actual gap and only the original re
         name: []const u8 = "",
         index: usize = 0,
         count: usize = 0,
+        obligation: []const u8 = "",
+        at: usize = 0,
+        obligations: usize = 0,
         fn report(context: *anyopaque, stage: []const u8, index: usize, _: usize) void {
-            if (!std.mem.startsWith(u8, stage, "text_compat_")) return;
             const self: *@This() = @ptrCast(@alignCast(context));
+            if (std.mem.startsWith(u8, stage, "text_plan_")) {
+                self.obligation = stage;
+                self.at = index;
+                self.obligations += 1;
+                return;
+            }
+            if (!std.mem.startsWith(u8, stage, "text_compat_")) return;
             self.name = stage;
             self.index = index;
             self.count += 1;
@@ -674,10 +714,22 @@ test "text dispatch: compatibility keeps the actual gap and only the original re
     };
     const Case = struct { source: []const u8, reason: Gap, event: []const u8, at: usize };
     const second = Gap.Site{ .ordinal = 1, .start = 3 };
+    const variable = "@export preview(weight: u64) -> u64:\n    total = add weight, weight\n    return total\n\n";
     for ([_]Case{
         .{ .source = "", .reason = .empty, .event = "text_compat_empty", .at = 0 },
         .{ .source = "@const HELLO = utf8:\"hello\"\n" ++ sumSibling, .reason = .constants, .event = "text_compat_constants", .at = 0 },
-        .{ .source = sumSibling ++ plainSibling, .reason = .{ .exit_plan = second }, .event = "text_compat_exit_plan", .at = 3 },
+        // Both siblings are legal. Their order determines the first
+        // unmet obligation; neither can result in a strict permit.
+        .{ .source = sumSibling ++ plainSibling ++ variable, .reason = .{ .exit_plan = .{
+            .site = second,
+            .end = 5,
+            .requirement = .{ .kind = .one_param_terminal, .at = 1 },
+        } }, .event = "text_compat_exit_plan", .at = 3 },
+        .{ .source = sumSibling ++ variable ++ plainSibling, .reason = .{ .exit_plan = .{
+            .site = second,
+            .end = 6,
+            .requirement = .{ .kind = .calculation_contract, .at = 0 },
+        } }, .event = "text_compat_exit_plan", .at = 3 },
         .{ .source = sumSibling ++ DirectExamples.receive, .reason = .{ .call_link = second }, .event = "text_compat_call_link", .at = 3 },
     }) |case| {
         var flat = try @import("../flattener.zig").flatten(a, case.source);
@@ -695,6 +747,11 @@ test "text dispatch: compatibility keeps the actual gap and only the original re
         defer out.checked.deinit(a);
         try std.testing.expect(out.admission == .compatibility and std.meta.eql(case.reason, out.admission.compatibility.reason));
         try std.testing.expect(seen.count == 1 and seen.index == case.at and std.mem.eql(u8, seen.name, case.event));
+        if (case.reason == .exit_plan) {
+            const terminal = case.reason.exit_plan.requirement.kind == .one_param_terminal;
+            try std.testing.expect(seen.obligations == 1 and seen.at == (if (terminal) @as(usize, 4) else 3));
+            try std.testing.expectEqualStrings(if (terminal) "text_plan_one_param_terminal" else "text_plan_calculation_contract", seen.obligation);
+        } else try std.testing.expectEqual(@as(usize, 0), seen.obligations);
         try out.admission.require(flat.instructions, &out.checked);
         try std.testing.expectError(error.MissingStrictTextPermit, out.admission.requireStrict(flat.instructions, &out.checked));
         if (flat.instructions.len == 0) continue;
@@ -746,6 +803,29 @@ test "text dispatch: compatibility classifies abstract labels and requires the s
     try std.testing.expect(try Selection.labelGap(a, locations[0..2]) == null);
     const gap = (try Selection.labelGap(a, &locations)).?;
     try std.testing.expect(gap.label_owner.first == 1 and gap.label_owner.again == 3);
+}
+
+test "text dispatch: compatibility confines offsets and predecessor evidence to one plan" {
+    const Require = effects.ExitPlan.Requirement;
+    // Only positions and tags, never submitted to a parser or a backend.
+    const tags = [_]isa.Instruction{
+        isa.makeInstruction(.func_decl, 1, 1, null, ""),
+        isa.makeInstruction(.label, 2, 1, null, ""),
+        isa.makeInstruction(.jmp, 3, 1, null, ""),
+    };
+    var need = Require{ .kind = .predecessor, .predecessor = 1, .at = 2 };
+    try std.testing.expect(need.belongs(&tags));
+    try std.testing.expect(!need.belongs(tags[0..2]));
+    need.predecessor = 0;
+    try std.testing.expect(!need.belongs(&tags));
+    need.predecessor = 2;
+    try std.testing.expect(!need.belongs(&tags));
+    need.predecessor = null;
+    try std.testing.expect(!need.belongs(&tags));
+    need.kind = .loop_invariant;
+    try std.testing.expect(need.belongs(&tags));
+    need.predecessor = 1;
+    try std.testing.expect(!need.belongs(&tags));
 }
 
 test "text dispatch: a native strict permit belongs to three live slices of one verification" {
