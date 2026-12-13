@@ -75,7 +75,7 @@ pub fn lowerInstruction(allocator: std.mem.Allocator, state: *BuildState, body_i
     return lowerForInput(allocator, state, body_item, false);
 }
 
-fn lowerForInput(allocator: std.mem.Allocator, state: *BuildState, body_item: referee.AnnotatedInstruction, text_extensions: bool) !?CInstruction {
+fn lowerForInput(allocator: std.mem.Allocator, state: *BuildState, body_item: referee.AnnotatedInstruction, native_text_casts: bool) !?CInstruction {
     const base = body_item.base;
     const none = COperand{ .kind = .none, .reg = 0, .i64_value = 0, .u64_value = 0, .f64_value = 0, .ty = .void, .name = null };
     const default_ordering: CAtomicOrdering = .seq_cst;
@@ -105,11 +105,13 @@ fn lowerForInput(allocator: std.mem.Allocator, state: *BuildState, body_item: re
         .op => blk: {
             const opcode = base.op_kind orelse return error.InvalidOperand;
             if (inst.isTypeConversionOpKind(opcode)) {
-                // For a typed register the spelling of the extension, not
-                // the signedness of its declaration, determines the high bits.
-                const op = if (text_extensions and base.operands[1] == .reg) switch (opcode) {
+                // Explicit text conversions interpret the source bits by
+                // opcode, independently of the register declaration.
+                const op = if (native_text_casts and base.operands[1] == .reg) switch (opcode) {
                     .zext => COp.text_zext,
                     .sext => COp.text_sext,
+                    .sitofp => COp.text_sitofp,
+                    .uitofp => COp.text_uitofp,
                     else => conversionOp(opcode),
                 } else conversionOp(opcode);
                 break :blk .{ .op = op, .dst = try state.regSlot(base.operands[0].reg), .operand0 = try state.operand(base.operands[1]), .operand1 = none, .operand2 = none, .ty = try opConversionTy(base), .binary_op = .add, .label = null, .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = true, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32) };
@@ -300,7 +302,7 @@ pub fn emitJobBackingAllocator(parent_allocator: std.mem.Allocator, worker_count
 
 pub fn emitWorker(comptime VerifiedType: type, context_ptr: *anyopaque) void {
     const context: *ParallelEmitContext(VerifiedType) = @ptrCast(@alignCast(context_ptr));
-    const text_extensions = std.mem.endsWith(u8, context.source_path, ".sa") and
+    const native_text_casts = std.mem.endsWith(u8, context.source_path, ".sa") and
         !context.options.wasm_compat and context.options.target_triple == null;
     while (true) {
         const task_idx = context.next_task.fetchAdd(1, .monotonic);
@@ -368,7 +370,7 @@ pub fn emitWorker(comptime VerifiedType: type, context_ptr: *anyopaque) void {
             const body = context.verified.annotated[task.start_idx + 1 .. task.end_idx];
             var state = BuildState.init(a, &context.verified.symbols, fsig, functionUsesGlobalRegIds(fsig, body), context.verified.function_sigs, context.function_sig_index, context.shared_tables, context.anon_string_names);
             for (body, task.start_idx + 1..) |body_item, annotated_idx| {
-                if (lowerForInput(a, &state, body_item, text_extensions) catch |err| {
+                if (lowerForInput(a, &state, body_item, native_text_casts) catch |err| {
                     job.err = err;
                     return;
                 }) |ci| {
