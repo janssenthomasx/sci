@@ -29,6 +29,7 @@ const clearInteriorOffsetMeta = @import("snapshot_merge_state_in_scope.zig").cle
 const collectConstVtables = @import("const_trap.zig").collectConstVtables;
 const constTrap = @import("const_trap.zig").constTrap;
 const consumeInteriorValue = @import("snapshot_merge_state_in_scope.zig").consumeInteriorValue;
+const detachInteriorChild = @import("snapshot_merge_state_in_scope.zig").detachInteriorChild;
 const finalizeFunctionScope = @import("sax_trap_report.zig").finalizeFunctionScope;
 const freeSigs = @import("clear_borrow_ctx.zig").freeSigs;
 const hasActiveBorrowRefs = @import("const_trap.zig").hasActiveBorrowRefs;
@@ -667,6 +668,51 @@ pub fn consumeReturnValue(vb: *VerifyBodyCtx, item: inst.Instruction, name: []co
     return applySourceDisposition(vb, item, name, id, action);
 }
 
+const ReleaseRoute = enum { end_view, read_only, checked_raw, checked_value };
+
+// R4: ending a view follows its origin, not the ownership rules of
+// the value it points at. Test this first: FFI borrows share the raw
+// flag. A plain non-owner stays live so loop joins see no new state.
+fn releaseRoute(mask: u16, flags: u8) ReleaseRoute {
+    if (mask & maskOf(.borrow_view) != 0) return .end_view;
+    if (mask == maskOf(.active) and flags & (regFlagRawPointer | regFlagEphemeralScalar) != 0) return .read_only;
+    if (flags & regFlagRawPointer != 0) return .checked_raw;
+    return .checked_value;
+}
+
+/// Release has its own permission checks, not the move policy. Only
+/// the final state transition is shared with move and return.
+pub fn releaseSourceValue(vb: *VerifyBodyCtx, item: inst.Instruction, name: []const u8, id: u32) ?VerifyBodyResult {
+    const text = vb.current_function_text;
+    const wrapper = vb.current_is_ffi_wrapper;
+    const route = releaseRoute(vb.state[id], vb.flags[id]);
+    switch (route) {
+        .end_view => return applySourceDisposition(vb, item, name, id, .end_view),
+        .read_only => return readCheck(item, text, wrapper, name, id, vb.state, vb.flags),
+        .checked_raw, .checked_value => {},
+    }
+    if (isConstData(vb.flags, id)) {
+        return constTrap(item, text, wrapper, name, vb.state[id], "immutable registers cannot be released");
+    }
+    if (hasActiveBorrowRefs(vb.locks, id)) {
+        return applySourceDisposition(vb, item, name, id, .borrowed_owner);
+    }
+    if (isStackAllocated(vb.flags, vb.origins, vb.state, id)) {
+        return trapReport(.stack_escape, item, text, wrapper, name, maskOf(.active), vb.state[id], "stack allocation cannot be released explicitly", null);
+    }
+    if (readCheck(item, text, wrapper, name, id, vb.state, vb.flags)) |tr| return tr;
+    if (route == .checked_raw and hasInteriorTree(vb.state, vb.interior_first_child, id)) {
+        // DEF-D4b: a temporary raw address does not own its derived
+        // pointers. Unlink the base and its children without retiring
+        // those children; only the base changes state.
+        detachInteriorChild(vb.state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, id);
+        clearInteriorNode(vb.state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, id);
+        vb.state[id] = maskOf(.consumed);
+        return null;
+    }
+    return applySourceDisposition(vb, item, name, id, .consume);
+}
+
 fn applySourceDisposition(vb: *VerifyBodyCtx, item: inst.Instruction, name: []const u8, id: u32, action: SourceDisposition) ?VerifyBodyResult {
     const state = vb.state;
     const flags = vb.flags;
@@ -685,6 +731,21 @@ fn applySourceDisposition(vb: *VerifyBodyCtx, item: inst.Instruction, name: []co
         },
     }
     return null;
+}
+
+test "text release: classify the view before flags and only skip plain non-owners" {
+    const expect = std.testing.expect;
+    const active = maskOf(.active);
+    const view = active | maskOf(.borrow_view);
+    try expect(releaseRoute(view, 0) == .end_view);
+    try expect(releaseRoute(view | maskOf(.ffi_borrow), regFlagRawPointer) == .end_view);
+    try expect(releaseRoute(active, regFlagRawPointer) == .read_only);
+    try expect(releaseRoute(active, regFlagEphemeralScalar) == .read_only);
+    try expect(releaseRoute(active | maskOf(.interior_ptr), regFlagRawPointer) == .checked_raw);
+    try expect(releaseRoute(active | maskOf(.interior_ptr), 0) == .checked_value);
+    try expect(releaseRoute(active | maskOf(.immutable), 0) == .checked_value);
+    try expect(releaseRoute(maskOf(.locked_read), regFlagEphemeralScalar) == .checked_value);
+    try expect(releaseRoute(active, 0) == .checked_value);
 }
 
 test "text return: explicit owned results check constant data in either encoding" {

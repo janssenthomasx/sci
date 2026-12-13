@@ -112,3 +112,57 @@ test "text return: a name and its localized slot have the same legal ownership r
         }
     }
 }
+
+test "text release: ending local views, retiring owners and leaving scalars alone" {
+    const std = @import("std");
+    const a = std.testing.allocator;
+    const source =
+        \\@export read_parcel(weight: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    store parcel+0, weight as u64
+        \\    label = &parcel
+        \\    measured = load label+0 as u64
+        \\    !label
+        \\    !measured
+        \\    !parcel
+        \\    return weight
+        \\
+        \\@export read_catalog(&catalog: ptr) -> u64:
+        \\    ticket = &catalog
+        \\    amount = load ticket+0 as u64
+        \\    !ticket
+        \\    return amount
+    ;
+    const maskOf = @import("verifier/reg_state_change.zig").maskOf;
+    const active = maskOf(.active);
+    const view = active | maskOf(.borrow_view);
+    const expected = [_][]const RegStateChange{
+        &.{
+            .{ .reg = 1, .before = maskOf(.locked_read), .after = active },
+            .{ .reg = 2, .before = view, .after = 0 },
+        },
+        &.{},
+        &.{.{ .reg = 1, .before = active, .after = maskOf(.consumed) }},
+        // The catalog is a caller's borrow. Only its local view ends.
+        &.{.{ .reg = 1, .before = view, .after = 0 }},
+    };
+    for ([_]usize{ 1, 2 }) |jobs| {
+        var flat = try @import("flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        const result = try @import("verifier/free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+        var owned = switch (result) {
+            .ok => |ok| ok,
+            .trap => return error.TestUnexpectedResult,
+        };
+        defer owned.deinit(a);
+        var seen: usize = 0;
+        for (owned.annotated) |item| {
+            if (item.base.kind != .release) continue;
+            try std.testing.expect(seen < expected.len);
+            const changes: []const RegStateChange = item.delta.changes;
+            try std.testing.expectEqualDeep(expected[seen], changes);
+            seen += 1;
+        }
+        try std.testing.expectEqual(expected.len, seen);
+    }
+}
