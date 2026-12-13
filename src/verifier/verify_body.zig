@@ -218,14 +218,7 @@ pub fn verifyBody(
 
     const current_is_bodyless_extern = vb.current_sig != null and vb.current_sig.?.kind == .external and !vb.body_seen;
     if (check_exit_leaks and !vb.fatal_terminated and !current_is_bodyless_extern) {
-        if (checkExitLeaks(&vb, instructions[instructions.len - 1])) |trap_result| {
-            if (vb.deferred_exit_leak == null) {
-                vb.deferred_exit_leak = switch (trap_result) {
-                    .trap => |report| report,
-                    .ok => null,
-                };
-            }
-        }
+        rememberExitLeak(&vb, instructions[instructions.len - 1]);
     }
 
     // TRAP-PRECEDENCE: no other trap fired anywhere in the stream, so
@@ -443,6 +436,34 @@ fn markTrailingSuccessors(
     }
 }
 
+// An exit diagnostic is deferred until all other instructions have been
+// checked. Retain the first such diagnostic in stream order.
+fn rememberExitLeak(vb: *VerifyBodyCtx, location: inst.Instruction) void {
+    if (vb.deferred_exit_leak != null) return;
+    const result = checkExitLeaks(vb, location) orelse return;
+    vb.deferred_exit_leak = switch (result) {
+        .trap => |report| report,
+        .ok => null,
+    };
+}
+
+fn returnBeforeBlock(text: bool, kind: ?sig.FunctionKind, wrapper: bool, next: ?inst.InstKind) bool {
+    // A following declaration and end of stream already scan this state.
+    // A label, in contrast, will restore a different predecessor's state.
+    return text and kind == .normal and !wrapper and next == .label;
+}
+
+test "text try: collect ordinary return state before a new block, not twice at the boundary" {
+    const expect = std.testing.expect;
+    try expect(returnBeforeBlock(true, .normal, false, .label));
+    try expect(!returnBeforeBlock(true, .normal, false, .func_decl));
+    try expect(!returnBeforeBlock(true, .normal, false, null));
+    try expect(!returnBeforeBlock(false, .normal, false, .label));
+    try expect(!returnBeforeBlock(true, .external, false, .label));
+    try expect(!returnBeforeBlock(true, .normal, true, .label));
+    try expect(!returnBeforeBlock(true, null, false, .label));
+}
+
 fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usize) !?VerifyBodyResult {
     var item = raw_item;
     const classified = vb.classified_lines[inst_idx];
@@ -468,18 +489,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
         // is the previous function's terminator (the instruction
         // just before this declaration).
         if (vb.check_exit_leaks and vb.body_seen and vb.terminated and !vb.fatal_terminated) {
-            if (checkExitLeaks(vb, vb.instructions[inst_idx - 1])) |trap_result| {
-                // TRAP-PRECEDENCE: defer, do not return yet (see
-                // deferred_exit_leak above). The first exit leak in
-                // stream order is kept; any trap raised by a later
-                // instruction returns immediately and wins.
-                if (vb.deferred_exit_leak == null) {
-                    vb.deferred_exit_leak = switch (trap_result) {
-                        .trap => |report| report,
-                        .ok => null,
-                    };
-                }
-            }
+            rememberExitLeak(vb, vb.instructions[inst_idx - 1]);
         }
 
         vb.current_function_text = item.raw_text;
@@ -796,6 +806,14 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, raw_item: inst.Instruction, inst_idx: usiz
         },
         .return_ => {
             if (try armReturn(vb, item, classified)) |r| return r;
+            // The result has now been handed off. Scan any remaining
+            // obligations while this return's own registers are still live.
+            if (vb.check_exit_leaks and returnBeforeBlock(
+                vb.metadata.text_borrow_params,
+                if (vb.current_sig) |*decl| decl.kind else null,
+                vb.current_is_ffi_wrapper,
+                if (inst_idx + 1 < vb.instructions.len) vb.instructions[inst_idx + 1].kind else null,
+            )) rememberExitLeak(vb, item);
         },
         .va_start => {
             if (try armVaStart(vb, item, classified)) |r| return r;
