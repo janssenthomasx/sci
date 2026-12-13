@@ -69,7 +69,7 @@ pub const Blocks = struct {
                 .acquire, .move, .release, .lend, .end => return,
                 .handoff => return invalidate(vb),
             },
-            .no_resource, .scalar_call, .scalar_unwrap => return,
+            .no_resource, .returned_input, .scalar_call, .scalar_unwrap => return,
             .boundary => return invalidate(vb),
             .needs => |why| switch (why) {
                 .jump => {},

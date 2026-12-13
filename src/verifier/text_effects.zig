@@ -247,7 +247,7 @@ pub fn localOwner(state: *const ledger.Ledger, decl: *const sig.FunctionSig, own
 /// declaration ID and sole formal symbol match a checked body. Never infer
 /// a receiving capability from the spelling, a prefix or a return type.
 pub const Receivers = struct {
-    pub const Proof = union(enum) { owned: ledger.Formal, scalar: ledger.Formal };
+    pub const Proof = union(enum) { owned: ledger.Formal, returns_input: ledger.Formal, scalar: ledger.Formal };
     entries: std.StringHashMapUnmanaged(?Proof) = .empty,
 
     pub fn request(self: *Receivers, allocator: std.mem.Allocator, name: []const u8) !void {
@@ -301,19 +301,35 @@ pub const Receivers = struct {
 
     /// Given an already successful typed body, require one confirmed
     /// disposition of the original formal, not a later reuse of slot 0.
-    pub fn settled(decl: *const sig.FunctionSig, body: []const regs.AnnotatedInstruction) bool {
+    pub fn ownedProof(decl: *const sig.FunctionSig, target: ledger.Formal, body: []const regs.AnnotatedInstruction) ?Proof {
+        if (!std.meta.eql(target, formal(decl) orelse return null)) return null;
         var done = false;
         for (body) |step| for (step.delta.changes) |delta| {
             if (delta.reg != 0) continue;
-            if (done or delta.before != maskOf(.active) or delta.after != maskOf(.consumed)) return false;
+            if (done or delta.before != maskOf(.active) or delta.after != maskOf(.consumed)) return null;
             switch (rule(step.base.kind)) {
                 .end_or_release => {},
-                .normal_exit => if (decl.return_cap != .move or decl.return_ty != .ptr or decl.return_nominal != null) return false,
-                else => return false,
+                .normal_exit => if (decl.return_cap != .move or decl.return_ty != .ptr or decl.return_nominal != null) return null,
+                else => return null,
             }
             done = true;
         };
-        return done;
+        if (!done) return null;
+
+        // Only a complete, typed identity body proves the result is this
+        // formal. There is no intervening instruction to form another alias,
+        // no other input, and exactly one change to the resolved formal.
+        if (body.len == 2 and body[0].base.kind == .func_decl and body[0].delta.changes.len == 0 and
+            body[1].base.kind == .return_ and body[1].delta.changes.len == 1)
+        {
+            const same = switch (body[1].base.operands[0]) {
+                .reg => |slot| slot == 0,
+                .text => |name| std.mem.eql(u8, decl.params[0].name, name),
+                else => false,
+            };
+            if (same) return .{ .returns_input = target };
+        }
+        return .{ .owned = target };
     }
 };
 
@@ -350,13 +366,54 @@ pub const ArgumentSite = struct {
     scope: u32,
     from: ledger.Ref,
     target: ledger.Formal,
+    returned_by: ?struct { formal: ledger.Formal, destination: u32 } = null,
 
     pub fn capture(state: *const ledger.Ledger, caller: *const sig.FunctionSig, owner: regs.LabelStateChange, receivers: *const Receivers, callee: *const sig.FunctionSig, dest: ?u32) ?ArgumentSite {
         if (caller.id == callee.id or dest == owner.reg) return null;
         const checked = (receivers.entries.get(callee.name) orelse return null) orelse return null;
-        if (checked != .owned or !std.meta.eql(checked.owned, Receivers.formal(callee) orelse return null)) return null;
+        const target = Receivers.formal(callee) orelse return null;
+        const proof = switch (checked) {
+            .owned, .returns_input => |f| f,
+            .scalar => return null,
+        };
+        if (!std.meta.eql(proof, target)) return null;
         const ref = localOwner(state, caller, owner) orelse return null;
-        return .{ .scope = caller.id, .from = ref, .target = checked.owned };
+        const identity = checked == .returns_input and !state.incomplete and
+            dest != null and dest.? >= caller.params.len and dest.? < caller.reg_ids.len and
+            owner.state == maskOf(.active) and !state.receivedAt(owner.reg) and
+            callee.return_cap == .move and callee.return_ty == .ptr and callee.return_nominal == null;
+        return .{
+            .scope = caller.id,
+            .from = ref,
+            .target = target,
+            .returned_by = if (identity) .{ .formal = proof, .destination = dest.? } else null,
+        };
+    }
+};
+
+/// One resolved call only. Until the typed result agrees, the original
+/// resource still has its one duty. Commit the handoff and direct return
+/// together as a move, not a settled argument plus a fresh acquisition.
+pub const ReturnedInput = struct {
+    site: ArgumentSite,
+    root: ledger.ResourceId,
+    to: u32,
+
+    fn confirm(self: ReturnedInput, scope: ?u32, state: *ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
+        const source = self.site.from.place;
+        const target = self.site.returned_by orelse return error.MissingProof;
+        if (scope != self.site.scope or !std.meta.eql(self.site.target, target.formal)) return error.MissingProof;
+        if (target.destination != self.to) return error.MissingDestination;
+        if (state.incomplete or state.localHeap(source) != self.root or state.receivedAt(source)) return error.StaleBinding;
+        if (self.to == source or self.to >= after.len or state.current(self.to) != null) return error.MissingDestination;
+        try LocalPlan.expectConsumed(after, source);
+        if (after[self.to] != maskOf(.active) or changes.len != 2) return error.UnexpectedChange;
+        // diffState is sorted by local slot, not by argument order.
+        const a = changes[@intFromBool(source > self.to)];
+        const b = changes[@intFromBool(source < self.to)];
+        if (a.reg != source or a.before != maskOf(.active) or a.after != after[source] or
+            b.reg != self.to or b.before != 0 or b.after != after[self.to]) return error.UnexpectedChange;
+        _ = try state.apply(.{ .move = .{ .from = self.site.from, .to = self.to } });
     }
 };
 
@@ -456,6 +513,7 @@ pub const LocalEvidence = struct {
 pub const LocalPlan = union(enum) {
     no_resource,
     action: ledger.Action,
+    returned_input: ReturnedInput,
     scalar_call: ScalarPair,
     scalar_unwrap: ScalarPair,
     // Not projected here. Preserve the reason; this is not a no-op.
@@ -471,12 +529,43 @@ pub const LocalPlan = union(enum) {
         if (at >= after.len or after[at] != maskOf(.consumed)) return error.MissingConsumption;
     }
 
+    fn checkArgument(evidence: LocalEvidence, from: ledger.Ref, target: ledger.Formal) !void {
+        const argument = evidence.argument orelse return error.MissingProof;
+        if (argument.scope != evidence.scope) return error.MissingScope;
+        if (!argument.from.same(from)) return error.StaleBinding;
+        if (!std.meta.eql(target, argument.target)) return error.MissingDestination;
+    }
+
+    /// Called after the typed argument consumption but before assigning
+    /// the destination. Unknown results keep only the existing handoff.
+    pub fn commitArgument(self: LocalPlan, evidence: LocalEvidence, state: *ledger.Ledger, after: []const u16, dest: ?regs.LabelStateChange) !?ReturnedInput {
+        if (self != .action or self.action != .handoff) return error.MissingProof;
+        const op = self.action.handoff;
+        const recipient = op.recipient orelse return error.MissingProof;
+        if (recipient != .callee) return error.MissingProof;
+        const argument = evidence.argument orelse return error.MissingProof;
+        if (dest) |d| {
+            if (argument.returned_by != null and d.reg != op.from.place and d.state == 0 and
+                d.flags == 0 and d.origins == null and d.locks == 0 and d.interior_parent == null and
+                d.interior_root == null and d.interior_first_child == null and state.current(d.reg) == null)
+            {
+                try checkArgument(evidence, op.from, recipient.callee);
+                try expectConsumed(after, op.from.place);
+                const root = state.localHeap(op.from.place) orelse return error.MissingProof;
+                return .{ .site = argument, .root = root, .to = d.reg };
+            }
+        }
+        try self.commit(evidence, state, after, &.{});
+        return null;
+    }
+
     /// Commit a local transition only if the completed, typed register
     /// update agrees at both ends. On disagreement there is no annotation,
     /// ledger fallback, or continuation to another instruction.
     pub fn commit(self: LocalPlan, evidence: LocalEvidence, state: *ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
         switch (self) {
             .no_resource => if (changes.len != 0) return error.UnexpectedChange,
+            .returned_input => |input| try input.confirm(evidence.scope, state, after, changes),
             .scalar_call => |pair| try pair.confirm(false, evidence.scope, state, after, changes),
             .scalar_unwrap => |pair| try pair.confirm(true, evidence.scope, state, after, changes),
             .action => |a| {
@@ -510,12 +599,7 @@ pub const LocalPlan = union(enum) {
                                 if (dest >= after.len or after[dest] != (maskOf(.active) | maskOf(.owns_children)))
                                     return error.MissingDestination;
                             },
-                            .callee => |target| {
-                                const argument = evidence.argument orelse return error.MissingProof;
-                                if (argument.scope != evidence.scope) return error.MissingScope;
-                                if (!argument.from.same(op.from)) return error.StaleBinding;
-                                if (!std.meta.eql(target, argument.target)) return error.MissingDestination;
-                            },
+                            .callee => |target| try checkArgument(evidence, op.from, target),
                         }
                         try expectConsumed(after, op.from.place);
                     },
@@ -1018,6 +1102,40 @@ test "text dispatch: a requested single formal is not a receiver proof" {
     different.argument.?.target.symbol = 7;
     try testing.expectError(error.MissingDestination, step.commit(different, &state, &after, &.{}));
     try testing.expectEqual(resource, state.localHeap(1).?);
+    // A receiver proof alone is still a one-way handoff, even with
+    // a fresh result and identical parameter and return types.
+    try testing.expect(site_proof.returned_by == null);
+    var tracked = try state.fork();
+    defer tracked.deinit();
+    const fresh = regs.LabelStateChange{ .reg = 2, .state = 0, .flags = 0, .locks = 0 };
+    receivers.entries.getPtr(target.name).?.* = .{ .returns_input = checked };
+    const paired = ArgumentSite.capture(&tracked, &caller, owner, &receivers, &target, 2).?;
+    const event = LocalEvidence{ .scope = caller.id, .argument = paired };
+    const checked_step = try planLocal(&tracked, &direct, &masks, &flags, event);
+    const input = (try checked_step.commitArgument(event, &tracked, &after, fresh)).?;
+    const transition = LocalPlan{ .returned_input = input };
+    const changed = [_]regs.RegStateChange{
+        .{ .reg = 1, .before = active, .after = maskOf(.consumed) },
+        .{ .reg = 2, .before = 0, .after = active },
+    };
+    const completed = [_]u16{ 0, maskOf(.consumed), active };
+    var wrong = transition;
+    wrong.returned_input.site.target.symbol += 1;
+    try testing.expectError(error.MissingProof, wrong.commit(event, &tracked, &completed, &changed));
+    wrong = transition;
+    wrong.returned_input.to = 0;
+    try testing.expectError(error.MissingDestination, wrong.commit(event, &tracked, &completed, &changed));
+    try testing.expectError(error.UnexpectedChange, transition.commit(event, &tracked, &completed, changed[0..1]));
+    try testing.expectEqual(resource, tracked.localHeap(1).?);
+    try testing.expect(tracked.current(2) == null);
+    try transition.commit(event, &tracked, &completed, &changed);
+    try testing.expectEqual(resource, tracked.localHeap(2).?);
+    try testing.expectEqual(1, tracked.outstanding());
+    try testing.expect(tracked.current(1) == null);
+    try testing.expectError(error.StaleBinding, transition.commit(event, &tracked, &completed, &changed));
+    _ = try tracked.apply(.{ .release = tracked.current(2).?.ref });
+    try tracked.checkExit();
+
     try step.commit(ev, &state, &after, &.{});
     try testing.expectEqualDeep(checked, state.resources.get(resource).?.duty.handed.callee);
     try testing.expect(state.current(2) == null);

@@ -844,8 +844,10 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         },
         .call, .call_indirect, .panic, .panic_msg => {
             const next = if (plan != null and inst_idx + 1 < vb.instructions.len) &vb.instructions[inst_idx + 1] else null;
-            if (try armCall(vb, item, classified, next, &joins.next_question)) |r| return r;
+            var returned: ?text_effects.ReturnedInput = null;
+            if (try armCall(vb, item, classified, next, &joins.next_question, &returned)) |r| return r;
             if (joins.next_question) |pair| plan = .{ .scalar_call = pair };
+            if (returned) |direct| plan = .{ .returned_input = direct };
         },
         .try_, .early_return => {
             if (try armTry(vb, item, classified, question)) |r| return r;

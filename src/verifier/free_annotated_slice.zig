@@ -543,17 +543,14 @@ fn checkReceivers(
             proof.* = null; // Ambiguous declarations cannot certify a target.
             continue;
         }
-        const target: Receivers.Proof = if (Receivers.formal(decl)) |f|
-            .{ .owned = f }
-        else if (Receivers.scalar(decl)) |f|
-            .{ .scalar = f }
-        else
-            continue;
+        const owner = Receivers.formal(decl);
+        const scalar = if (owner == null) Receivers.scalar(decl) else null;
+        if (owner == null and scalar == null) continue;
         if (i != decl.id or i >= starts.len) continue;
         const start = starts[i];
         const end = if (i + 1 < starts.len) starts[i + 1] else instructions.len;
         const body = instructions[start..end];
-        if (target == .scalar and body.len != 2) continue;
+        if (scalar != null and body.len != 2) continue;
         if (!Receivers.leaf(body)) continue;
         const result = try verifyBody(allocator, body, classified[start..end], const_decls, metadata, i, true, options.package_grants, null, options.default_immutable);
         switch (result) {
@@ -561,11 +558,11 @@ fn checkReceivers(
             .ok => |checked| {
                 defer freeAnnotatedSlice(allocator, checked.annotated);
                 if (checked.annotated.len != body.len) continue;
-                const established = switch (target) {
-                    .owned => Receivers.settled(decl, checked.annotated),
-                    .scalar => Receivers.scalarResult(checked.annotated),
-                };
-                if (established) proof.* = target;
+                if (owner) |target| {
+                    proof.* = Receivers.ownedProof(decl, target, checked.annotated);
+                } else if (Receivers.scalarResult(checked.annotated)) {
+                    proof.* = .{ .scalar = scalar.? };
+                }
             },
         }
     }

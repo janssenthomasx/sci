@@ -67,7 +67,7 @@ fn scalarPair(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed: *
     return effects.ScalarPair.capture(&vb.current_sig.?, input, receivers, resolved orelse return null, source, payload);
 }
 
-pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, next: ?*const inst.Instruction, checked: *?effects.ScalarPair) !?VerifyBodyResult {
+pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, next: ?*const inst.Instruction, checked: *?effects.ScalarPair, returned: *?effects.ReturnedInput) !?VerifyBodyResult {
     _ = classified;
     var parsed = parseInstructionCallForLocalizedVerifier(vb.allocator, &vb.metadata.symbols, if (vb.current_scope) |*scope| scope else null, item) catch {
         return trapReport(.forbidden_syntax, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "invalid call syntax", null);
@@ -184,12 +184,17 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
                             else
                                 null;
                             if (consumeSourceValue(vb, item, arg.text, arg_id, .argument)) |tr| return tr;
-                            // Confirm the argument only, before any result slot
-                            // is filled. No identity crosses the call boundary.
+                            // A proved direct return waits for its destination
+                            // check; otherwise confirm only the argument here.
                             if (plan) |step| {
-                                if (step != .action or step.action != .handoff)
-                                    return trapReport(.forbidden_syntax, item, vb.current_function_text, false, arg.text, null, null, "missing call ownership transition", null);
-                                step.commit(evidence, &vb.local_owners, vb.state, &.{}) catch |err| {
+                                const fresh = if (destination) |id|
+                                    if (id >= vb.current_sig.?.params.len and id < vb.current_sig.?.reg_ids.len)
+                                        @import("clear_borrow_ctx.zig").liveBinding(vb, id)
+                                    else
+                                        null
+                                else
+                                    null;
+                                returned.* = step.commitArgument(evidence, &vb.local_owners, vb.state, fresh) catch |err| {
                                     if (err == error.OutOfMemory) return err;
                                     return trapReport(.forbidden_syntax, item, vb.current_function_text, false, arg.text, null, null, "call ownership transfer lacks matching evidence", null);
                                 };
@@ -465,6 +470,40 @@ test "text dispatch: an independently checked receiver gets exactly one local ar
                 },
                 .trap => return error.TestUnexpectedResult,
             }
+        }
+    }
+}
+
+test "text dispatch: a checked direct return preserves the actual and another independent duty" {
+    const a = std.testing.allocator;
+    const keep =
+        \\@keep(^book: ptr) -> ^ptr:
+        \\    return book
+    ;
+    const quote =
+        \\@export route_by_receipt(weight: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    book = alloc 8
+        \\    ticket = call @keep(^book)
+        \\    !ticket
+        \\    !parcel
+        \\    return weight
+    ;
+    for ([_][]const u8{ keep ++ "\n\n" ++ quote, quote ++ "\n\n" ++ keep }) |source| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            counted_arguments.store(0, .monotonic);
+            counted_values.store(0, .monotonic);
+            const result = try @import("free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, true);
+            var owned = switch (result) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer owned.deinit(a);
+            try std.testing.expectEqual(1, counted_arguments.load(.monotonic));
+            // A normal opaque call would invalidate this exit proof.
+            try std.testing.expectEqual(1, counted_values.load(.monotonic));
         }
     }
 }
