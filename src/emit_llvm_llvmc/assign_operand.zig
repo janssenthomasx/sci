@@ -230,7 +230,7 @@ fn lowerForInput(allocator: std.mem.Allocator, state: *BuildState, body_item: re
         // the bytes; the Referee consumed the semantic fact. No machine code.
         .transfer => null,
         .release => .{
-            .op = .release,
+            .op = if (native_text) .text_release else .release,
             .dst = 0,
             .operand0 = try state.operand(base.operands[0]),
             .operand1 = none,

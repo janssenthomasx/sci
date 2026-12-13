@@ -2,6 +2,7 @@
 #include <string.h>
 #include <limits.h>
 #include <stdio.h>
+#include "emit_llvm_llvmc/release_undo.h"
 #include <llvm-c/Core.h>
 #include <llvm-c/BitWriter.h>
 #include <llvm-c/Analysis.h>
@@ -53,7 +54,7 @@ typedef enum { SA_F_NORMAL=0, SA_F_EXTERNAL=1, SA_F_EXPORTED=2, SA_F_TEST=3 } Sa
 #define SA_CAP_BORROW 1
 #define SA_CAP_MOVE 2
 #define SA_CAP_RAW 3
-typedef enum { SA_OP_NONE=0, SA_OP_LABEL=1, SA_OP_ALLOC=2, SA_OP_STACK_ALLOC=3, SA_OP_LOAD=4, SA_OP_STORE=5, SA_OP_BINOP=6, SA_OP_PTR_ADD=7, SA_OP_JMP=8, SA_OP_BR=9, SA_OP_CALL=10, SA_OP_RET=11, SA_OP_PANIC=12, SA_OP_PANIC_MSG=13, SA_OP_ATOMIC_LOAD=14, SA_OP_ATOMIC_STORE=15, SA_OP_ATOMIC_RMW=16, SA_OP_CMPXCHG=17, SA_OP_FENCE=18, SA_OP_TRY=19, SA_OP_CALL_INDIRECT=20, SA_OP_ASSIGN=21, SA_OP_RELEASE=22, SA_OP_TAKE=23, SA_OP_VA_START=24, SA_OP_VA_ARG=25, SA_OP_VA_END=26, SA_OP_BITCAST=27, SA_OP_MEMCPY=28, SA_OP_MEMSET=29, SA_OP_MEMMOVE=30, SA_OP_TEXT_ZEXT=31, SA_OP_TEXT_SEXT=32, SA_OP_TEXT_SITOFP=33, SA_OP_TEXT_UITOFP=34, SA_OP_TEXT_ORDER=35, SA_OP_TEXT_ALLOC=36 } SaOp;
+typedef enum { SA_OP_NONE=0, SA_OP_LABEL=1, SA_OP_ALLOC=2, SA_OP_STACK_ALLOC=3, SA_OP_LOAD=4, SA_OP_STORE=5, SA_OP_BINOP=6, SA_OP_PTR_ADD=7, SA_OP_JMP=8, SA_OP_BR=9, SA_OP_CALL=10, SA_OP_RET=11, SA_OP_PANIC=12, SA_OP_PANIC_MSG=13, SA_OP_ATOMIC_LOAD=14, SA_OP_ATOMIC_STORE=15, SA_OP_ATOMIC_RMW=16, SA_OP_CMPXCHG=17, SA_OP_FENCE=18, SA_OP_TRY=19, SA_OP_CALL_INDIRECT=20, SA_OP_ASSIGN=21, SA_OP_RELEASE=22, SA_OP_TAKE=23, SA_OP_VA_START=24, SA_OP_VA_ARG=25, SA_OP_VA_END=26, SA_OP_BITCAST=27, SA_OP_MEMCPY=28, SA_OP_MEMSET=29, SA_OP_MEMMOVE=30, SA_OP_TEXT_ZEXT=31, SA_OP_TEXT_SEXT=32, SA_OP_TEXT_SITOFP=33, SA_OP_TEXT_UITOFP=34, SA_OP_TEXT_ORDER=35, SA_OP_TEXT_ALLOC=36, SA_OP_TEXT_RELEASE=37 } SaOp;
 typedef enum { SA_OPER_NONE=0, SA_OPER_REG=1, SA_OPER_IMM_I64=2, SA_OPER_IMM_U64=3, SA_OPER_CONST_PTR=4, SA_OPER_IMM_F64=5 } SaOperandKind;
 typedef enum { SA_BIN_ADD=0, SA_BIN_SUB=1, SA_BIN_MUL=2, SA_BIN_SDIV=3, SA_BIN_UDIV=4, SA_BIN_SREM=5, SA_BIN_UREM=6, SA_BIN_AND=7, SA_BIN_OR=8, SA_BIN_XOR=9, SA_BIN_SHL=10, SA_BIN_LSHR=11, SA_BIN_ASHR=12, SA_BIN_EQ=13, SA_BIN_NE=14, SA_BIN_SLT=15, SA_BIN_SLE=16, SA_BIN_SGT=17, SA_BIN_SGE=18, SA_BIN_ULT=19, SA_BIN_ULE=20, SA_BIN_UGT=21, SA_BIN_UGE=22, SA_BIN_FADD=23, SA_BIN_FSUB=24, SA_BIN_FMUL=25, SA_BIN_FDIV=26, SA_BIN_FCMP_EQ=27, SA_BIN_FCMP_NE=28, SA_BIN_FCMP_LT=29, SA_BIN_FCMP_LE=30, SA_BIN_FCMP_GT=31, SA_BIN_FCMP_GE=32 } SaBinaryOp;
 typedef enum { SA_ATOMIC_RELAXED=0, SA_ATOMIC_ACQUIRE=1, SA_ATOMIC_RELEASE=2, SA_ATOMIC_ACQ_REL=3, SA_ATOMIC_SEQ_CST=4 } SaAtomicOrdering;
@@ -142,10 +143,6 @@ typedef struct {
 
 typedef struct { const char *name; LLVMBasicBlockRef block; long inst_index; unsigned char is_header; long back_edge_max; unsigned char needs_rewind; LLVMValueRef sp_save_slot; LLVMBasicBlockRef rewind_block; } LabelEntry;
 typedef struct { LLVMValueRef slot; LLVMValueRef value; LLVMValueRef fallible_slot; SaType ty; unsigned char fallible; unsigned char initialized; unsigned int indirect_sig_index; unsigned char is_malloc; unsigned int prov_root; } RegValue;
-/* Task 107: one undo-log entry for a flow-insensitive malloc-group clear
- * triggered by SA_OP_RELEASE (see clear_malloc_group_ex). */
-typedef struct { unsigned int slot; unsigned char is_malloc; unsigned int prov_root; } MallocClearUndo;
-typedef struct { MallocClearUndo *entries; size_t count; size_t cap; } MallocUndoLog;
 /* prov_root (task 104): slot of the allocation this register's pointer
  * derives from (UINT_MAX = none). Registers holding the same heap pointer
  * (aliases via assign / pointer add / bitcast) share one root, so freeing
@@ -1832,9 +1829,8 @@ static int emit_function_body(EmitCtx *e, const SaFunction *f) {
      * is reused across functions; at most reg_count distinct slots can be
      * pending between two labels (see undo_record_clear). */
     free(e->release_undo.entries);
-    e->release_undo.entries = (MallocClearUndo *)calloc(reg_count, sizeof(MallocClearUndo));
-    e->release_undo.cap = reg_count;
-    e->release_undo.count = 0;
+    MallocClearUndo *undo_entries = (MallocClearUndo *)calloc(reg_count, sizeof(MallocClearUndo));
+    e->release_undo = release_undo_begin(undo_entries, reg_count);
     size_t label_count = 0;
     for (size_t i = 0; i < reg_count; i++) { regs[i].indirect_sig_index = UINT_MAX; regs[i].prov_root = UINT_MAX; }
 
@@ -2560,6 +2556,7 @@ static int emit_function_body(EmitCtx *e, const SaFunction *f) {
                 LLVMBuildCall2(e->builder, LLVMGlobalGetValueType(panic_msg_fn), panic_msg_fn, args, 3, "");
                 break;
             }
+            case SA_OP_TEXT_RELEASE:
             case SA_OP_RELEASE: {
                 if (in->operand0.kind == SA_OPER_REG && in->operand0.reg < reg_count && in->ty == SA_T_PTR) {
                     if (regs[in->operand0.reg].is_malloc) {
@@ -2577,6 +2574,14 @@ static int emit_function_body(EmitCtx *e, const SaFunction *f) {
                             if (f->params[pi].slot == in->operand0.reg && f->params[pi].cap == SA_CAP_BORROW) { is_borrow_param = 1; break; }
                         }
                         if (!is_borrow_param) {
+                            /* Only an actual heap release needs the undo log.
+                             * Do not emit a free or clear ownership without a
+                             * complete ledger for subsequent text blocks. */
+                            if (in->op == SA_OP_TEXT_RELEASE && !release_undo_ready(&e->release_undo, reg_count)) {
+                                free(regs);
+                                free(labels);
+                                return fail_body(e, f, in, i, "release bookkeeping unavailable");
+                            }
                             if (operand_value(e, &in->operand0, regs, reg_count, &v0, &t0)) { free(regs); free(labels); return 1; }
                             v0 = coerce(e, v0, t0, SA_T_PTR);
                             LLVMBuildCall2(e->builder, LLVMGlobalGetValueType(e->free_fn), e->free_fn, &v0, 1, "");
