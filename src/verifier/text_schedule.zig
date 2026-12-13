@@ -12,7 +12,7 @@ const Rules = std.enums.EnumSet(effects.Rule);
 /// the typed return and the current exit ledger may promote an exit.
 pub const Route = enum { local, integer, forget_integers, successors, finish, needs, boundary };
 
-pub fn route(kind: isa.InstKind, plan: effects.LocalPlan, value_settled: bool) Route {
+pub fn route(kind: isa.InstKind, plan: effects.LocalPlan) Route {
     // Match the actual plan to the rule, not just to a success flag.
     const rule = effects.rule(kind);
     return switch (rule) {
@@ -31,10 +31,10 @@ pub fn route(kind: isa.InstKind, plan: effects.LocalPlan, value_settled: bool) R
             .scalar_call, .returned_input => .forget_integers,
             .boundary => .boundary,
             // An argument handoff alone says nothing about the result.
-            .action, .scalar_unwrap, .conditional_release, .scalar_access, .no_resource, .needs => .needs,
+            .action, .scalar_unwrap, .scalar_result, .conditional_release, .scalar_access, .no_resource, .needs => .needs,
         },
         .success_or_early_exit => if (plan == .scalar_unwrap) .forget_integers else .needs,
-        .normal_exit => if ((value_settled and plan == .needs and plan.needs == .normal_exit) or
+        .normal_exit => if (plan == .scalar_result or
             (plan == .action and plan.action == .handoff and plan.action.handoff.recipient != null and
                 plan.action.handoff.recipient.? == .caller)) .finish else .needs,
         // A checked field handoff does not prove all container cleanup.
@@ -138,13 +138,12 @@ pub const Walk = struct {
 
 test "text dispatch: only committed routes classify as local work" {
     const testing = std.testing;
-    try testing.expectEqual(Route.local, route(.fence, .no_resource, false));
-    try testing.expectEqual(Route.needs, route(.alloc, .no_resource, false));
-    try testing.expectEqual(Route.needs, route(.br, .{ .needs = .read }, false));
-    try testing.expectEqual(Route.successors, route(.br, .{ .needs = .branch }, false));
-    try testing.expectEqual(Route.boundary, route(.call, .{ .boundary = .call }, false));
-    try testing.expectEqual(Route.needs, route(.return_, .{ .needs = .normal_exit }, false));
-    try testing.expectEqual(Route.finish, route(.return_, .{ .needs = .normal_exit }, true));
+    try testing.expectEqual(Route.local, route(.fence, .no_resource));
+    try testing.expectEqual(Route.needs, route(.alloc, .no_resource));
+    try testing.expectEqual(Route.needs, route(.br, .{ .needs = .read }));
+    try testing.expectEqual(Route.successors, route(.br, .{ .needs = .branch }));
+    try testing.expectEqual(Route.boundary, route(.call, .{ .boundary = .call }));
+    try testing.expectEqual(Route.needs, route(.return_, .{ .needs = .normal_exit }));
 }
 
 test "text dispatch: missing or foreign evidence never completes a schedule" {
@@ -226,10 +225,14 @@ test "text dispatch: the actual scalar exit receipt is required across all chunk
         \\    return total
         \\
     ;
-    // A valid literal result currently lacks a local binding receipt.
-    // A checked sibling function must not turn that into coverage.
+    // Bare, named and exported integer literals share the same rule.
+    // A checked sibling must not turn an unprojected operation into proof.
     const literal = "@main() -> i32:\n    return 0\n";
-    for ([_][]const u8{ basic ++ posted, basic ++ literal, literal ++ basic }, [_]Status{ .complete, .pending, .pending }) |source, expected| {
+    const value = "@export route_by_flat() -> u64:\n    return 7\n";
+    const other = "@export preview(weight: u64) -> u64:\n    total = add weight, weight\n    return total\n";
+    for ([_][]const u8{
+        basic ++ posted, basic ++ literal, value ++ basic, other ++ literal, literal ++ other,
+    }, [_]Status{ .complete, .complete, .complete, .pending, .pending }) |source, expected| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {

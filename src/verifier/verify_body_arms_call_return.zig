@@ -366,31 +366,25 @@ pub fn resolveReturn(vb: *const VerifyBodyCtx, item: *const inst.Instruction) Re
 const localValueExit = @import("clear_borrow_ctx.zig").localValueExit;
 var counted_values: if (is_test) std.atomic.Value(usize) else void = if (is_test) .init(0) else {};
 
-pub fn armReturn(vb: *VerifyBodyCtx, item: inst.Instruction, operand: ReturnOperand, value_settled: *bool) ?VerifyBodyResult {
+pub fn armReturn(vb: *VerifyBodyCtx, item: inst.Instruction, operand: ReturnOperand, account: effects.ScalarResult.Observation) ?VerifyBodyResult {
     switch (operand) {
         .unknown => |name| return unknownReturn(vb, item, name),
-        .binding => |value| {
-            // Capture the proved duties before the typed return consumes
-            // the result. An ordinary scalar cannot carry any of them.
-            const account = localValueExit(vb, value.id, .ordinary);
-            if (consumeReturnValue(vb, item, value.name, value.id)) |tr| return tr;
-            switch (account) {
-                .unverified => {},
-                .settled => {
-                    value_settled.* = true;
-                    if (is_test) _ = counted_values.fetchAdd(1, .monotonic);
-                },
-                .owed => |ref| {
-                    // Preserve exit diagnostic ordering. The next label
-                    // cannot erase this edge or settle it retroactively.
-                    if (vb.deferred_exit_leak == null) {
-                        const name = vb.current_scope.?.nameOf(&vb.metadata.symbols, ref.place);
-                        vb.deferred_exit_leak = trapReport(.memory_leak, item, vb.current_function_text, false, name, null, vb.state[ref.place], "local ownership remains at a scalar return", null).trap;
-                    }
-                },
+        .binding => |value| if (consumeReturnValue(vb, item, value.name, value.id)) |tr| return tr,
+        .literal => {},
+    }
+    switch (account) {
+        .unverified => {},
+        .settled => |result| if (is_test and result.source == .binding) {
+            _ = counted_values.fetchAdd(1, .monotonic);
+        },
+        .owed => |ref| {
+            // Neither a binding nor an immediate can carry another duty.
+            // Preserve the existing exit diagnostic ordering.
+            if (vb.deferred_exit_leak == null) {
+                const name = vb.current_scope.?.nameOf(&vb.metadata.symbols, ref.place);
+                vb.deferred_exit_leak = trapReport(.memory_leak, item, vb.current_function_text, false, name, null, vb.state[ref.place], "local ownership remains at a scalar return", null).trap;
             }
         },
-        .literal => {},
     }
     vb.terminated = true;
     return null;

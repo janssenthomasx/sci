@@ -176,9 +176,9 @@ pub const Blocks = struct {
     /// Run the selected schedule only after the typed and local commits.
     /// Keep the ordinary fallback projection conservative when a rule is
     /// pending; never turn that compatibility decision into a receipt.
-    pub fn step(self: *Blocks, vb: *Context, item: *const isa.Instruction, plan: effects.LocalPlan, value_settled: bool) !schedule.Event {
+    pub fn step(self: *Blocks, vb: *Context, item: *const isa.Instruction, plan: effects.LocalPlan) !schedule.Event {
         self.ready = false;
-        const route = schedule.route(item.kind, plan, value_settled);
+        const route = schedule.route(item.kind, plan);
         if (route == .boundary) {
             invalidate(vb);
             return .boundary;

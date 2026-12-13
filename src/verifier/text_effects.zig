@@ -528,6 +528,112 @@ const IntegerBinding = struct {
 
 const AccessPhase = enum { before, after };
 
+/// An ordinary value exit is a typed claim about one completed path,
+/// not a boolean that can double as an ownership handoff. Capture the
+/// operand before the typed arm and confirm its exact register effect.
+pub const ScalarResult = struct {
+    const Source = union(enum) {
+        binding: struct { at: u32, name: []const u8 },
+        decimal: i64,
+    };
+
+    pub const Observation = union(enum) {
+        unverified,
+        owed: ledger.Ref,
+        settled: ScalarResult,
+    };
+
+    domain: *const ledger.Session,
+    scope: u32,
+    ty: sig.PrimType,
+    source: Source,
+
+    /// Match the normalized integer text consumed by the native path.
+    /// Do not infer a type from an arbitrary unbound expression, a
+    /// pointer prefix, a float, or an implicit narrowing conversion.
+    fn decimal(ty: sig.PrimType, operand: isa.Operand) ?i64 {
+        if (operand != .text or IntegerBinding.width(ty) == null) return null;
+        const raw = operand.text;
+        if (raw.len == 0) return null;
+        const digits = if (raw[0] == '-') raw[1..] else raw;
+        if (digits.len == 0) return null;
+        for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+        const value = std.fmt.parseInt(i64, raw, 10) catch return null;
+        const fits = switch (ty) {
+            .i8 => std.math.cast(i8, value) != null,
+            .i16 => std.math.cast(i16, value) != null,
+            .i32 => std.math.cast(i32, value) != null,
+            .i64 => true,
+            .u8 => std.math.cast(u8, value) != null,
+            .u16 => std.math.cast(u16, value) != null,
+            .u32 => std.math.cast(u32, value) != null,
+            .u64 => value >= 0,
+            else => false,
+        };
+        return if (fits) value else null;
+    }
+
+    fn literal(decl: *const sig.FunctionSig, operand: isa.Operand) ?Source {
+        if ((decl.return_cap orelse .by_value) != .by_value or decl.return_nominal != null or decl.return_fallible)
+            return null;
+        return .{ .decimal = decimal(decl.return_ty, operand) orelse return null };
+    }
+
+    pub fn observe(
+        vb: *const @import("verify_body_ctx.zig").VerifyBodyCtx,
+        item: *const isa.Instruction,
+        operand: @import("verify_body_arms_call_return.zig").ReturnOperand,
+    ) Observation {
+        if (item.kind != .return_ or !vb.isOrdinaryTextBody() or !vb.check_exit_leaks or vb.local_owners.incomplete)
+            return .unverified;
+        const decl = &vb.current_sig.?;
+        const source: Source = switch (operand) {
+            .binding => |bound| .{ .binding = .{ .at = bound.id, .name = bound.name } },
+            .literal => literal(decl, item.operands[0]) orelse return .unverified,
+            .unknown => return .unverified,
+        };
+        const account = switch (source) {
+            .binding => |bound| @import("clear_borrow_ctx.zig").localValueExit(vb, bound.at, .ordinary),
+            .decimal => vb.local_owners.exit(),
+        };
+        return switch (account) {
+            .unverified => .unverified,
+            .owed => |ref| .{ .owed = ref },
+            .settled => .{ .settled = .{
+                .domain = vb.local_owners.session,
+                .scope = decl.id,
+                .ty = decl.return_ty,
+                .source = source,
+            } },
+        };
+    }
+
+    fn matches(self: ScalarResult, operand: isa.Operand) bool {
+        return switch (self.source) {
+            .binding => |bound| switch (operand) {
+                .reg => |at| at == bound.at,
+                .text => |name| std.mem.eql(u8, name, bound.name),
+                else => false,
+            },
+            .decimal => |n| n == decimal(self.ty, operand),
+        };
+    }
+
+    fn confirm(self: ScalarResult, evidence: LocalEvidence, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
+        if (self.scope != evidence.scope or self.domain != state.session) return error.StaleBinding;
+        if (state.exit() != .settled or !std.meta.eql(self, evidence.scalar_result orelse return error.MissingProof))
+            return error.MissingProof;
+        switch (self.source) {
+            .decimal => if (changes.len != 0) return error.UnexpectedChange,
+            .binding => |bound| {
+                if (changes.len != 1 or changes[0].reg != bound.at or changes[0].before != maskOf(.active) or
+                    changes[0].after != maskOf(.consumed)) return error.UnexpectedChange;
+                try LocalPlan.expectConsumed(after, bound.at);
+            },
+        }
+    }
+};
+
 /// One sparse table per declaration, outside the resource/loan namespace.
 /// Only completed typed copies and initialized loads introduce locals.
 /// These facts are not inherited across labels, calls or reassignments.
@@ -673,6 +779,7 @@ pub const LocalEvidence = struct {
     previous_store: ?CheckedStore = null,
     loop_decl: ?*const sig.FunctionSig = null,
     alternatives: ?*ledger.Alternatives = null,
+    scalar_result: ?ScalarResult = null,
     result: ?ResultSite = null,
     argument: ?ArgumentSite = null,
     scope: ?u32 = null,
@@ -739,6 +846,7 @@ pub const LocalPlan = union(enum) {
     returned_input: ReturnedInput,
     scalar_access: ScalarAccess,
     scalar_call: ScalarPair,
+    scalar_result: ScalarResult,
     scalar_unwrap: ScalarPair,
     // Not projected here. Preserve the reason; this is not a no-op.
     needs: Rule,
@@ -800,6 +908,7 @@ pub const LocalPlan = union(enum) {
             .returned_input => |input| try input.confirm(evidence.scope, state, after, changes),
             .scalar_access => |access| try access.confirm(evidence, state, after, changes),
             .scalar_call => |pair| try pair.confirm(false, evidence.scope, state, after, changes),
+            .scalar_result => |result| try result.confirm(evidence, state, after, changes),
             .scalar_unwrap => |pair| try pair.confirm(true, evidence.scope, state, after, changes),
             .action => |a| {
                 switch (a) {
@@ -935,7 +1044,14 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
             const pair = evidence.previous_store orelse return .{ .needs = why };
             if (!pair.matches(item)) return .{ .needs = why };
         },
-        .normal_exit => if (evidence.result == null) return .{ .needs = why },
+        .normal_exit => {
+            if (evidence.scalar_result) |result| {
+                if (evidence.result != null or result.scope != evidence.scope or state.session != result.domain or
+                    !result.matches(item.operands[0])) return error.MissingProof;
+                return .{ .scalar_result = result };
+            }
+            if (evidence.result == null) return .{ .needs = why };
+        },
         // The argument is a separate, pre-destination step inside the
         // typed call. The whole call still ends the local projection.
         .call => if (evidence.argument == null) return .{ .boundary = why },
@@ -953,6 +1069,54 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
     if (action) |a| return .{ .action = a };
     if (why != .no_resource) return error.MissingProof;
     return .no_resource;
+}
+
+test "text dispatch: scalar terminal evidence belongs to one declaration and exact value" {
+    const expect = testing.expect;
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    var other: ledger.Session = .{};
+    var second = other.start(testing.allocator);
+    defer second.deinit();
+    var decl = sig.FunctionSig{
+        .id = 27,
+        .name = "quantity",
+        .params = &.{},
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .i16,
+        .return_cap = null,
+    };
+    const number = isa.Operand{ .text = "14" };
+    const proof = ScalarResult{
+        .domain = &session,
+        .scope = decl.id,
+        .ty = decl.return_ty,
+        .source = ScalarResult.literal(&decl, number).?,
+    };
+    try expect(proof.matches(number));
+    try expect(!proof.matches(.{ .text = "15" }) and !proof.matches(.{ .reg = 1 }));
+    try expect(ScalarResult.literal(&decl, .none) == null);
+    decl.return_nominal = "Item";
+    try expect(ScalarResult.literal(&decl, number) == null);
+    decl.return_nominal = null;
+    decl.return_cap = .borrow;
+    try expect(ScalarResult.literal(&decl, number) == null);
+    decl.return_cap = null;
+    decl.return_ty = .ptr;
+    try expect(ScalarResult.literal(&decl, number) == null);
+    const plan = LocalPlan{ .scalar_result = proof };
+    var evidence = LocalEvidence{ .scope = proof.scope, .scalar_result = proof };
+    try plan.commit(evidence, &state, &.{}, &.{});
+    try testing.expectError(error.StaleBinding, plan.commit(evidence, &second, &.{}, &.{}));
+    evidence.scalar_result.?.ty = .u16;
+    try testing.expectError(error.MissingProof, plan.commit(evidence, &state, &.{}, &.{}));
+    evidence.scalar_result = proof;
+    const held = (try state.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
+    try testing.expectError(error.MissingProof, plan.commit(evidence, &state, &.{}, &.{}));
+    try expect(state.exit().owed.same(held));
 }
 
 test "text dispatch: integer copies need a named source and a fresh typed destination" {

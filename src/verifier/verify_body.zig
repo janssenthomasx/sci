@@ -759,6 +759,9 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     const returns = @import("verify_body_arms_call_return.zig");
     const operand: returns.ReturnOperand = if (item.kind == .return_) returns.resolveReturn(vb, &item) else .literal;
     const stored = if (item.kind == .store) @import("verify_body_arms_alloc_borrow.zig").storeValue(vb, &item) else null;
+    // Capture the current result and obligations before typed consumption.
+    // A literal and a binding must both settle this exact path.
+    const account = text_effects.ScalarResult.observe(vb, &item, operand);
     var evidence = text_effects.LocalEvidence{
         .previous_field = previous_field,
         .scalar_access = if ((item.kind == .load or item.kind == .store or item.kind == .assign) and vb.isOrdinaryTextBody() and
@@ -769,6 +772,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         .loop_decl = if (vb.local_owners.trial != null) &vb.current_sig.? else null,
         .alternatives = joins.forRelease(),
         .previous_store = previous_store,
+        .scalar_result = if (account == .settled) account.settled else null,
         .result = if (operand == .binding and vb.isOrdinaryTextBody())
             text_effects.ResultSite.capture(
                 &vb.local_owners,
@@ -789,7 +793,6 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     else
         null;
 
-    var value_settled = false;
     switch (item.kind) {
         .alloc => {
             if (try armAlloc(vb, item, classified)) |r| return r;
@@ -882,7 +885,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             if (question) |pair| plan = .{ .scalar_unwrap = pair };
         },
         .return_ => {
-            if (armReturn(vb, item, operand, &value_settled)) |r| return r;
+            if (armReturn(vb, item, operand, account)) |r| return r;
             // The result has now been handed off. Scan any remaining
             // obligations while this return's own registers are still live.
             if (vb.check_exit_leaks and returnBeforeBlock(
@@ -921,7 +924,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
                 else => trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "local ownership transition lacks matching evidence", null),
             };
         };
-        event.* = try joins.step(vb, &item, step, value_settled);
+        event.* = try joins.step(vb, &item, step);
     }
     try vb.annotated.append(.{
         .base = item,
