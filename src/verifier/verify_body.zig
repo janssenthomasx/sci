@@ -764,13 +764,18 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     // Capture the current result and obligations before typed consumption.
     // A literal and a binding must both settle this exact path.
     const account = text_effects.ScalarResult.observe(vb, &item, operand, previous_number);
+    const frozen = if (item.kind == .op and joins.exits != null)
+        joins.exits.?.plan.calculation orelse return error.WrongTextCalculation
+    else
+        null;
     var evidence = text_effects.LocalEvidence{
+        .frozen = frozen,
         .visit = if (joins.exits) |*gate| try gate.visit(vb, &item, &joins.integers, previous_field, .before) else null,
         .one_way = if (joins.exits) |*gate| gate.one_way else null,
         .previous_field = previous_field,
         .scalar_access = if ((item.kind == .load or item.kind == .store or item.kind == .assign or item.kind == .op) and vb.isOrdinaryTextBody() and
             joins.targets.count() == 0 and vb.defined_labels.count() == 0)
-            text_effects.ScalarAccess.capture(vb, &joins.integers, &item, stored, .before)
+            text_effects.ScalarAccess.capture(vb, &joins.integers, &item, stored, .before, frozen)
         else
             null,
         .loop_decl = if (vb.local_owners.trial != null) &vb.current_sig.? else null,
@@ -920,7 +925,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         // Only a selected access must re-prove its typed bindings. A
         // mismatch here fails at commit; it cannot become an unknown.
         if (step == .inspect) evidence.visit = try joins.exits.?.visit(vb, &item, &joins.integers, previous_field, .after);
-        if (step == .scalar_access) evidence.scalar_access = text_effects.ScalarAccess.capture(vb, &joins.integers, &item, stored, .after);
+        if (step == .scalar_access) evidence.scalar_access = text_effects.ScalarAccess.capture(vb, &joins.integers, &item, stored, .after, frozen);
         step.commit(evidence, &vb.local_owners, vb.state, delta.changes) catch |err| {
             if (err == error.OutOfMemory) return err;
             delta.deinit(vb.allocator);

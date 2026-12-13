@@ -199,7 +199,14 @@ pub const Blocks = struct {
                 // Publish a new scalar only after the typed delta and
                 // the source's single-definition proof both matched.
                 switch (access.op) {
-                    .calculation => |calc| self.next_number = .{ .dest = access.scalar, .value = calc.value },
+                    .calculation => |calc| {
+                        const receipt = effects.Calculated{ .dest = access.scalar, .expression = calc };
+                        if (self.exits) |*exits| {
+                            try exits.computed(vb, raw, receipt);
+                            try self.integers.remember(vb.allocator, receipt.dest);
+                        }
+                        self.next_number = receipt;
+                    },
                     .write => |field| self.next_field = field,
                     .read, .copy => try self.integers.remember(vb.allocator, access.scalar),
                 }

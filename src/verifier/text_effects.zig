@@ -619,6 +619,15 @@ const Calculation = struct {
         return .{ .op = kind, .left = left, .right = right, .value = value };
     }
 
+    // Operand normalization is identical before/after localization;
+    // only the destination moves into the function's register space.
+    fn matches(self: Calculation, item: *const isa.Instruction) bool {
+        const ops = item.operands;
+        return item.kind == .op and item.op_kind == self.op and ops[0] == .reg and
+            ops[1] == .imm_i64 and ops[1].imm_i64 == self.left and
+            ops[2] == .imm_i64 and ops[2].imm_i64 == self.right and ops[3] == .none;
+    }
+
     fn capture(item: *const isa.Instruction) ?Calculation {
         const ops = item.operands;
         if (item.kind != .op or ops[0] != .reg or ops[1] != .imm_i64 or ops[2] != .imm_i64 or ops[3] != .none)
@@ -632,7 +641,7 @@ const Calculation = struct {
 /// freshly committed calculation issues this one-instruction receipt.
 pub const Calculated = struct {
     dest: IntegerBinding,
-    value: i64,
+    expression: Calculation,
 
     fn matches(self: Calculated, state: *const ledger.Ledger, decl: *const sig.FunctionSig, at: u32) bool {
         if (decl.return_ty != .i64 or decl.return_nominal != null or decl.return_fallible or
@@ -647,7 +656,7 @@ pub const Calculated = struct {
 /// operand before the typed arm and confirm its exact register effect.
 pub const ScalarResult = struct {
     const Source = union(enum) {
-        binding: struct { at: u32, name: []const u8, calculated: ?i64 = null },
+        binding: struct { at: u32, name: []const u8, calculated: ?Calculated = null },
         decimal: i64,
     };
 
@@ -716,7 +725,7 @@ pub const ScalarResult = struct {
                     if (bound.id != result.dest.at) break :ready null;
                     if (!result.matches(&vb.local_owners, decl, bound.id) or !IntegerFacts.typed(vb, bound.id, .computed))
                         return .unverified;
-                    break :ready result.value;
+                    break :ready result;
                 } else null;
                 break :blk .{ .binding = .{ .at = bound.id, .name = bound.name, .calculated = value } };
             },
@@ -760,9 +769,10 @@ pub const ScalarResult = struct {
         switch (self.source) {
             .decimal => if (changes.len != 0) return error.UnexpectedChange,
             .binding => |bound| {
-                if (bound.calculated != null) {
+                if (bound.calculated) |issued| {
                     // The existing typed return copies this exact result.
-                    if (self.ty != .i64 or changes.len != 0 or bound.at >= after.len or
+                    if (issued.dest.at != bound.at or !issued.dest.current(state, self.scope) or
+                        issued.dest.ty != self.ty or self.ty != .i64 or changes.len != 0 or bound.at >= after.len or
                         after[bound.at] != maskOf(.untracked) or state.bindings.contains(bound.at))
                         return error.UnexpectedChange;
                     return;
@@ -907,6 +917,9 @@ pub const ExitPlan = struct {
         return ops[1].label;
     }
     scope: Scope,
+    // Only a routing expectation. A fresh typed delta, an exact producer
+    // event and its immediately adjacent return must all confirm it.
+    calculation: ?Calculation = null,
     fork: ?Fork = null,
     loop: ?Linear = null,
     leaf: ?struct { target: ledger.Formal, requested: bool = false } = null,
@@ -1247,8 +1260,17 @@ pub const ExitPlan = struct {
         const entry = block(&rest) orelse return null;
         const last = &entry[entry.len - 1];
         if (last.kind == .return_) {
-            if (rest.len != 0 or !try directDomain(metadata, decl, entry)) return null;
-            return .{ .scope = scope };
+            if (rest.len != 0) return null;
+            const calculation = if (entry.len >= 2 and entry[entry.len - 2].kind == .op) blk: {
+                if (decl.params.len != 0 or decl.return_ty != .i64 or decl.return_nominal != null or
+                    (decl.return_cap orelse .by_value) != .by_value) return null;
+                const producer = &entry[entry.len - 2];
+                const exact = Calculation.capture(producer) orelse return null;
+                if (returnedSymbol(metadata, last) != producer.operands[0].reg) return null;
+                break :blk exact;
+            } else null;
+            if (!try directDomain(metadata, decl, entry, calculation != null)) return null;
+            return .{ .scope = scope, .calculation = calculation };
         }
 
         if (last.kind == .jmp) {
@@ -1298,6 +1320,7 @@ pub const ExitPlan = struct {
     const Event = union(enum) {
         owner: struct { phase: Role, source: *const isa.Instruction },
         reading: struct { release: bool, source: *const isa.Instruction },
+        computed: *const isa.Instruction,
         question: struct { phase: Phase, source: *const isa.Instruction },
         edge: struct { from: *const isa.Instruction, operand: usize, target: u32, predecessor: ?u32 = null },
         restored: struct { head: *const isa.Instruction, label: u32, predecessors: usize = 1 },
@@ -1308,6 +1331,14 @@ pub const ExitPlan = struct {
     /// blocks. A shared exit is reachable only after BOTH exact jumps,
     /// followed by a real restoration of their common incoming ledger.
     fn obligation(self: *const ExitPlan, cursor: usize) ?Event {
+        if (self.calculation != null) {
+            const body = self.scope.input;
+            return switch (cursor) {
+                0 => .{ .computed = &body[body.len - 2] },
+                1 => .{ .terminal = &body[body.len - 1] },
+                else => null,
+            };
+        }
         if (self.send != null or self.receive != null) {
             const body = self.scope.input;
             const receiver = self.receive != null;
@@ -1494,6 +1525,7 @@ pub const ExitCoverage = struct {
     one_way: ?Handoff = null,
     completed: ?Handoff = null,
     read: ?ReadVisit = null,
+    number: ?Calculated = null,
     issued: ?PairProof = null,
     early: ?PairProof = null,
     success: ?PairProof = null,
@@ -1505,6 +1537,7 @@ pub const ExitCoverage = struct {
         closed: ledger.ClosedTrial,
         endpoint: Handoff,
         observed: ReadVisit,
+        number: Calculated,
         checked: struct { phase: ExitPlan.Phase, proof: PairProof },
     };
 
@@ -1517,6 +1550,20 @@ pub const ExitCoverage = struct {
         self.invalid = true;
         const expected = self.plan.obligation(self.cursor) orelse return false;
         if (!std.meta.eql(scope, self.plan.scope) or !std.meta.eql(actual, expected)) return false;
+        if (actual == .computed) {
+            if (live != null or witness != .number) return false;
+            const value = witness.number;
+            const dest = value.dest;
+            const decl = scope.decl;
+            if (dest.scope != decl.id or dest.ty != .i64 or decl.return_ty != dest.ty or dest.at >= decl.reg_ids.len or
+                decl.reg_ids[dest.at] != dest.symbol or actual.computed.operands[0] != .reg or
+                actual.computed.operands[0].reg != dest.symbol or !value.expression.matches(actual.computed) or
+                !std.meta.eql(value.expression, self.plan.calculation orelse return false)) return false;
+            self.number = value;
+            self.cursor += 1;
+            self.invalid = false;
+            return true;
+        }
         if (actual == .reading) {
             if (live != null or witness != .observed or !self.plan.readOnly()) return false;
             const seen = witness.observed;
@@ -1602,7 +1649,7 @@ pub const ExitCoverage = struct {
                             if (!std.meta.eql(saved orelse return false, drop)) return false;
                         self.basis = value;
                     } else if (value.duties != .vacant) return false,
-                    .reading, .owner, .question, .terminal => return false,
+                    .computed, .reading, .owner, .question, .terminal => return false,
                 }
             } else {
                 if (value.duties != .single) return false;
@@ -1626,6 +1673,15 @@ pub const ExitCoverage = struct {
         const rest = vb.instructions[vb.current_function_start..];
         if (!std.meta.eql(actual.*, decl.*) or rest.len < self.plan.scope.input.len) return null;
         return .{ .issuer = vb.metadata, .decl = actual, .input = rest[0..self.plan.scope.input.len] };
+    }
+
+    /// Called only after ScalarAccess.confirm has observed the actual
+    /// fresh-to-computed delta. No expression or value is re-evaluated.
+    pub fn computed(self: *ExitCoverage, vb: *const Context, raw: *const isa.Instruction, issued: Calculated) !void {
+        const scope = self.current(vb) orelse return error.WrongTextDeclaration;
+        if (!issued.matches(&vb.local_owners, scope.decl, issued.dest.at) or
+            !self.advance(scope, .{ .computed = raw }, null, .{ .number = issued }))
+            return error.WrongTextCalculation;
     }
 
     /// The only admitted borrow is the duration of one synchronous
@@ -1881,7 +1937,7 @@ pub const ExitCoverage = struct {
             const endpoint = self.completed orelse return error.MissingTextReceiver;
             if (!endpoint.token.ended(&vb.local_owners, endpoint.edge.target) or vb.state[0] != maskOf(.consumed) or
                 (self.plan.send != null and !IntegerFacts.typed(vb, 1, .returned))) return error.MissingLocalDischarge;
-        } else if (!integers.localExit(vb, result)) return error.MissingLocalDischarge;
+        } else if (!integers.localExit(vb, result, self.number)) return error.MissingLocalDischarge;
         if (!self.record(scope, .{ .discharge = drop, .terminal = raw, .result = result }))
             return error.WrongTextTerminal;
     }
@@ -1892,6 +1948,12 @@ pub const ExitCoverage = struct {
         const i: usize = if (self.receipts[0] == null) 0 else 1;
         if (self.receipts[i] != null or row.result.scope != scope.decl.id or row.result.ty != scope.decl.return_ty)
             return false;
+        if (self.plan.calculation != null) {
+            const value = self.number orelse return false;
+            if (row.result.domain != value.dest.domain or row.result.source != .binding or
+                row.result.source.binding.at != value.dest.at or
+                !std.meta.eql(value, row.result.source.binding.calculated orelse return false)) return false;
+        } else if (self.number != null or (row.result.source == .binding and row.result.source.binding.calculated != null)) return false;
         if (self.plan.fork) |*fork| {
             const drop = row.discharge orelse return false;
             const basis = self.basis orelse return false;
@@ -1946,7 +2008,7 @@ pub const ExitCoverage = struct {
 /// slots. Keep just static producer classes, never a second liveness or
 /// ownership ledger. Only commit and the final local discharge can prove
 /// the order, loan counts, actual consumption and return value.
-fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, body: []const isa.Instruction) !bool {
+fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, body: []const isa.Instruction, calculated: bool) !bool {
     const last = &body[body.len - 1];
     const allocator = metadata.sigs.allocator;
     // Only one declared numeric type, with no conversions or rebinding.
@@ -1954,7 +2016,7 @@ fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSi
     var defs: std.AutoHashMapUnmanaged(u32, Producer) = .empty;
     defer defs.deinit(allocator);
     switch (decl.params.len) {
-        0 => if (!ScalarResult.literalDomain(decl, last)) return false,
+        0 => if (!calculated and !ScalarResult.literalDomain(decl, last)) return false,
         1 => {
             const p = decl.params[0];
             if (body.len == 1 or last.kind != .return_ or parameter(p) != .scalar or IntegerBinding.width(p.ty) == null or
@@ -1970,6 +2032,7 @@ fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSi
         const ops = item.operands;
         if (ops[0] != .reg) return false;
         const producer: Producer = switch (rule(item.kind)) {
+            .operation => if (calculated and i + 2 == body.len) .integer else return false,
             .acquire => if (ops[1] == .imm_u64 and ops[1].imm_u64 > 0 and ops[2] == .none and ops[3] == .none)
                 .{ .heap = ops[1].imm_u64 }
             else
@@ -2011,7 +2074,7 @@ fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSi
         if (def.found_existing) return false;
         def.value_ptr.* = producer;
     }
-    if (decl.params.len != 0) {
+    if (decl.params.len != 0 or calculated) {
         const result = switch (last.operands[0]) {
             .reg => |id| id,
             .text => |name| metadata.symbols.findId(name) orelse return false,
@@ -2023,7 +2086,8 @@ fn directDomain(metadata: *const regs.CollectResult, decl: *const sig.FunctionSi
 }
 
 /// One sparse table per declaration, outside the resource/loan namespace.
-/// Only completed typed copies and initialized loads introduce locals.
+/// Only committed typed copies, initialized loads and exact terminal
+/// calculations introduce locals. Computed values are single-use.
 /// These facts are not inherited across labels, calls or reassignments.
 pub const IntegerFacts = struct {
     const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
@@ -2074,19 +2138,24 @@ pub const IntegerFacts = struct {
 
     /// Called after typed return consumption and before invalidation.
     /// An unreturned integer stays a value; it never needs a fake release.
-    pub fn localExit(self: *const IntegerFacts, vb: *const Context, terminal: ScalarResult) bool {
+    pub fn localExit(self: *const IntegerFacts, vb: *const Context, terminal: ScalarResult, number: ?Calculated) bool {
         const decl = if (vb.current_sig) |*sig_ptr| sig_ptr else return false;
         const state = &vb.local_owners;
         if (terminal.domain != state.session or terminal.scope != decl.id or terminal.ty != decl.return_ty) return false;
         const returned: ?u32 = switch (terminal.source) {
             .decimal => null,
-            .binding => |bound| if (bound.calculated == null) bound.at else return false,
+            .binding => |bound| bound.at,
         };
+        if (number) |issued| {
+            if (!issued.matches(state, decl, returned orelse return false) or
+                !std.meta.eql(issued.dest, self.lookup(state, decl, issued.dest.at) orelse return false)) return false;
+        }
         if (!self.partition(state, decl, returned)) return false;
         for (0..decl.reg_ids.len) |slot| {
             const at: u32 = @intCast(slot);
             if (state.bindings.contains(at)) continue;
-            if (!typed(vb, at, if (returned == at) .returned else .active)) return false;
+            const expected: Expected = if (returned != at) .active else if (number != null) .computed else .returned;
+            if (!typed(vb, at, expected)) return false;
         }
         return true;
     }
@@ -2141,10 +2210,12 @@ pub const ScalarAccess = struct {
         item: *const isa.Instruction,
         stored: ?u32,
         phase: AccessPhase,
+        frozen: ?Calculation,
     ) ?ScalarAccess {
         const ops = item.operands;
         if (item.kind == .op) {
-            const calc = Calculation.capture(item) orelse return null;
+            const calc = frozen orelse (Calculation.capture(item) orelse return null);
+            if (!calc.matches(item)) return null;
             const dest = facts.result(vb, ops[0].reg, .i64, if (phase == .before) .fresh else .computed) orelse return null;
             return .{ .scalar = dest, .op = .{ .calculation = calc } };
         }
@@ -2193,8 +2264,8 @@ pub const ScalarAccess = struct {
         if (at >= after.len or after[at] != final) return error.MissingEvidence;
         switch (self.op) {
             .calculation => |calc| {
-                const exact = Calculation.exact(calc.op, calc.left, calc.right) orelse return error.MissingProof;
-                if (self.scalar.ty != .i64 or calc.value != exact.value) return error.MissingProof;
+                const exact = evidence.frozen orelse (Calculation.exact(calc.op, calc.left, calc.right) orelse return error.MissingProof);
+                if (self.scalar.ty != .i64 or !std.meta.eql(calc, exact)) return error.MissingProof;
             },
             .copy => |src| {
                 if (!src.current(state, evidence.scope) or src.at == at or src.ty != self.scalar.ty) return error.StaleBinding;
@@ -2217,6 +2288,7 @@ pub const ScalarAccess = struct {
 /// mask delta alone does not suffice. A scope is a resolved declaration
 /// in this verification session, not a line or an allocation identifier.
 pub const LocalEvidence = struct {
+    frozen: ?Calculation = null,
     visit: ?ReadVisit = null,
     one_way: ?Handoff = null,
     previous_field: ?IntegerField = null,
@@ -2428,9 +2500,8 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
     switch (why) {
         .operation => {
             const access = evidence.scalar_access orelse return .{ .needs = why };
-            const calc = Calculation.capture(item) orelse return error.NeedsValueProof;
-            if (access.op != .calculation or item.operands[0].reg != access.scalar.at or
-                !std.meta.eql(calc, access.op.calculation)) return error.NeedsValueProof;
+            if (access.op != .calculation or !access.op.calculation.matches(item) or
+                item.operands[0].reg != access.scalar.at) return error.NeedsValueProof;
             return .{ .scalar_access = access };
         },
         .read, .write => {
@@ -2567,7 +2638,7 @@ test "text dispatch: a numeric operation needs an exact producer and a fresh typ
     try testing.expectError(error.StaleBinding, plan.commit(evidence, &state, &after, &delta));
     evidence.scalar_access = null;
     try testing.expectError(error.MissingProof, plan.commit(evidence, &state, &after, &delta));
-    const result = Calculated{ .dest = dest, .value = arithmetic.value };
+    const result = Calculated{ .dest = dest, .expression = arithmetic };
     var decl = sig.FunctionSig{ .id = 11, .name = "total", .params = &.{}, .kind = .normal, .return_cap = null, .return_ty = .i64, .entry_inst_idx = 0, .is_ffi_wrapper = false, .reg_ids = &.{ 20, 21 } };
     try expect(result.matches(&state, &decl, 1) and !result.matches(&state, &decl, 0));
     decl.return_ty = .u64;
@@ -3952,4 +4023,69 @@ test "text dispatch: a single read keeps the actual generation owed until its ow
     try expect(gate.advance(scope, release, null, seen));
     try expect(gate.record(scope, receipt) and gate.seal() != null);
     try expect(!visit.live(&sender, caller.id));
+}
+
+test "text dispatch: terminal computation needs the same committed producer and result" {
+    const expect = testing.expect;
+    const T = ExitCoverage;
+    var domain: ledger.Session = .{};
+    var other: ledger.Session = .{};
+    const decl = sig.FunctionSig{
+        .id = 3,
+        .name = "charge",
+        .params = &.{},
+        .reg_ids = &.{31},
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .i64,
+        .return_cap = null,
+    };
+    // Abstract normal producer and a separate, equally valued fact.
+    // A total alone cannot distinguish them.
+    var sites: [3]isa.Instruction = undefined;
+    sites[1] = isa.makeInstruction(.op, 1, 1, null, "");
+    sites[1].op_kind = .add;
+    sites[1].operands = .{ .{ .reg = 31 }, .{ .imm_i64 = 7 }, .{ .imm_i64 = 3 }, .none };
+    const scope = ExitPlan.Scope{ .issuer = &sites, .input = &sites, .decl = &decl };
+    const plan = ExitPlan{ .scope = scope, .calculation = Calculation.capture(&sites[1]).? };
+    const issued = Calculated{
+        .dest = .{ .scope = decl.id, .at = 0, .symbol = 31, .domain = &domain, .ty = .i64 },
+        .expression = plan.calculation.?,
+    };
+    const row = T.Receipt{
+        .terminal = &sites[2],
+        .result = .{
+            .scope = decl.id,
+            .domain = &domain,
+            .ty = .i64,
+            .source = .{ .binding = .{ .name = "total", .at = 0, .calculated = issued } },
+        },
+        .discharge = null,
+    };
+    const step = plan.obligation(0).?;
+    var gate = T{ .plan = &plan };
+    var missing = gate;
+    try expect(!missing.record(scope, row) and missing.seal() == null);
+    var alternate = issued;
+    alternate.expression = Calculation.exact(.mul, 5, 2).?;
+    try expect(alternate.expression.value == issued.expression.value);
+    missing = gate;
+    try expect(!missing.advance(scope, step, null, .{ .number = alternate }));
+    missing = gate;
+    var same_site = sites[1];
+    try expect(!missing.advance(scope, .{ .computed = &same_site }, null, .{ .number = issued }));
+    try expect(gate.advance(scope, step, null, .{ .number = issued }));
+    try expect(gate.seal() == null);
+    missing = gate;
+    try expect(!missing.advance(scope, step, null, .{ .number = issued }));
+    var foreign = issued;
+    foreign.dest.domain = &other;
+    for ([_]?Calculated{ null, alternate, foreign }) |value| {
+        var copy = row;
+        copy.result.source.binding.calculated = value;
+        missing = gate;
+        try expect(!missing.record(scope, copy) and missing.seal() == null);
+    }
+    try expect(gate.record(scope, row) and gate.seal() != null);
 }

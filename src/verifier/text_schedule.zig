@@ -458,6 +458,11 @@ test "text dispatch: the actual scalar exit receipt is required across all chunk
     }
 }
 
+// Keep a fully scheduled but out-of-domain sibling when exact sums
+// qualify. A module never earns admission from just its other bodies.
+const plainSibling = "@export quote(value: i64) -> i64:\n    return value\n\n";
+const sumSibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
+
 test "text dispatch: a native strict permit belongs to three live slices of one verification" {
     const a = std.testing.allocator;
     const verify = @import("free_annotated_slice.zig").verifyForEmission;
@@ -493,8 +498,10 @@ test "text dispatch: a native strict permit belongs to three live slices of one 
 
     // A second, otherwise fully scheduled body keeps the entire module
     // on compatibility if that body is outside the initial strict domain.
-    const sibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
-    for ([_][]const u8{ sibling ++ source, source ++ "\n" ++ sibling }) |text| {
+    const sibling = plainSibling;
+    for ([_][]const u8{
+        sibling ++ source, source ++ "\n" ++ sibling, sumSibling ++ source, source ++ "\n" ++ sumSibling,
+    }, [_]bool{ false, false, true, true }) |text, strict| {
         var mixed = try @import("../flattener.zig").flatten(a, text);
         defer mixed.deinit(a);
         var result = switch (try verify(a, mixed.instructions, mixed.const_decls, .{ .jobs = 2 })) {
@@ -502,7 +509,8 @@ test "text dispatch: a native strict permit belongs to three live slices of one 
             .trap => return error.TestUnexpectedResult,
         };
         defer result.checked.deinit(a);
-        try std.testing.expect(result.admission == .compatibility);
+        try std.testing.expectEqual(strict, result.admission == .strict);
+        if (strict) try result.admission.strict.require(mixed.instructions, &result.checked);
     }
 }
 
@@ -520,8 +528,10 @@ test "text dispatch: direct heap leaves use one real discharge per function" {
     ;
     const rate = "@export rate() -> i32:\n    parcel = alloc 8\n    !parcel\n    return 3\n";
     const literal = "@main() -> i32:\n    return 0\n";
-    const fee = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n";
-    for ([_][]const u8{ basic ++ rate ++ literal, rate ++ basic, basic ++ fee, fee ++ rate }, [_]bool{ true, true, false, false }) |source, strict| {
+    const fee = plainSibling;
+    for ([_][]const u8{
+        basic ++ rate ++ literal, rate ++ basic, basic ++ sumSibling, sumSibling ++ rate, basic ++ fee, fee ++ rate,
+    }, [_]bool{ true, true, true, true, false, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -551,8 +561,10 @@ test "text dispatch: direct integer locals and a released heap share a strict le
         \\
     ;
     const quantity = "@export quantity(value: i32) -> i32:\n    count = value\n    return count\n";
-    const fee = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n";
-    for ([_][]const u8{ shipment ++ quantity, quantity ++ shipment, shipment ++ fee, fee ++ shipment }, [_]bool{ true, true, false, false }) |source, strict| {
+    const fee = plainSibling;
+    for ([_][]const u8{
+        shipment ++ quantity, quantity ++ shipment, shipment ++ sumSibling, sumSibling ++ shipment, shipment ++ fee, fee ++ shipment,
+    }, [_]bool{ true, true, true, true, false, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -589,11 +601,12 @@ test "text dispatch: independently released forward exits in either source order
         \\
     ;
     const literal = "@main() -> i32:\n    return 0\n\n";
-    const sibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
+    const sibling = plainSibling;
     for ([_][]const u8{
         head ++ basic ++ express,                    literal ++ head ++ express ++ basic,
         head ++ express ++ basic ++ "\n" ++ literal, sibling ++ head ++ basic ++ express,
-    }, [_]bool{ true, true, true, false }) |source, strict| {
+        sumSibling ++ head ++ basic ++ express,
+    }, [_]bool{ true, true, true, false, true }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -637,10 +650,10 @@ test "text dispatch: one verified shared exit in both lexical orders" {
     const normal = head ++ basic ++ express ++ common;
     const reverse = head ++ express ++ basic ++ common;
     const literal = "@main() -> i32:\n    return 0\n\n";
-    const sibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
+    const sibling = plainSibling;
     for ([_][]const u8{
-        normal, reverse, literal ++ normal, reverse ++ "\n" ++ literal, sibling ++ normal,
-    }, [_]bool{ true, true, true, true, false }) |source, strict| {
+        normal, reverse, literal ++ normal, reverse ++ "\n" ++ literal, sibling ++ normal, sumSibling ++ normal,
+    }, [_]bool{ true, true, true, true, false, true }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -685,10 +698,10 @@ test "text dispatch: opposite orders preserve both separately acquired alternati
     const normal = head ++ basic ++ express ++ common;
     const reverse = head ++ express ++ basic ++ common;
     const literal = "@main() -> i32:\n    return 0\n\n";
-    const sibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
+    const sibling = plainSibling;
     for ([_][]const u8{
-        normal, reverse, literal ++ normal, reverse ++ "\n" ++ literal, sibling ++ normal,
-    }, [_]bool{ true, true, true, true, false }) |source, strict| {
+        normal, reverse, literal ++ normal, reverse ++ "\n" ++ literal, sibling ++ normal, sumSibling ++ normal,
+    }, [_]bool{ true, true, true, true, false, true }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -728,8 +741,8 @@ test "text dispatch: strict loop permit requires one confirmed invariant in both
         prefix ++ "    next_flag = 1\n    br again -> L_DONE, L_ROUND\n" ++ tail,
     }) |source| {
         const literal = "@main() -> i32:\n    return 0\n\n";
-        const sibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
-        for ([_][]const u8{ "", literal, sibling }, [_]bool{ true, true, false }) |extra, strict| {
+        const sibling = plainSibling;
+        for ([_][]const u8{ "", literal, sibling, sumSibling }, [_]bool{ true, true, false, true }) |extra, strict| {
             const combined = try std.mem.concat(a, u8, &.{ extra, source });
             defer a.free(combined);
             var flat = try @import("../flattener.zig").flatten(a, combined);
@@ -764,8 +777,10 @@ test "text dispatch: strict scalar question requires a checked leaf and both rea
         \\    !stamp
         \\    return amount
     ;
-    const extra = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
-    for ([_][]const u8{ leaf ++ "\n\n" ++ caller, caller ++ "\n\n" ++ leaf, leaf, extra ++ leaf ++ "\n\n" ++ caller }, [_]bool{ true, true, false, false }) |source, strict| {
+    const extra = plainSibling;
+    for ([_][]const u8{
+        leaf ++ "\n\n" ++ caller, caller ++ "\n\n" ++ leaf, leaf, extra ++ leaf ++ "\n\n" ++ caller, sumSibling ++ leaf ++ "\n\n" ++ caller,
+    }, [_]bool{ true, true, false, false, true }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(alloc, source);
         defer flat.deinit(alloc);
         for ([_]usize{ 1, 2 }) |jobs| {
