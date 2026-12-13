@@ -2128,6 +2128,10 @@ pub const ExitPlan = struct {
     }
 };
 
+fn onlyChange(changes: []const regs.RegStateChange, at: u32, before: u16, after: u16) bool {
+    return changes.len == 1 and changes[0].reg == at and changes[0].before == before and changes[0].after == after;
+}
+
 // The typed delta for retiring an owner and populating a fresh slot is
 // common to handoff and assignment. It says nothing about who holds the
 // resource afterwards. Only the ledger can establish that distinction.
@@ -2169,8 +2173,7 @@ pub const ReadVisit = struct {
     field: ?IntegerField,
 
     fn change(step: regs.AnnotatedInstruction, at: u32, before: u16, after: u16) bool {
-        const delta = step.delta.changes;
-        return delta.len == 1 and delta[0].reg == at and delta[0].before == before and delta[0].after == after;
+        return onlyChange(step.delta.changes, at, before, after);
     }
 
     fn direct(parsed: *const @import("../referee/call.zig").ParsedCall) bool {
@@ -2403,11 +2406,10 @@ pub const ExitCoverage = struct {
         return .{ .issuer = vb.metadata, .decl = actual, .input = rest[0..self.plan.scope.input.len] };
     }
 
-    // LocalPlan.commit has already verified calls, stores and the scalar
-    // result against their typed deltas. Only the two local resource
-    // actions also need an exact delta here. Capture before advancing
-    // the real edge cursor; never certify by scanning the syntax again.
-    pub fn committedSender(self: *const ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan, changes: []const regs.RegStateChange) !void {
+    // LocalPlan.commit has already checked the exact typed delta. At
+    // this call edge additionally bind the root and the read contract's
+    // plain active mask, then retain the actual changes for the join.
+    pub fn committedSender(self: *const ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan, before: []const u16, changes: []const regs.RegStateChange) !void {
         if (self.plan.send == null) return;
         const scope = self.current(vb) orelse return error.WrongTextDeclaration;
         if (!std.meta.eql(scope, self.plan.scope)) return error.WrongTextDeclaration;
@@ -2417,12 +2419,10 @@ pub const ExitCoverage = struct {
         const slot = connection.proof orelse return error.MissingTextSender;
         if (slot.finished != null or slot.final != .pending) return error.WrongTextSender;
         const ok = switch (action) {
-            .action => |op| changes.len == 1 and changes[0].reg == point.root and
-                point.root < vb.state.len and changes[0].after == vb.state[point.root] and switch (op) {
-                .acquire => |owner| owner.at == point.root and changes[0].before == 0 and
-                    (connection.read_offset == null or changes[0].after == maskOf(.active)),
-                .release => |ref| ref.place == point.root and changes[0].before == maskOf(.active) and
-                    changes[0].after == maskOf(.consumed),
+            .action => |op| switch (op) {
+                .acquire => |owner| owner.at == point.root and point.root < vb.state.len and
+                    (connection.read_offset == null or vb.state[point.root] == maskOf(.active)),
+                .release => |ref| ref.place == point.root and point.root < before.len and before[point.root] == maskOf(.active),
                 else => false,
             },
             .inspect => |read| read.edge == connection,
@@ -3219,7 +3219,11 @@ pub const ScalarAccess = struct {
 /// in this verification session, not a line or an allocation identifier.
 pub const LocalEvidence = struct {
     frozen: ?Calculation = null,
-    strict_assignment: ?*const isa.Instruction = null,
+    strict_owner: ?struct {
+        item: *const isa.Instruction,
+        before: []const u16,
+        default_immutable: bool,
+    } = null,
     visit: ?ReadVisit = null,
     one_way: ?Handoff = null,
     previous_field: ?IntegerField = null,
@@ -3311,6 +3315,52 @@ pub const LocalPlan = union(enum) {
         if (at >= after.len or after[at] != maskOf(.consumed)) return error.MissingConsumption;
     }
 
+    /// Bind the localized instruction, the real pre/post masks and the
+    /// exact delta before mutating the ledger. Only a move has a token
+    /// that must still be local after commit. The compatibility and
+    /// induction paths retain their existing postcondition checks.
+    fn checkOwner(action: ledger.Action, evidence: LocalEvidence, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !?ledger.Ledger.Single {
+        if (evidence.strict_owner) |typed| {
+            if (typed.before.len != after.len or state.incomplete or state.trial != null) return error.MissingEvidence;
+        }
+        switch (action) {
+            .acquire => |op| {
+                try expectOwner(after, op.at);
+                const typed = evidence.strict_owner orelse return null;
+                const mask = regs.allocDefaultMask(typed.default_immutable);
+                if (typed.item.kind != .alloc or try place(typed.item.operands[0]) != op.at or op.origin != .heap or
+                    state.bindings.contains(op.at) or typed.before[op.at] != 0 or after[op.at] != mask or
+                    !onlyChange(changes, op.at, 0, mask)) return error.UnexpectedChange;
+            },
+            .release => |ref| {
+                try expectConsumed(after, ref.place);
+                const typed = evidence.strict_owner orelse return null;
+                const prior = typed.before[ref.place];
+                // A receiver formal is plain active. A local owner may
+                // also be an immutable binding, unlike hard const data.
+                if (typed.item.kind != .release or try place(typed.item.operands[0]) != ref.place or
+                    (prior != maskOf(.active) and (prior != regs.allocDefaultMask(true) or state.localHeap(ref.place) == null)) or
+                    !onlyChange(changes, ref.place, prior, maskOf(.consumed))) return error.UnexpectedChange;
+            },
+            .move => |op| {
+                try expectConsumed(after, op.from.place);
+                try expectOwner(after, op.to);
+                const typed = evidence.strict_owner orelse return null;
+                const item = typed.item;
+                if (typed.default_immutable or !fieldTransparent(item) or item.operands[1].reg != op.from.place or item.operands[0].reg != op.to or
+                    state.bindings.contains(op.to) or typed.before[op.from.place] != maskOf(.active) or
+                    typed.before[op.to] != 0 or after[op.to] != maskOf(.active) or
+                    !retiredInto(op.from.place, op.to, maskOf(.active), changes)) return error.UnexpectedChange;
+                try evidence.checkRoot(after, op.to, 0, null);
+                const prior = ledger.Ledger.Single.captureAt(state, .heap, op.from.place) orelse return error.MissingProof;
+                if (!prior.ref.same(op.from)) return error.StaleBinding;
+                return prior;
+            },
+            .lend, .end, .handoff => return error.WrongSite,
+        }
+        return null;
+    }
+
     fn checkArgument(evidence: LocalEvidence, from: ledger.Ref, target: ledger.Formal) !void {
         const argument = evidence.argument orelse return error.MissingProof;
         if (argument.scope != evidence.scope) return error.MissingScope;
@@ -3365,21 +3415,7 @@ pub const LocalPlan = union(enum) {
             .action => |a| {
                 var moving: ?ledger.Ledger.Single = null;
                 switch (a) {
-                    .acquire => |op| try expectOwner(after, op.at),
-                    .move => |op| {
-                        try expectConsumed(after, op.from.place);
-                        try expectOwner(after, op.to);
-                        if (evidence.strict_assignment) |item| {
-                            if (!fieldTransparent(item) or item.operands[1].reg != op.from.place or item.operands[0].reg != op.to or
-                                state.bindings.contains(op.to) or after[op.to] != maskOf(.active) or
-                                !retiredInto(op.from.place, op.to, maskOf(.active), changes)) return error.UnexpectedChange;
-                            try evidence.checkRoot(after, op.to, 0, null);
-                            const prior = ledger.Ledger.Single.captureAt(state, .heap, op.from.place) orelse return error.MissingProof;
-                            if (!prior.ref.same(op.from)) return error.StaleBinding;
-                            moving = prior;
-                        }
-                    },
-                    .release => |ref| try expectConsumed(after, ref.place),
+                    .acquire, .move, .release => moving = try checkOwner(a, evidence, state, after, changes),
                     .lend => |op| {
                         if (op.scope == null or op.scope != evidence.scope) return error.MissingScope;
                         const prior = try state.directCount(op.from);
@@ -3860,6 +3896,47 @@ test "text dispatch: integer fields retain the actual owner only with matching t
     try state.checkExit();
 }
 
+test "text dispatch: strict owner delta requires the exact operation and both masks before changing a duty" {
+    const expect = testing.expect;
+    const expectError = testing.expectError;
+    var allocation = isa.makeInstruction(.alloc, 1, 1, null, "");
+    allocation.operands[0] = .{ .reg = 0 };
+    var drop = isa.makeInstruction(.release, 2, 1, null, "");
+    drop.operands[0] = .{ .reg = 0 };
+    const spent = maskOf(.consumed);
+    for ([_]bool{ false, true }) |immutable| {
+        var session: ledger.Session = .{};
+        var state = session.start(testing.allocator);
+        defer state.deinit();
+        const live = regs.allocDefaultMask(immutable);
+        const acquire = LocalPlan{ .action = .{ .acquire = .{ .at = 0, .origin = .heap } } };
+        const start = LocalEvidence{ .strict_owner = .{ .item = &allocation, .before = &.{ 0, 0 }, .default_immutable = immutable } };
+        const plus = [_]regs.RegStateChange{
+            .{ .reg = 0, .before = 0, .after = live },
+            .{ .reg = 1, .before = 0, .after = live },
+        };
+        try expectError(error.UnexpectedChange, acquire.commit(start, &state, &.{ live, 0 }, &.{}));
+        try expectError(error.UnexpectedChange, acquire.commit(start, &state, &.{ live, 0 }, plus[1..]));
+        try expectError(error.UnexpectedChange, acquire.commit(start, &state, &.{ live, live }, &plus));
+        try expect(state.bindings.count() == 0 and state.resources.count() == 0);
+        try acquire.commit(start, &state, &.{ live, 0 }, plus[0..1]);
+        const token = state.localHeap(0).?;
+        const release = LocalPlan{ .action = .{ .release = state.current(0).?.ref } };
+        const end = LocalEvidence{ .strict_owner = .{ .item = &drop, .before = &.{ live, 0 }, .default_immutable = immutable } };
+        const minus = [_]regs.RegStateChange{.{ .reg = 0, .before = live, .after = spent }};
+        var wrong = end;
+        wrong.strict_owner.?.item = &allocation;
+        try expectError(error.UnexpectedChange, release.commit(wrong, &state, &.{ spent, 0 }, &minus));
+        wrong = end;
+        wrong.strict_owner.?.before = &.{ regs.allocDefaultMask(!immutable), 0 };
+        try expectError(error.UnexpectedChange, release.commit(wrong, &state, &.{ spent, 0 }, &minus));
+        try expectError(error.UnexpectedChange, release.commit(end, &state, &.{ spent, 0 }, &.{}));
+        try expect(state.localHeap(0) == token and state.outstanding() == 1);
+        try release.commit(end, &state, &.{ spent, 0 }, &minus);
+        try expect(state.resourcesReleased(0, 1));
+    }
+}
+
 test "text dispatch: strict assignment checks both deltas and keeps one outstanding identity" {
     var session: ledger.Session = .{};
     var state = session.start(testing.allocator);
@@ -3871,7 +3948,12 @@ test "text dispatch: strict assignment checks both deltas and keeps one outstand
     var assignment = isa.makeInstruction(.assign, 1, 1, null, "");
     assignment.operands[0] = .{ .reg = 1 };
     assignment.operands[1] = .{ .reg = 0 };
-    const evidence = LocalEvidence{ .strict_assignment = &assignment, .scope = 5, .locks = &.{ 0, 0 }, .origins = &.{ null, null } };
+    const evidence = LocalEvidence{
+        .strict_owner = .{ .item = &assignment, .before = &.{ active, 0 }, .default_immutable = false },
+        .scope = 5,
+        .locks = &.{ 0, 0 },
+        .origins = &.{ null, null },
+    };
     const plan = try planLocal(&state, &assignment, &.{ active, 0 }, &.{ 0, 0 }, evidence);
     const delta = [_]regs.RegStateChange{
         .{ .reg = 0, .before = active, .after = spent },

@@ -770,7 +770,12 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         null;
     var evidence = text_effects.LocalEvidence{
         .frozen = frozen,
-        .strict_assignment = if (joins.exits != null and item.kind == .assign) &item else null,
+        // Trial-local names may be rebound on a backedge. Keep the
+        // established induction contract separate from fresh local slots.
+        .strict_owner = if (joins.exits != null and joins.exits.?.plan.loop == null)
+            .{ .item = &item, .before = snapshot_before, .default_immutable = vb.default_immutable }
+        else
+            null,
         .visit = if (joins.exits) |*gate| try gate.visit(vb, &item, &joins.integers, previous_field, .before) else null,
         .one_way = if (joins.exits) |*gate| gate.one_way else null,
         .previous_field = previous_field,
@@ -936,7 +941,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
                 else => trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "local ownership transition lacks matching evidence", null),
             };
         };
-        if (joins.exits) |*gate| try gate.committedSender(vb, &vb.instructions[inst_idx], step, delta.changes);
+        if (joins.exits) |*gate| try gate.committedSender(vb, &vb.instructions[inst_idx], step, snapshot_before, delta.changes);
         event.* = try joins.step(vb, &vb.instructions[inst_idx], &item, step, previous_field);
     }
     try vb.annotated.append(.{

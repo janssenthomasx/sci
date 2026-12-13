@@ -600,15 +600,17 @@ test "text dispatch: direct heap leaves use one real discharge per function" {
     }, [_]bool{ true, true, true, true, false, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
-        for ([_]usize{ 1, 2 }) |jobs| {
-            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+        // Local owners can be immutable. Ending a view is still a
+        // separate typed action, not a release of its owner.
+        for ([_]bool{ false, true }) |immutable| for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs, .default_immutable = immutable })) {
                 .ok => |ok| ok,
                 .trap => return error.TestUnexpectedResult,
             };
             defer out.checked.deinit(a);
             try std.testing.expectEqual(strict, out.admission == .strict);
             if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
-        }
+        };
     }
 }
 
