@@ -413,13 +413,27 @@ pub fn checkCallerBorrowJoin(vb: *const VerifyBodyCtx, item: inst.Instruction, e
 
 pub const ExitKind = enum { ordinary, early, other_block_end };
 
+fn plainValueExit(exit: ExitKind, decl: *const sig.FunctionSig) bool {
+    if (exit == .other_block_end or (exit == .early and !decl.return_fallible)) return false;
+    return (decl.return_cap orelse .by_value) == .by_value and decl.return_nominal == null and sig.isScalarPrimType(decl.return_ty);
+}
+
+// An allocation that is still owned here must be accounted for on
+// this path (R4/R20). No site proof means unknown, never consumed.
+fn currentLocalOwner(exit: ExitKind, decl: *const sig.FunctionSig, site: ?usize, owner: LabelStateChange) bool {
+    if (site == null or !plainValueExit(exit, decl)) return false;
+    if (owner.reg < decl.params.len or owner.reg >= decl.reg_ids.len) return false;
+    if (owner.flags != 0 or owner.locks != 0 or owner.origins != null) return false;
+    if (owner.interior_parent != null or owner.interior_root != null or owner.interior_first_child != null) return false;
+    return owner.state == maskOf(.active) or owner.state == (maskOf(.active) | maskOf(.immutable));
+}
+
 // R4/R5/R18: a scalar return cannot carry either side of a current
 // local loan. A function-wide consumption bit says nothing about when
 // this view was bound. Require evidence from BOTH live slots; the
 // declaration alone does not establish that this is the entry value.
 fn currentOwnerLoan(exit: ExitKind, decl: *const sig.FunctionSig, view: LabelStateChange, owner: LabelStateChange) bool {
-    if (exit == .other_block_end or (exit == .early and !decl.return_fallible)) return false;
-    if ((decl.return_cap orelse .by_value) != .by_value or decl.return_nominal != null or !sig.isScalarPrimType(decl.return_ty)) return false;
+    if (!plainValueExit(exit, decl)) return false;
     if (decl.params.len != decl.param_ids.len or owner.reg >= decl.params.len or owner.reg >= decl.reg_ids.len) return false;
     if (view.reg < decl.params.len or view.reg >= decl.reg_ids.len or view.origins != owner.reg) return false;
     if (decl.param_ids[owner.reg] != decl.reg_ids[owner.reg] or decl.reg_ids[view.reg] == decl.reg_ids[owner.reg]) return false;
@@ -477,7 +491,11 @@ pub fn exitRegisterSettled(vb: *const VerifyBodyCtx, idx: usize, exit: ExitKind)
     if (idx >= vb.consumed_in_function.len or !vb.consumed_in_function[idx]) return false;
     // Only narrow the legacy fallback. A settled or exempt register
     // above must never acquire an obligation from function history.
-    if ((mask & maskOf(.borrow_view)) != 0 and vb.isOrdinaryTextBody()) {
+    if (!vb.isOrdinaryTextBody()) return true;
+    if (vb.heap_sites.get(idx)) |site| {
+        if (currentLocalOwner(exit, &vb.current_sig.?, site, liveBinding(vb, @intCast(idx)))) return false;
+    }
+    if ((mask & maskOf(.borrow_view)) != 0) {
         if (vb.origins[idx]) |origin| {
             if (origin < vb.state.len and currentOwnerLoan(exit, &vb.current_sig.?, liveBinding(vb, @intCast(idx)), liveBinding(vb, origin))) return false;
         }
@@ -539,6 +557,15 @@ test "text exit: current owner loan needs two agreeing live bindings" {
         .param_ids = &.{11},
         .reg_ids = &.{ 11, 14, 19 },
     };
+    var local = LabelStateChange{ .reg = 2, .state = maskOf(.active), .flags = 0, .locks = 0 };
+    try expect(currentLocalOwner(.ordinary, &decl, 2, local));
+    try expect(!currentLocalOwner(.ordinary, &decl, null, local));
+    try expect(!currentLocalOwner(.other_block_end, &decl, 2, local));
+    local.state = maskOf(.active) | maskOf(.immutable);
+    try expect(currentLocalOwner(.early, &decl, 2, local));
+    local.state = maskOf(.consumed);
+    try expect(!currentLocalOwner(.ordinary, &decl, 2, local));
+
     const view = LabelStateChange{ .reg = 1, .state = maskOf(.active) | maskOf(.borrow_view), .flags = 0, .origins = 0, .locks = 0 };
     var owner = LabelStateChange{ .reg = 0, .state = maskOf(.locked_read), .flags = 0, .locks = 1 };
     for ([_]ExitKind{ .ordinary, .early }) |exit| {
