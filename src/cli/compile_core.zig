@@ -38,7 +38,7 @@ const writeMemoryStageSampleForOptions = @import("compile.zig").writeMemoryStage
 const CompileOk = @import("types.zig").CompileOk;
 const Source = struct { source_path: []const u8, options: CompileOptions };
 
-const EmitKind = enum { object, executable };
+const EmitKind = @import("text_unit.zig").Product(@import("types.zig").LibContract, @import("types.zig").LibKind);
 const NativeRequest = struct {
     kind: EmitKind,
     source: Source,
@@ -64,14 +64,18 @@ const NativeInput = union(enum) {
 
     // Consume once per module, before any sharding. All emit workers
     // borrow the same checked result, never a separate receipt or flat.
-    pub fn take(self: *NativeInput, allocator: std.mem.Allocator, job: *NativeJob, comptime kind: EmitKind, stderr: anytype) !?*const CompileOk {
-        if (job.request.kind != kind) return error.WrongCompilation;
+    pub fn take(self: *NativeInput, allocator: std.mem.Allocator, job: *NativeJob, comptime kind: std.meta.Tag(EmitKind), stderr: anytype) !?*const CompileOk {
+        if (std.meta.activeTag(job.request.kind) != kind) return error.WrongCompilation;
         const binary = std.mem.endsWith(u8, job.request.source.source_path, ".sab");
         const result: *const CompileOk = switch (self.*) {
             .text => |*unit| if (!binary) try unit.take(job) else return error.WrongCompilation,
             .binary => |*other| if (binary) other else return error.WrongCompilation,
         };
-        const cmd = if (kind == .executable) "sa build-exe" else "sa build-obj";
+        const cmd = switch (kind) {
+            .object => "sa build-obj",
+            .executable => "sa build-exe",
+            .library => "sa build-lib",
+        };
         @import("compile.zig").rejectNpmBindsUnlessJs(cmd, &result.flat, stderr) catch return null;
 
         // Keep the original executable memory seam: after the last flat
@@ -322,7 +326,7 @@ fn compileFor(
 
     const verifier = @import("compile.zig").SourceVerifier.text;
     const content_hash = verifier.digest(&flat, options.default_immutable);
-    // For build-obj/exe, markers measure reuse only. After transforms the
+    // For native builds, markers measure reuse only. After transforms the
     // current text verifier must produce the actual annotations, symbols
     // and signatures. Other consumers retain their existing fast path.
     const verdict_hit = incr_verify.isVerified(content_hash, "build-exe");

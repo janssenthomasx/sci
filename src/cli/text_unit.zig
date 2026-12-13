@@ -4,6 +4,16 @@
 //! produced payload, stream digest or cache verdict as evidence.
 const std = @import("std");
 
+// A library build also borrows the exact parsed export contract. This
+// binds a request, not a statement that external ABI pairs were audited.
+pub fn Product(comptime Contract: type, comptime Linkage: type) type {
+    return union(enum) {
+        object,
+        executable,
+        library: struct { contract: *const Contract, linkage: Linkage },
+    };
+}
+
 pub fn Job(comptime Request: type, comptime Checked: type, comptime verify: fn (std.mem.Allocator, Request) anyerror!Checked) type {
     const Payload = @FieldType(Checked, "ok");
     return struct {
@@ -46,7 +56,7 @@ pub fn Job(comptime Request: type, comptime Checked: type, comptime verify: fn (
 const ExampleRequest = struct {
     module: []const u8,
     immutable: bool,
-    kind: enum { object, executable } = .object,
+    kind: Product(u32, enum { shared, static }) = .object,
 };
 const ExampleResult = union(enum) { ok: struct { annotations: usize }, trap: void };
 fn exampleCheck(_: std.mem.Allocator, request: ExampleRequest) !ExampleResult {
@@ -97,4 +107,24 @@ test "text unit: bind the emitter and share one result across its readers" {
     const readers = [_]@TypeOf(shared){ shared, shared };
     try std.testing.expectError(error.WrongCompilation, current.take(&exe));
     for (readers) |reader| try std.testing.expectEqual(6, reader.annotations);
+}
+
+test "text unit: library linkage and the exact parsed interface are bound" {
+    var contracts = [_]u32{ 2, 2 };
+    const request = ExampleRequest{
+        .module = "orders",
+        .immutable = false,
+        .kind = .{ .library = .{ .contract = &contracts[0], .linkage = .static } },
+    };
+    var first = Example{ .request = request };
+    const a = (try first.run(std.testing.allocator)).ok;
+    first.request.kind.library.contract = &contracts[1];
+    try std.testing.expectError(error.WrongCompilation, a.take(&first));
+    var second = Example{ .request = request };
+    const b = (try second.run(std.testing.allocator)).ok;
+    second.request.kind.library.linkage = .shared;
+    try std.testing.expectError(error.WrongCompilation, b.take(&second));
+    var matched = Example{ .request = request };
+    const c = (try matched.run(std.testing.allocator)).ok;
+    try std.testing.expectEqual(6, (try c.take(&matched)).annotations);
 }

@@ -1,5 +1,5 @@
 const std = @import("std");
-const compileSource = @import("compile.zig").compileSource;
+const core = @import("compile_core.zig");
 const LibContractParam = @import("types.zig").LibContractParam;
 const ensureParentDir = @import("compile.zig").ensureParentDir;
 const LibTargetFamily = @import("types.zig").LibTargetFamily;
@@ -22,7 +22,6 @@ const sab = @import("../sab.zig");
 const plugins = @import("../plugins.zig");
 const DiagnosticsMode = @import("types.zig").DiagnosticsMode;
 const printTrapReport = @import("errors.zig").printTrapReport;
-const rejectNpmBindsUnlessJs = @import("compile.zig").rejectNpmBindsUnlessJs;
 const stdRootFromEnv = @import("cache.zig").stdRootFromEnv;
 const saStdArchivePathForTarget = @import("compile.zig").saStdArchivePathForTarget;
 const sizeBitsForTriple = @import("compile.zig").sizeBitsForTriple;
@@ -181,16 +180,24 @@ pub fn executeBuildLib(allocator: std.mem.Allocator, source_path: []const u8, ou
     }
 
     // 3. Compile the (possibly generated) source to a verified module.
-    const compiled = try compileSource(allocator, compile_path, compile_options);
+    // Keep this exact parsed contract alive for the job and subsequent
+    // header, API-table and linker steps. Verify the actual SA input.
+    var job = core.NativeJob{ .request = .{
+        .kind = .{ .library = .{ .contract = &contract, .linkage = kind } },
+        .source = .{ .source_path = compile_path, .options = compile_options },
+        .debug = debug,
+        .optimization = optimization,
+        .incremental = false,
+    } };
+    var compiled = try core.compileNative(allocator, &job);
     switch (compiled) {
         .trap => |report| {
             try printTrapReport(stderr, report, diagnostics_mode);
             return 1;
         },
-        .ok => |ok| {
-            var owned = ok;
-            defer owned.deinit(allocator);
-            rejectNpmBindsUnlessJs("sa build-lib", &owned.flat, stderr) catch return 1;
+        .ok => |*unit| {
+            defer unit.deinit(allocator);
+            const owned = try unit.take(allocator, &job, .library, stderr) orelse return 1;
             const emit_std_root = try stdRootFromEnv(allocator);
             defer allocator.free(emit_std_root);
             const std_archive_path = saStdArchivePathForTarget(allocator, compile_options.target_triple) catch |err| {
