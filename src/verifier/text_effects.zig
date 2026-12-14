@@ -9094,6 +9094,142 @@ test "text dispatch: receipt DAG orders actual dependencies once, independent of
     }
 }
 
+test "text dispatch: an ordered value cut needs a settled edge but a live earlier result" {
+    // Dependency and integer states only. No instructions, worker, call
+    // authority or language admission. Even *identical* scalar arguments
+    // must have separate windows, result bindings and one-use receipts.
+    const Proof = ExitPlan.CallProof;
+    const Value = Proof.PlainValue;
+    const expect = testing.expect;
+    const Cut = struct {
+        graph: Proof.Plan,
+        windows: [2]ExitPlan.ValueEdge,
+        outputs: [2]IntegerBinding,
+        before: [2]regs.LabelStateChange,
+        consumed: u32,
+
+        fn matches(self: *const @This(), at: u32, required: IntegerFacts.Expected) bool {
+            return IntegerFacts.accepts(.{
+                .reg = at,
+                .state = if (at == self.consumed) maskOf(.consumed) else maskOf(.active),
+                .flags = regs.regFlagEphemeralScalar,
+                .locks = 0,
+            }, required);
+        }
+
+        // Immediately before the last receipt, with a single frozen
+        // input. Represent the preceding receipt as an assumption only.
+        fn consistent(self: *const @This(), facts: *const IntegerFacts, state: *const ledger.Ledger, decl: *const sig.FunctionSig) bool {
+            const leaf = self.graph.first orelse return false;
+            var prev: ?*Proof = null;
+            var next = leaf.node.state.next;
+            for (self.windows, self.outputs, 0..) |window, out, i| {
+                const slot = next orelse return false;
+                if (slot.node.recipient != leaf or slot.node.earlier != prev or window.target != leaf.node.definition or
+                    out.at != decl.params.len + i or !std.meta.eql(out, facts.lookup(state, decl, out.at) orelse return false))
+                    return false;
+                if (self.before[i].reg != out.at or !IntegerFacts.accepts(self.before[i], .fresh)) return false;
+                // The two fields used by ownsWindow, never a finished end.
+                var view: Value = undefined;
+                view.signature = decl.*;
+                view.arguments = window.arguments;
+                if (!self.graph.ownsWindow(slot, window, &view) or slot.node.window.?.start != i) return false;
+                const input = facts.frozenInput(window.positions[0]) orelse return false;
+                const arg = window.arguments[0];
+                if (arg.position != 0 or arg.source.formal != input.at or arg.source.slot != input.at or
+                    arg.source.symbol != input.symbol or arg.source.ty != input.ty) return false;
+                if (i + 1 < self.windows.len) {
+                    if (slot.final != .value or !std.meta.eql(slot.final.value, arg.source)) return false;
+                } else if (slot.final != .pending) return false;
+                next = slot.node.state.next;
+                prev = slot;
+            }
+            const last = self.outputs[self.outputs.len - 1];
+            return next == null and facts.partition(state, decl, .{ .returned = last.at, .named = last.symbol }, self);
+        }
+    };
+
+    var session: ledger.Session = .{};
+    var book = session.start(testing.allocator);
+    defer book.deinit();
+    const decl = sig.FunctionSig{
+        .id = 0,
+        .name = "amounts",
+        .kind = .normal,
+        .params = &.{.{ .name = "base", .ty = .i32, .cap = .by_value }},
+        .param_ids = &.{8},
+        .reg_ids = &.{ 8, 21, 30 },
+        .return_ty = .i32,
+        .return_cap = null,
+        .entry_inst_idx = 0,
+        .is_ffi_wrapper = false,
+    };
+    var facts = IntegerFacts{ .initial = IntegerBinding.formal(&book, &decl, 0).? };
+    defer facts.deinit(testing.allocator);
+    var slots: [3]Proof = @splat(.{});
+    const last = &slots[0];
+    const first = &slots[1];
+    const leaf = &slots[2];
+    leaf.node.definition = 1;
+    last.node.earlier = first;
+    var positions = [_]u32{ 0, 0 };
+    var args: [2]Value.Argument = @splat(.{
+        .position = 0,
+        .formal_symbol = 41,
+        .source = .{ .slot = 0, .formal = 0, .symbol = 8, .ty = .i32 },
+    });
+    var cut = Cut{
+        .graph = .{ .slots = &slots, .first = null, .positions = &positions, .arguments = &args },
+        .windows = undefined,
+        .outputs = undefined,
+        .before = undefined,
+        .consumed = 2,
+    };
+    for ([_]*Proof{ first, last }, 0..) |slot, i| {
+        slot.node.recipient = leaf;
+        slot.node.window = .{ .caller = decl.id, .start = i };
+        cut.windows[i] = .{ .target = 1, .proof = slot, .positions = positions[i..][0..1], .arguments = args[i..][0..1] };
+        cut.outputs[i] = IntegerBinding.named(&book, &decl, @intCast(1 + i), .i32).?;
+        cut.before[i] = .{ .reg = cut.outputs[i].at, .state = 0, .flags = 0, .locks = 0 };
+        try facts.remember(testing.allocator, cut.outputs[i]);
+    }
+    cut.graph.first = try Proof.Plan.order(&slots);
+    try testing.expectError(error.Occupied, facts.remember(testing.allocator, cut.outputs[0]));
+    const terminal = IntegerFacts.Terminal{ .returned = 2, .named = 30 };
+    try expect(facts.partition(&book, &decl, terminal, &cut));
+    try expect(!cut.consistent(&facts, &book, &decl)); // predecessor pending
+    first.final = .{ .value = args[0].source };
+    try expect(cut.consistent(&facts, &book, &decl));
+    // None of these changes affects the ordinary terminal partition.
+    const local: ExitPlan.LocalDeclaration = .{};
+    const Change = enum { predecessor, role, origin, slice, read_local, occupied, repeated, spent };
+    for (std.enums.values(Change)) |change| {
+        var altered = cut;
+        defer {
+            last.node.earlier = first;
+            first.final = .{ .value = args[0].source };
+            positions[1] = 0;
+            last.final = .pending;
+        }
+        switch (change) {
+            .predecessor => last.node.earlier = null,
+            .role => first.final = .{ .local_leaf = &local },
+            .origin => first.final.value.symbol = 21,
+            .slice => altered.windows[1].arguments = cut.windows[0].arguments,
+            .read_local => positions[1] = cut.outputs[0].at,
+            .occupied => altered.before[1].state = maskOf(.active),
+            .repeated => altered.outputs[1] = cut.outputs[0],
+            .spent => last.final = .{ .value = args[1].source },
+        }
+        try expect(facts.partition(&book, &decl, terminal, &altered));
+        try expect(!altered.consistent(&facts, &book, &decl));
+    }
+    cut.consumed = cut.outputs[0].at;
+    try expect(facts.partition(&book, &decl, .{ .returned = 1, .named = 21 }, &cut));
+    try expect(!cut.consistent(&facts, &book, &decl));
+    try expect(first.finished == null and last.finished == null and book.bindings.count() == 0);
+}
+
 test "text dispatch: receipt DAG rejects cycles, repeated roles and foreign dependencies before signing" {
     const Proof = ExitPlan.CallProof;
     var slots: [3]Proof = @splat(.{});
