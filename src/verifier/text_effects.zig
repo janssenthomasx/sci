@@ -1554,6 +1554,18 @@ pub const ExitPlan = struct {
         return .{ .name = name, .copy = true };
     }
 
+    // The plan describes the terminal, not which formal produced it.
+    // Only the leaf's own merged DirectInput can answer the latter. Use
+    // the live signature here, including after the header transfer.
+    fn valueTerminal(self: *const ExitPlan, decl: *const sig.FunctionSig) ?u32 {
+        const projected = self.inputProjection() orelse return null;
+        const body = self.scope.input;
+        if (self.receiptCount() != 0 or decl.kind != .normal or
+            decl.reg_ids.len != decl.params.len + @as(usize, @intFromBool(projected.copy)) or
+            body[0].kind != .func_decl or body[body.len - 1].kind != .return_) return null;
+        return projected.name;
+    }
+
     /// The complement of the direct ownership receipts, not a new type
     /// rule. Both ScalarAccess.confirm and ScalarResult.confirm authorize
     /// exactly zero or one edit. Copy it before worker storage is released.
@@ -2596,7 +2608,7 @@ pub const ExitPlan = struct {
         if (target == from.id or target >= metadata.sigs.items.len) return null;
         const to = &metadata.sigs.items[target];
         if (to.kind != .normal or !CallProof.PlainValue.ordinary(to) or to.return_ty != from.return_ty or
-            to.params.len != n or to.reg_ids.len != n) return null;
+            to.params.len != n or to.reg_ids.len < n or to.reg_ids.len > n + 1) return null;
         var sources: std.AutoHashMapUnmanaged(u32, sig.PrimType) = .empty;
         defer sources.deinit(a);
         for (from.params, 0..) |p, i| {
@@ -2632,10 +2644,8 @@ pub const ExitPlan = struct {
                 if (has_plain or edge.target == i or edge.target >= plans.len or plan.link() != null or
                     plan.leaf != null or plan.adjacent != null or plan.following != null) return i;
                 const to = &plans[edge.target];
-                const original = to.inputProjection() orelse return i;
-                if (original.copy or plan.scope.issuer != to.scope.issuer or to.receiptCount() != 0 or
-                    to.scope.decl.kind != .normal or to.scope.decl.id != edge.target or
-                    to.scope.input[0].kind != .func_decl or to.scope.input[1].kind != .return_) return i;
+                if (plan.scope.issuer != to.scope.issuer or to.scope.decl.id != edge.target or
+                    to.valueTerminal(to.scope.decl) == null) return i;
                 for ([_][]const isa.Instruction{ plan.scope.input, to.scope.input }) |body| {
                     for (body) |op| if (op.package_identity != null or op.package_source_sha256 != null) return i;
                 }
@@ -2913,7 +2923,7 @@ pub const ExitPlan = struct {
                         // proof. No pre-pass, receiver privilege or recheck
                         // of its body may substitute for that terminal.
                         if (plan.local_declaration != leaf or leaf.end != null or node.edge != null or
-                            plan.receiptCount() != 0 or (plan.inputProjection() orelse return error.MissingTextSource).copy)
+                            plan.valueTerminal(decl) == null)
                             return error.WrongTextReceiver;
                         continue;
                     }
@@ -2930,6 +2940,28 @@ pub const ExitPlan = struct {
                 receivers.strict = plans;
             }
 
+            // Every kind of call consumes one pending slot in this graph.
+            // The recipient must already hold the right kind of receipt,
+            // not merely be reachable. Its effect and the actual result
+            // source are checked separately by the corresponding contract.
+            fn ready(self: Plan, slot: *const CallProof) bool {
+                const node = &slot.node;
+                if (!node.belongs(self.slots) or node.state != .next or slot.final != .pending) return false;
+                if (node.definition != null) return node.recipient == null and node.earlier == null;
+                const target = node.recipient orelse return false;
+                if (node.local != null or !target.node.belongs(self.slots) or target.node.state != .next) return false;
+                const receipt = if (slot.finished) |*end| end else return false;
+                if (node.earlier) |prior| {
+                    if (receipt.* != .resource or prior == target or !prior.node.belongs(self.slots) or
+                        prior.node.state != .next or prior.node.recipient != target or prior.final != .claimed) return false;
+                }
+                return switch (receipt.*) {
+                    .value => target.final == .local_leaf and target.final.local_leaf == receipt.value.leaf,
+                    .scalar => target.final == .scalar_leaf,
+                    .resource => target.final == .signed or target.final == .claimed,
+                };
+            }
+
             /// Workers have joined and the complete annotations match
             /// the source. Check the actual declaration, body and exit
             /// exactly once for each planned instance, in dependency order.
@@ -2938,15 +2970,17 @@ pub const ExitPlan = struct {
                 for (0..self.slots.len) |_| {
                     const slot = current orelse return false;
                     const node = &slot.node;
-                    if (!node.belongs(self.slots) or node.state != .next or slot.final != .pending) return false;
+                    if (!self.ready(slot)) return false;
                     current = node.state.next;
                     if (node.local) |leaf| {
                         const end = if (leaf.end) |*e| e else return false;
                         const bound = bind(end, issuer, input, result) orelse return false;
                         if (node.definition != end.signature.id or bound.plan.local_declaration != leaf or
-                            node.recipient != null or node.edge != null or node.earlier != null or slot.prior != null or
-                            slot.finished != null or end.original == null or end.input.len != 2) return false;
-                        leaf.requireMerged(.{ .issuer = issuer, .decl = &result.function_sigs[end.signature.id], .input = end.input }, bound.plan, bound.body) catch return false;
+                            node.edge != null or slot.prior != null or slot.finished != null or end.original == null) return false;
+                        const decl = &result.function_sigs[end.signature.id];
+                        const terminal = bound.plan.valueTerminal(decl) orelse return false;
+                        if (returnedSymbol(issuer, end.terminal) != terminal) return false;
+                        leaf.requireMerged(.{ .issuer = issuer, .decl = decl, .input = end.input }, bound.plan, bound.body) catch return false;
                         slot.final = .{ .local_leaf = leaf };
                         continue;
                     }
@@ -2957,8 +2991,7 @@ pub const ExitPlan = struct {
                     if (receipt.* == .value) {
                         const sender = bound.plan.plain orelse return false;
                         const target = node.recipient orelse return false;
-                        if (!target.node.belongs(self.slots) or target.node.definition != sender.target or target.final != .local_leaf or
-                            target.final.local_leaf != receipt.value.leaf or sender.proof != slot or
+                        if (target.node.definition != sender.target or sender.proof != slot or
                             node.definition != null or node.edge != null or node.earlier != null or slot.prior != null or
                             !std.meta.eql(sender.positions, self.positions) or !std.meta.eql(sender.arguments, self.arguments) or
                             !std.meta.eql(receipt.value.arguments, @as([]const PlainValue.Argument, self.arguments)) or
@@ -2989,7 +3022,7 @@ pub const ExitPlan = struct {
                         const claim = target.accept(end) orelse return false;
                         if (!claim.joins(slot, target, bound.plan.following != null)) return false;
                         if (node.earlier) |prior| {
-                            if (prior.final != .claimed or !claim.follows(prior.final.claimed) or
+                            if (!claim.follows(prior.final.claimed) or
                                 prior.projection != .ordered or slot.projection != .ordered or
                                 !slot.projection.ordered.follows(&prior.projection.ordered)) return false;
                         } else if (end.edge.ordinal != 0) return false;
@@ -3474,13 +3507,15 @@ pub const ExitPlan = struct {
                     from.id == to.id or to.id != resolved.target or to.kind != .normal or
                     (from.kind != .normal and from.kind != .exported) or !ordinary(from) or !ordinary(to) or
                     self.result_type != from.return_ty or self.result_type != to.return_ty or
-                    from.reg_ids.len != n + 1 or to.reg_ids.len != n) return null;
+                    from.reg_ids.len != n + 1) return null;
                 if (self.input.len != 3 or resolved.call != &self.input[1] or resolved.call.kind != .call or
-                    end.input.len != 2 or end.input[0].kind != .func_decl or
                     self.input[0].kind != (if (from.kind == .normal) isa.InstKind.func_decl else isa.InstKind.export_decl)) return null;
+                const terminal = receiver.plan.valueTerminal(to) orelse return null;
                 self.leaf.requireMerged(.{ .issuer = owner, .decl = to, .input = end.input }, receiver.plan, receiver.body) catch return null;
                 const chosen = end.original orelse return null;
-                if (returnedSymbol(owner, end.terminal) != chosen.symbol or chosen.formal >= n) return null;
+                // The returned symbol may name a fresh local. Never index
+                // the caller's arguments by that local's register number.
+                if (returnedSymbol(owner, end.terminal) != terminal or chosen.formal >= n) return null;
                 // Inverse maps of equal size: each actual has one typed
                 // destination. A missing or repeated slot cannot satisfy
                 // every position, even when every type is the same.
@@ -6445,13 +6480,21 @@ test "text dispatch: ordinary value relation needs an exact local leaf and disti
     try expect(graph.first == target and target.node.local == &leaf);
     try expect(!graph.resolve(&owner, &sites, &merged));
     try expect(target.final == .local_leaf and sender.final == .pending);
-    target.final = .pending;
+    try expect(!graph.ready(sender)); // no finished endpoint
     sender.finished = .{ .value = edge };
+    try expect(graph.ready(sender));
+    var other_target = target.*;
+    sender.node.recipient = &other_target;
+    try expect(!graph.ready(sender)); // same values, not this graph
+    sender.node.recipient = target;
+    target.final = .pending;
+    try expect(!graph.ready(sender));
     try expect(!graph.resolve(&owner, &sites, &merged)); // different argument storage
     target.final = .pending;
     sender.finished.?.value.arguments = graph.arguments;
     try expect(graph.resolve(&owner, &sites, &merged));
     try expect(sender.final == .value and std.meta.eql(sender.final.value, original));
+    try expect(!graph.ready(sender)); // cannot redeem a second time
     try expect(!graph.resolve(&owner, &sites, &merged));
 
     const Mismatch = enum { stale, position, missing, repeated, unselected, callee, terminal, symbol, ty, created, returned, old, question, resource, compatible };

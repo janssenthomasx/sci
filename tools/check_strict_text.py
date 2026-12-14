@@ -80,8 +80,8 @@ INTEGER_PROJECTIONS = {
 
 
 # An ordinary caller precedes its private leaf. The first leaf parameter
-# is the caller's second input. A local copy is legal on its own, but is
-# outside this edge's direct-return contract; the call is instruction 1.
+# is the caller's second input, including through the leaf's local copy.
+# Copying a call result in the caller is legal but not signed by this edge.
 INVOICE = """@export invoice(fee: i32, price: i32) -> i32:
     amount = call @base_price(price, fee)
     return amount
@@ -90,7 +90,15 @@ INVOICE = """@export invoice(fee: i32, price: i32) -> i32:
 """
 INTEGER_CALLS = {
     "plain-call": (INVOICE + "    return base\n", None),
-    "plain-call-copy": (INVOICE + "    quoted = base\n    return quoted\n", ("direct_call", 1)),
+    "plain-call-copy": (INVOICE + "    quoted = base\n    return quoted\n", None),
+    "plain-caller-copy": ("""@export invoice(fee: i32, price: i32) -> i32:
+    amount = call @base_price(price, fee)
+    billed = amount
+    return billed
+
+@base_price(base: i32, tax: i32) -> i32:
+    return base
+""", ("direct_call", 1)),
 }
 
 

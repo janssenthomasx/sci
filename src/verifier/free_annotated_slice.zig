@@ -1093,17 +1093,25 @@ test "text dispatch: direct numeric calls bind the actual input without a compat
         \\@base_price(base: i32, tax: i32) -> i32:
         \\    return base
     ;
+    const copied =
+        \\@base_price(base: i32, tax: i32) -> i32:
+        \\    quoted = base
+        \\    return quoted
+    ;
     const caller =
         \\@export invoice(fee: i32, price: i32) -> i32:
         \\    amount = call @base_price(price, fee)
         \\    return amount
     ;
-    for ([_][]const u8{ caller ++ "\n\n" ++ leaf, leaf ++ "\n\n" ++ caller }, 0..) |source, id| {
+    for ([_][]const u8{
+        caller ++ "\n\n" ++ leaf,   leaf ++ "\n\n" ++ caller,
+        caller ++ "\n\n" ++ copied, copied ++ "\n\n" ++ caller,
+    }, 0..) |source, id| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
             var samples = [_]DispositionSample{
-                .{ .declaration = @intCast(id), .offset = 1, .observe_call = true },
+                .{ .declaration = @intCast(id % 2), .offset = 1, .observe_call = true },
             };
             var out = switch (try verifyPlanned(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, &samples)) {
                 .ok => |ok| ok,
