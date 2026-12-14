@@ -82,7 +82,13 @@ const Binding = struct {
     children: u32 = 0,
 };
 
-const Cell = union(enum) { spent, live: Binding };
+// Vacating a place and settling the duty of its final owner are
+// different events. Only settleChecked can record that pair. Keep it
+// in the existing cell: no additional table or cross-session history.
+const Cell = union(enum) {
+    spent: ?struct { root: ResourceId, generation: Generation },
+    live: Binding,
+};
 
 /// The only state-changing actions. A handoff needs a verified recipient;
 /// an owner release and a loan end have different preconditions and effects.
@@ -182,8 +188,11 @@ pub const Ledger = struct {
         }
 
         fn spentDuty(self: Single, state: *const Ledger) ?Duty {
-            if (state.session != self.ref.domain or state.incomplete or state.trial != null or
-                (state.bindings.get(self.ref.place) orelse return null) != .spent) return null;
+            if (state.session != self.ref.domain or state.incomplete or state.trial != null) return null;
+            const cell = state.bindings.get(self.ref.place) orelse return null;
+            if (cell != .spent) return null;
+            const settled = cell.spent orelse return null;
+            if (settled.root != self.root or settled.generation != self.ref.generation) return null;
             const resource = state.resources.get(self.root) orelse return null;
             if (resource.origin != self.origin or resource.received or resource.loans != 0 or resource.revision != null or resource.exclusive) return null;
             return resource.duty;
@@ -242,7 +251,7 @@ pub const Ledger = struct {
     pub fn awaitProof(self: *Ledger, ref: Ref) !void {
         const id = try self.owner(ref);
         self.resources.getPtr(id).?.duty = .{ .pending = ref };
-        self.bindings.getPtr(ref.place).?.* = .spent;
+        self.bindings.getPtr(ref.place).?.* = .{ .spent = null };
         self.incomplete = true;
     }
 
@@ -284,7 +293,7 @@ pub const Ledger = struct {
     // No allocation or second decision after all owner checks pass.
     fn settleChecked(self: *Ledger, id: ResourceId, ref: Ref, duty: Duty) void {
         self.resources.getPtr(id).?.duty = duty;
-        self.bindings.getPtr(ref.place).?.* = .spent;
+        self.bindings.getPtr(ref.place).?.* = .{ .spent = .{ .root = id, .generation = ref.generation } };
     }
 
     /// Validate both ends and reserve capacity before changing any facts.
@@ -305,7 +314,7 @@ pub const Ledger = struct {
                 const ref = try self.reserve(m.to);
                 self.bindings.putAssumeCapacity(m.to, .{ .live = .{ .ref = ref, .root = id } });
                 self.resources.getPtr(id).?.duty = .{ .local = ref };
-                self.bindings.getPtr(m.from.place).?.* = .spent;
+                self.bindings.getPtr(m.from.place).?.* = .{ .spent = null };
                 return ref;
             },
             .handoff => |h| {
@@ -359,7 +368,7 @@ pub const Ledger = struct {
                 if (parent.root != b.root or parent.children == 0 or r.loans == 0) return error.MissingOrigin;
                 const revision = if (r.loans == 1) null else try self.session.issue(LoanId);
                 self.bindings.getPtr(loan.parent.place).?.live.children -= 1;
-                self.bindings.getPtr(ref.place).?.* = .spent;
+                self.bindings.getPtr(ref.place).?.* = .{ .spent = null };
                 r.loans -= 1;
                 r.revision = revision;
                 r.exclusive = false;
@@ -773,6 +782,50 @@ test "text ledger: forwarding a formal is a handoff, not local disposal" {
     try std.testing.expect(token.handedTo(&state, next));
     try std.testing.expect(!token.handedTo(&state, .{ .declaration = 1, .symbol = 9 }));
     try std.testing.expect(!token.ended(&state, next));
+}
+
+test "text ledger: a terminal receipt belongs to the root and its final holder" {
+    var issuer: Session = .{};
+    var state = issuer.start(testing.allocator);
+    defer state.deinit();
+    const next = Formal{ .declaration = 2, .symbol = 9 };
+    const start = try acquire(&state, 0);
+    const first = Ledger.Single.capture(&state, .heap).?;
+    const middle = (try state.apply(.{ .move = .{ .from = start, .to = 1 } })).?;
+    const transient = Ledger.Single.captureAt(&state, .heap, 1).?;
+    const last = (try state.apply(.{ .move = .{ .from = middle, .to = 0 } })).?;
+    const current = Ledger.Single.captureAt(&state, .heap, 0).?;
+    try testing.expect(current.root == first.root and transient.root == first.root);
+    try testing.expect(first.ref.place == last.place and first.ref.generation != last.generation);
+    try testing.expect(state.bindings.get(middle.place).?.spent == null);
+
+    const loan = try readView(&state, last, 2);
+    _ = try state.apply(.{ .end = loan });
+    try testing.expect(state.bindings.get(loan.place).?.spent == null and state.exit().owed.same(last));
+    var pending = try state.fork();
+    defer pending.deinit();
+    try pending.awaitProof(last);
+    try testing.expect(pending.bindings.get(last.place).?.spent == null);
+    try testing.expect(!current.handedTo(&pending, next) and !current.releasedHere(&pending));
+
+    var delivered = try state.fork();
+    defer delivered.deinit();
+    _ = try delivered.apply(.{ .handoff = .{ .from = last, .recipient = .{ .callee = next } } });
+    _ = try state.apply(.{ .release = last });
+    try testing.expect(current.handedTo(&delivered, next) and !current.releasedHere(&delivered));
+    try testing.expect(current.releasedHere(&state) and !current.handedTo(&state, next));
+    for ([_]Ledger.Single{ first, transient }) |prior| {
+        try testing.expect(!prior.releasedHere(&state) and !prior.handedTo(&delivered, next));
+    }
+
+    // A second, equally settled root is not evidence for this holder.
+    const other = try acquire(&state, 3);
+    const sibling = Ledger.Single.captureAt(&state, .heap, 3).?;
+    _ = try state.apply(.{ .release = other });
+    try testing.expect(current.releasedHere(&state) and sibling.releasedHere(&state));
+    var mismatched = current;
+    mismatched.root = sibling.root;
+    try testing.expect(!mismatched.releasedHere(&state));
 }
 
 test "text ledger: a settled handoff is not an explicit local discharge" {

@@ -5066,8 +5066,11 @@ pub const ExitCoverage = struct {
             const held: Drop = if (connection.read_offset != null) blk: {
                 const seen = self.read[index] orelse return error.MissingTextSender;
                 const field = seen.field orelse return error.MissingTextSender;
+                // The aggregate release check above bounds the partition,
+                // not which holder actually settled this specific root.
+                const held_owner = ledger.Ledger.Single{ .ref = field.owner, .root = field.token, .origin = .heap };
                 if (seen.edge != connection or !seen.result.current(state, connection.caller) or seen.result.at != point.result or
-                    !state.bindings.contains(point.root) or !state.resources.contains(field.token)) return error.WrongTextSender;
+                    !held_owner.releasedHere(state)) return error.WrongTextSender;
                 break :blk .{ .ref = field.owner, .root = field.token };
             } else blk: {
                 const proof = self.completed[index] orelse return error.MissingTextSender;
