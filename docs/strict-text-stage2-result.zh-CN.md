@@ -83,3 +83,15 @@ python3 tools/check_strict_text.py --sa "$SA_OFF" --baseline "$PARENT_OFF" --wor
 - 仅计编译器进程墙钟时间：上述两份 obj 输入，`--strict-text --json --jobs 1`，同一目录，每版各预热一次，再交替先后做六对。前版 → 本版中位数（毫秒）：全直线 check 58.30 → 58.28，build-obj 91.24 → 87.51；混合 check 56.34 → 56.25，build-obj 85.31 → 83.63。各项本版更慢分别为 2、3、3、2 对。启动与调度噪声在内，**不能判定提速或零开销**。
 
 **最小后续接口（未实现）。** 在原单元交付时产生仅在本次任务存活的内部借用视图，绑定活的签名、符号与注解、任务和允许的分片范围；让两条发射路径共用同一只读核对，禁止用裸 `VerifyOk` 补发凭证。不得依赖已释放的原文或已销毁的计划。仅在验证器里重复计算摘要不能证明交付后的消费，更不能证明后端释放次序、失败路径或运行时效果。此节无运行或平台 CI 结论。
+
+**本机非增量 obj / static 的最小接点（未实现）。** 上表第一行的两个调用者分别在 `build_exe.zig:500`、`build_lib.zig:217` 调用 `emitLlvmcToArtifacts`。发射器收到的是按值传入的 `VerifyOk`，不是本轮任务或收据；两处都需在调用者侧、原单元仍存活时核对真实传入的视图。最小方案是让同一内部借用绑定本次领取的单元、请求种类和静态库的导出合同，在发射前核对这份 `VerifyOk` 的来源与内容，随后直接用已核视图传参；不把原指令或 `Admission` 传进生成器。仅当整个模块已有直线凭证时才适用这项额外核对，不符应停止，不以裸值或再次领取替代。没有修改任一调用者，也没有把 exe、分片、增量或混合模块计入这项证明。
+
+## 6. 严格合批的逐点核账（与发射消费分开）
+
+代码 [eb6c43ec](https://github.com/layola13/sci/commit/eb6c43ecd86ad15059c425b0e4775bb4caafeac1)，树 `6eaa867ff7c11e02fd5f5307986b4393401e5be7`；直接前版 [b0b29205](https://github.com/layola13/sci/commit/b0b29205cfab3b363a2fcd8859bc9ea659b32581)。本节只改验证器的 [合批判定](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/text_schedule.zig#L541-L604)。逐条按同一声明还原操作数，并核对原指令后，复用 [已有分类](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/text_effects.zig#L74-L88) 和 [同一结构约束](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/text_schedule.zig#L340-L350)：
+
+- 每个声明区间的首项必须是声明，后续不能再有声明。[声明](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/verify_body.zig#L672-L684)和[标签](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/verify_body.zig#L699-L736)的注解均须零步、空增量。标签处恢复的是前驱状态，不是新执行的资源动作。
+- [可执行指令](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/verify_body.zig#L937-L961)即使没有改动寄存器也必须记一步。[流式合批](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/free_annotated_slice.zig#L190-L203)与[剩余批次合并](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/free_annotated_slice.zig#L381-L395)都复制了步数与增量；合并后，位置与角色必须对应；同样的总步数不等于同一份逐点记录。声明位置不符报 `WrongTextDeclaration`，结构增量或步数不符报 `WrongTextStructure`。处置义务仍单独由原计划核对。
+- 先前仅直线分区在这里单独检查声明增量。现在全直线和含分支的严格模块都核对以上条件；[最终附加值核对](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/text_schedule.zig#L607-L616)仍限全直线。含双出口的严格混合模块仍为 `other_plans`，必须有每条路径的原证明。兼容输入没有新增凭证。
+
+**仅编译和纯状态。** 沿用第 4 节工具链重建两版，LLVM 开、关各 3/3；本版 Debug 和 ReleaseSafe 定向单测各 61/61，含[位置与增量的抽象对照](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/text_schedule.zig#L1134-L1149)。显式运行 `tools/check_strict_text.py` 对比直接前版，LLVM 开 24/24，关时仅 check 4/4。另以直线程序做 64 次 check、32 次 obj 构建，48 对文件逐字相同；沿用第 5 节的 [混合双出口正控](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/text_schedule.zig#L1397-L1439) 做普通 obj、static 各两种配置，54 对文件逐字相同。文件对不等于程序数；这些结果不证明交付后实际消费、清理策略、运行时行为或平台 CI。
