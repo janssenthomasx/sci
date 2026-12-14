@@ -404,3 +404,15 @@ python3 tools/check_strict_text.py --sa "$SA" --baseline "$PREV" --work-dir "$WO
 **持有责任。** 本节随附的测试查询（`src/verifier/free_annotated_slice.zig`，Git blob `eac34fec38face16ed639ccaab063deb704d3a24`）只在原来[逐笔已核的只读调用](https://github.com/layola13/sci/blob/7402068b295ba05b2e12263bd317fb41bb65d05d/src/verifier/text_effects.zig#L3253-L3284)处确认 `no_disposition`。第 10.2 节的 `price_pair` 在第 3、7 条各只读一次，原持有者仍分别欠第 4、8 条的释放。查询逐笔核对同一根、持有代和调用边，不得交换。其余已有 `release`、`end_view`、`handoff` 仍是应做的处置；`?` 的已证成功后缀对早退仍属路径外。没取到对应收据就是 `unproved`，不能当作无需处置。
 
 **证据分开。** 本节仅改测试查询，定向 Debug、ReleaseSafe 各 33/33。另对照 7402068b，按第 10.1 节 `--normal-exit` 以 jobs 1/2 静态核对的是普通直线正控的对象与 bitcode，四组一致；不是上面两笔调用的发射或运行证明。未执行生成物，首次发射消费仍停在第 10.3 节。
+
+### 10.9 单笔普通整数直调：返回调用结果的一个局部副本
+
+本节只改变[原运费对照](https://github.com/layola13/sci/blob/58c3524a27c38b8c594caa0562a73ae537fd87f0/tools/check_strict_text.py#L108-L115)所代表的严格准入。调用者把 `price, fee` 依次传入，叶选第一个形参，调用者将结果 `amount` 复制给新局部 `billed` 并返回。合批后仍应指向调用者第二个形参 `price`，而非任一局部槽。普通语法、默认兼容策略和通用调用边界不变。
+
+1. **同一调用边。** [原计划](https://github.com/layola13/sci/blob/58c3524a27c38b8c594caa0562a73ae537fd87f0/src/verifier/text_effects.zig#L2612-L2629)把返回前两个动作都当作调用。本版为单次调用预定一个可选的紧邻复制点，不增加第二个实参窗口。只有当前调用产生的新槽能作源。
+2. **先核调用方。** 在原 [typed 提交](https://github.com/layola13/sci/blob/58c3524a27c38b8c594caa0562a73ae537fd87f0/src/verifier/verify_body.zig#L945-L965)之后留存复制点、同型真实读源与新槽增量。原结果保持有效，只有副本在实际返回时从有效转为已消费。缺少终止时，不形成完整的本地收据。
+3. **再核来源。** 本地完成不代表取得叶证明。原同批依赖图先核叶的实际终止与形参，再核调用者的实参位置、复制前后的实际操作数及最终注解；仅有相同类型或相同增量不足。纯状态核对覆盖缺叶和九种错配，均未取得调用来源。实现与对照见本节同提交 `src/verifier/text_effects.zig`，Git blob `989179560ed6a12d7a7a0f0f488e81f6a780b47a`。
+
+**同工具链对照。** Linux x86-64，Zig 0.17.0。直接前版 `58c3524a` 对该输入在 jobs 1/2 下均默认接受，严格冷暖检查均拒证（`direct_call`，位置 1）。本版两种 jobs 均由正式签收取得下标 1；原脚本中该输入正文未变。Debug、ReleaseSafe 定向各 33/33。显式 `tools/check_strict_text.py --stage2 --baseline <前版>`，LLVM 开 140 组、58 对 jobs，关并加 `--check-only` 为 38 组、17 对。该输入在检查、本机非增量对象、可执行文件和静态库的严格冷暖与默认结果一致，默认与前版一致。
+
+**未覆盖。** 不接两笔调用后的复制、多层复制、结果继续传参或参与计算、转换、资源和外部调用。本次未执行产物，不证明运行时行为、平台 CI 或首次发射消费；第 10.3 节的发射边界不变，第二阶段未完成。

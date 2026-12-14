@@ -1131,6 +1131,12 @@ test "text dispatch: direct numeric calls bind the actual input without a compat
         \\    amount = call @base_price(price, fee)
         \\    return amount
     ;
+    const caller_copy =
+        \\@export invoice(fee: i32, price: i32) -> i32:
+        \\    amount = call @base_price(price, fee)
+        \\    billed = amount
+        \\    return billed
+    ;
     const quote =
         \\@export quote(price: i32, fee: i32) -> i32:
         \\    amount = call @base_price(price, fee)
@@ -1151,8 +1157,9 @@ test "text dispatch: direct numeric calls bind the actual input without a compat
         \\    return items
     ;
     for ([_][]const u8{
-        caller ++ "\n\n" ++ leaf,   leaf ++ "\n\n" ++ caller,
-        caller ++ "\n\n" ++ copied, copied ++ "\n\n" ++ caller,
+        caller ++ "\n\n" ++ leaf,      leaf ++ "\n\n" ++ caller,
+        caller ++ "\n\n" ++ copied,    copied ++ "\n\n" ++ caller,
+        caller_copy ++ "\n\n" ++ leaf,
     }, 0..) |source, id| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);

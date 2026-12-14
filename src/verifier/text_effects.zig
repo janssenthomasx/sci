@@ -1541,9 +1541,19 @@ pub const ExitPlan = struct {
         const limit = 2;
         target: u32,
         count: usize = 1,
+        // One optional local use, not another graph edge or argument
+        // window. A sequence of calls still has to return its last result.
+        copy: ?*const isa.Instruction = null,
         slots: []CallProof = &.{},
         positions: []u32 = &.{},
         arguments: []CallProof.PlainValue.Argument = &.{},
+
+        fn covers(self: ValueGroup, input: []const isa.Instruction) bool {
+            if (self.count == 0 or self.count > limit) return false;
+            if (self.copy) |assign| return self.count == 1 and input.len == 4 and
+                assign == &input[2] and fieldTransparent(assign);
+            return input.len == self.count + 2;
+        }
 
         fn at(self: ValueGroup, ordinal: usize) ?ValueEdge {
             if (ordinal >= self.count or self.count > limit or self.slots.len != self.count or
@@ -2608,14 +2618,17 @@ pub const ExitPlan = struct {
 
     // A bounded sequence of independent projections. Each site reads
     // exactly the original formals, never the result of an earlier site.
-    // Only the final fresh destination may supply the one return.
+    // Only the final fresh destination may supply the one return,
+    // directly or through one same-type local copy of a single call.
     fn valueEdge(metadata: *const regs.CollectResult, scope: Scope) !?ExitPlan {
         const from = scope.decl;
         const n = from.params.len;
         if (n == 0 or scope.input.len < 3 or scope.input.len > ValueGroup.limit + 2 or
             !CallProof.PlainValue.ordinary(from)) return null;
-        const count = scope.input.len - 2;
-        if (from.reg_ids.len != n + count) return null;
+        const width = scope.input.len - 2;
+        if (from.reg_ids.len != n + width) return null;
+        const copy = if (width == 2 and fieldTransparent(&scope.input[2])) &scope.input[2] else null;
+        const count = width - @as(usize, @intFromBool(copy != null));
         var leaf: ?u32 = null;
         for (scope.input[1..][0..count], 0..) |*item, i| {
             const dest = from.reg_ids[n + i];
@@ -2625,8 +2638,12 @@ pub const ExitPlan = struct {
             leaf = target;
         }
         const name = from.reg_ids[from.reg_ids.len - 1];
-        if (returnedSymbol(metadata, &scope.input[count + 1]) != name) return null;
-        return .{ .scope = scope, .plain = .{ .target = leaf.?, .count = count }, .named_result = name };
+        if (copy) |assign| {
+            if (assign.operands[1].reg != from.reg_ids[n] or assign.operands[0].reg != name or
+                (from.slotOf(name) orelse return null) != n + 1) return null;
+        }
+        if (returnedSymbol(metadata, &scope.input[width + 1]) != name) return null;
+        return .{ .scope = scope, .plain = .{ .target = leaf.?, .count = count, .copy = copy }, .named_result = name };
     }
 
     fn valueTarget(metadata: *const regs.CollectResult, from: *const sig.FunctionSig, item: *const isa.Instruction, dest: u32) !?u32 {
@@ -2825,7 +2842,7 @@ pub const ExitPlan = struct {
                     const edge = p.plain orelse continue;
                     const n = p.scope.decl.params.len;
                     if (edge.target >= plans.len or edge.target == id or p.scope.decl.id != id or n == 0 or
-                        edge.count == 0 or edge.count > ValueGroup.limit or p.scope.input.len != edge.count + 2)
+                        !edge.covers(p.scope.input))
                         return error.WrongTextReceiver;
                     const index = leaves.count();
                     const found = try leaves.getOrPut(allocator, edge.target);
@@ -3085,7 +3102,7 @@ pub const ExitPlan = struct {
                         const target = node.recipient orelse return false;
                         if (target.node.definition != sender.target or !self.ownsWindow(slot, sender, &receipt.value) or
                             node.definition != null or node.edge != null or slot.prior != null or
-                            bound.plan.scope.input.len != group.count + 2 or
+                            !group.covers(bound.plan.scope.input) or
                             !receipt.value.follows(group, ordinal, node.earlier)) return false;
                         const source = receipt.value.origin(.{
                             .issuer = issuer,
@@ -3556,7 +3573,18 @@ pub const ExitPlan = struct {
         const PlainValue = struct {
             const Input = LocalDeclaration.DirectInput;
             const Argument = struct { position: u32, formal_symbol: u32, source: Input };
-            const Use = union(enum) { retained: *const isa.Instruction, returned: regs.RegStateChange };
+            // A copy must prove BOTH the read of this invocation's output
+            // and consumption of its fresh destination. Store no pointers
+            // to worker-local bindings after the declaration is sealed.
+            const Copy = struct {
+                site: *const isa.Instruction,
+                source: u32,
+                symbol: u32,
+                ty: sig.PrimType,
+                created: regs.RegStateChange,
+                returned: regs.RegStateChange,
+            };
+            const Use = union(enum) { retained: *const isa.Instruction, returned: regs.RegStateChange, copied: Copy };
             const Resolved = struct {
                 issuer: *const regs.CollectResult,
                 call: *const isa.Instruction,
@@ -3620,14 +3648,14 @@ pub const ExitPlan = struct {
                 const to = &result.function_sigs[end.signature.id];
                 const n = self.arguments.len;
                 const count = binding_edge.count;
-                if (count == 0 or count > ValueGroup.limit or resolved.ordinal >= count or
+                if (!binding_edge.covers(self.input) or resolved.ordinal >= count or
                     n == 0 or n != resolved.slots.len or n != from.params.len or n != to.params.len or
                     from.id == to.id or to.id != resolved.target or to.kind != .normal or
                     (from.kind != .normal and from.kind != .exported) or !ordinary(from) or !ordinary(to) or
                     self.result_type != from.return_ty or self.result_type != to.return_ty or
-                    from.reg_ids.len != n + count) return null;
+                    from.reg_ids.len != n + (self.input.len - 2)) return null;
                 const pos_in_body = resolved.ordinal + 1;
-                if (self.input.len != count + 2 or resolved.call != &self.input[pos_in_body] or
+                if (resolved.call != &self.input[pos_in_body] or
                     self.site != resolved.call or resolved.call.kind != .call or
                     self.input[0].kind != (if (from.kind == .normal) isa.InstKind.func_decl else isa.InstKind.export_decl)) return null;
                 const terminal = receiver.plan.valueTerminal(to) orelse return null;
@@ -3653,16 +3681,30 @@ pub const ExitPlan = struct {
                     resolved.call.operands[0] != .reg or resolved.call.operands[0].reg != self.result_symbol or
                     self.created.before != 0 or self.created.after != maskOf(.active) or
                     !onlyChange(sender.body[pos_in_body].delta.changes, dest, self.created.before, self.created.after)) return null;
-                switch (self.use) {
-                    .retained => |next| {
-                        if (pos_in_body >= count or next != &self.input[pos_in_body + 1] or next.kind != .call) return null;
-                    },
-                    .returned => |edit| {
-                        if (pos_in_body != count or returnedSymbol(owner, self.terminal) != self.result_symbol or
-                            sender.plan.named_result != self.result_symbol or edit.reg != dest or
-                            edit.before != maskOf(.active) or edit.after != maskOf(.consumed) or
-                            !onlyChange(sender.body[pos_in_body + 1].delta.changes, dest, edit.before, edit.after)) return null;
-                    },
+                if (self.use == .retained) {
+                    const next = self.use.retained;
+                    if (pos_in_body >= count or next != &self.input[pos_in_body + 1] or next.kind != .call) return null;
+                } else {
+                    if (pos_in_body != count) return null;
+                    var returned = dest;
+                    const edit = if (binding_edge.copy) |assign| step: {
+                        if (self.use != .copied) return null;
+                        const copy = self.use.copied;
+                        const ann = &sender.body[pos_in_body + 1];
+                        returned = copy.created.reg;
+                        if (copy.site != assign or copy.source != dest or copy.ty != self.result_type or
+                            returned != n + 1 or from.reg_ids[returned] != copy.symbol or from.slotOf(copy.symbol) != returned or
+                            assign.operands[1].reg != self.result_symbol or assign.operands[0].reg != copy.symbol or
+                            !fieldTransparent(&ann.base) or ann.base.operands[1].reg != copy.source or ann.base.operands[0].reg != returned or
+                            copy.created.before != 0 or copy.created.after != maskOf(.active) or
+                            !onlyChange(ann.delta.changes, returned, copy.created.before, copy.created.after)) return null;
+                        break :step copy.returned;
+                    } else if (self.use == .returned) self.use.returned else return null;
+                    const symbol = from.reg_ids[returned];
+                    const exit = &sender.body[sender.body.len - 1];
+                    if (returnedSymbol(owner, self.terminal) != symbol or sender.plan.named_result != symbol or
+                        exit.base.kind != .return_ or edit.reg != returned or edit.before != maskOf(.active) or
+                        edit.after != maskOf(.consumed) or !onlyChange(exit.delta.changes, returned, edit.before, edit.after)) return null;
                 }
                 return self.arguments[resolved.slots[chosen.formal]].source;
             }
@@ -4228,7 +4270,7 @@ pub const PlainCall = struct {
         const binding_edge = group.at(ordinal) orelse return error.WrongTextSender;
         const scope = gate.current(vb) orelse return error.WrongTextDeclaration;
         const n = scope.decl.params.len;
-        if (!std.meta.eql(scope, gate.plan.scope) or scope.input.len != group.count + 2 or &scope.input[1 + ordinal] != raw or
+        if (!std.meta.eql(scope, gate.plan.scope) or !group.covers(scope.input) or &scope.input[1 + ordinal] != raw or
             binding_edge.target >= vb.metadata.sigs.items.len or n == 0 or binding_edge.positions.len != n or binding_edge.arguments.len != n or
             facts.locals.count() != ordinal or vb.local_owners.bindings.count() != 0) return error.WrongTextSender;
         if (ordinal != 0) {
@@ -4239,7 +4281,8 @@ pub const PlainCall = struct {
         const target = &vb.metadata.sigs.items[binding_edge.target];
         const output = facts.result(vb, @intCast(n + ordinal), target.return_ty, .fresh) orelse return error.MissingTextSource;
         if (raw.operands[0] != .reg or output.symbol != raw.operands[0].reg or target.params.len != n or
-            target.id != binding_edge.target or (ordinal + 1 == group.count and output.symbol != gate.plan.named_result))
+            target.id != binding_edge.target or (ordinal + 1 == group.count and
+            output.symbol != (if (group.copy) |copy| copy.operands[1].reg else gate.plan.named_result)))
             return error.WrongTextSender;
         return .{ .binding_edge = binding_edge, .facts = facts, .target = target, .result = output };
     }
@@ -4354,6 +4397,8 @@ pub const ExitCoverage = struct {
     // Short-lived worker bindings. Only the original sites, typed edits
     // and observed uses survive the caller's unique sealed local exit.
     value_count: usize = 0,
+    // Local, not a finished call. The returned edit does not yet exist.
+    value_copy: ?struct { site: *const isa.Instruction, source: u32, output: IntegerBinding, created: regs.RegStateChange } = null,
     value_edits: [ExitPlan.ValueGroup.limit]struct {
         site: *const isa.Instruction,
         output: IntegerBinding,
@@ -4535,14 +4580,35 @@ pub const ExitCoverage = struct {
         if (self.plan.plain) |group| {
             const scope = self.current(vb) orelse return error.WrongTextDeclaration;
             const i = self.value_count;
-            if (!std.meta.eql(scope, self.plan.scope) or group.count == 0 or group.count > self.value_edits.len or
-                scope.input.len != group.count + 2 or i > group.count or raw != &scope.input[i + 1] or
-                changes.len != 1) return error.WrongTextValueDelta;
+            const at = i + 1 + @as(usize, @intFromBool(self.value_copy != null));
+            if (!std.meta.eql(scope, self.plan.scope) or !group.covers(scope.input) or
+                i > group.count or at >= scope.input.len or raw != &scope.input[at] or changes.len != 1)
+                return error.WrongTextValueDelta;
             if (i == group.count) {
                 const last = &self.value_edits[i - 1];
-                if (action != .scalar_result or last.use != null or changes[0].reg != last.output.at or
-                    !IntegerFacts.typed(vb, last.output.at, .returned)) return error.WrongTextTerminal;
-                last.use = .{ .returned = changes[0] };
+                if (last.use != null) return error.WrongTextTerminal;
+                if (group.copy == raw) {
+                    if (self.value_copy != null or action != .scalar_access or action.scalar_access.op != .copy)
+                        return error.WrongTextValueDelta;
+                    const op = action.scalar_access;
+                    if (!std.meta.eql(op.op.copy, last.output) or op.scalar.at != scope.decl.params.len + 1 or
+                        op.scalar.symbol != self.plan.named_result or changes[0].reg != op.scalar.at or
+                        !IntegerFacts.typed(vb, last.output.at, .active) or !IntegerFacts.typed(vb, op.scalar.at, .active))
+                        return error.WrongTextSource;
+                    self.value_copy = .{ .site = raw, .source = op.op.copy.at, .output = op.scalar, .created = changes[0] };
+                    return;
+                }
+                const output = if (self.value_copy) |copy| copy.output else last.output;
+                if (action != .scalar_result or (self.value_copy != null) != (group.copy != null) or
+                    changes[0].reg != output.at or !IntegerFacts.typed(vb, output.at, .returned)) return error.WrongTextTerminal;
+                last.use = if (self.value_copy) |copy| .{ .copied = .{
+                    .site = copy.site,
+                    .source = copy.source,
+                    .symbol = output.symbol,
+                    .ty = output.ty,
+                    .created = copy.created,
+                    .returned = changes[0],
+                } } else .{ .returned = changes[0] };
             } else {
                 if (action != .plain_call) return error.WrongTextSender;
                 const live = action.plain_call;
@@ -5057,7 +5123,14 @@ pub const ExitCoverage = struct {
                 const last = i + 1 == group.count;
                 const output = integers.lookup(&vb.local_owners, scope.decl, edit.output.at) orelse return error.MissingTextSource;
                 if (sender.finished != null or sender.final != .pending or target.node.definition != group.target or
-                    !std.meta.eql(output, edit.output) or output.ty != result.ty or (use == .returned) != last or
+                    !std.meta.eql(output, edit.output) or output.ty != result.ty) return error.WrongTextTerminal;
+                if (group.copy != null) {
+                    const step = self.value_copy orelse return error.MissingTextSource;
+                    const copied = integers.lookup(&vb.local_owners, scope.decl, step.output.at) orelse return error.MissingTextSource;
+                    if (group.count != 1 or use != .copied or output.at != step.source or
+                        !std.meta.eql(copied, step.output) or copied.ty != output.ty or result.source.binding.at != copied.at or
+                        !IntegerFacts.typed(vb, output.at, .active)) return error.WrongTextTerminal;
+                } else if (use == .copied or self.value_copy != null or (use == .returned) != last or
                     (result.source.binding.at == output.at) != last) return error.WrongTextTerminal;
                 ends[i] = .{
                     .issuer = scope.issuer,
@@ -6714,6 +6787,89 @@ test "text dispatch: ordinary value relation needs an exact local leaf and disti
         body[at].delta = delta;
     }
     try expect(old.finished == null and old.final == .pending);
+
+    // The caller projects the call result through one actual copy. Check
+    // the merged operands as well as the masks: copying a different input
+    // of the very same type would have an identical destination delta.
+    {
+        var input = sites[0..2].* ++ sites[1..2].* ++ sites[2..].*;
+        var view = body[0..2].* ++ body[1..2].* ++ body[2..].*;
+        var sigs = decls;
+        sigs[0].reg_ids = &.{ 8, 4, 13, 20 };
+        sigs[1].entry_inst_idx += 1;
+        var offsets = [_]usize{ 0, 4 };
+        owner.function_starts.items = &offsets;
+        merged.function_sigs = &sigs;
+        merged.annotated = &view;
+        input[2] = isa.makeInstruction(.assign, 1, 1, null, "");
+        input[2].operands[0] = .{ .reg = 20 };
+        input[2].operands[1] = .{ .reg = 13 };
+        input[3].operands[0] = .{ .reg = 20 };
+        view[2].base = input[2];
+        view[2].base.operands[0] = .{ .reg = 3 };
+        view[2].base.operands[1] = .{ .reg = 2 };
+        view[3].base.operands[0] = .{ .reg = 3 };
+        var copy_deltas = edits[0..2].*;
+        for (&copy_deltas, 2..) |*change, at| {
+            change.reg = 3;
+            view[at].delta.changes = change[0..1];
+        }
+        var recipient: ExitPlan.LocalDeclaration = .{};
+        var paths = [_]ExitPlan{
+            .{ .scope = .{ .issuer = &owner, .input = input[0..4], .decl = &sigs[0] }, .plain = .{ .target = 1, .copy = &input[2] }, .named_result = 20 },
+            .{ .scope = .{ .issuer = &owner, .input = input[4..], .decl = &sigs[1] }, .named_result = 32, .local_declaration = &recipient },
+        };
+        owner.exit_plans = &paths;
+        const dag = try ExitPlan.CallProof.Plan.prepare(testing.allocator, &paths, 1);
+        defer dag.deinit(testing.allocator);
+        try expect(dag.slots.len == 2 and dag.positions.len == 2);
+        @memcpy(dag.positions, resolved.slots);
+        @memcpy(dag.arguments, &arguments);
+        const slot = paths[0].plain.?.at(0).?.proof;
+        var issued = edge;
+        issued.signature = sigs[0];
+        issued.input = input[0..4];
+        issued.terminal = &input[3];
+        issued.leaf = &recipient;
+        issued.site = &input[1];
+        issued.arguments = dag.arguments;
+        issued.use = .{ .copied = .{
+            .site = &input[2],
+            .source = 2,
+            .symbol = 20,
+            .ty = .i32,
+            .created = copy_deltas[0],
+            .returned = copy_deltas[1],
+        } };
+        // A complete local chain cannot independently choose an input.
+        slot.finished = .{ .value = issued };
+        try expect(!dag.resolve(&owner, &input, &merged) and slot.final == .pending);
+        try recipient.record(paths[1].scope, &input[5], leaf.end.?.original);
+        const Missing = enum { second_call, order, from, type, symbol, annotation, creation, returned, no_copy };
+        for (std.enums.values(Missing)) |part| {
+            defer {
+                paths[0].plain.?.count = 1;
+                slot.finished = .{ .value = issued };
+                slot.node.recipient.?.final = .pending;
+                view[2].base.operands[1] = .{ .reg = 2 };
+            }
+            const row = &slot.finished.?.value;
+            switch (part) {
+                .second_call => paths[0].plain.?.count = 2,
+                .order => row.use.copied.site = &input[1],
+                .from => row.use.copied.source = 0,
+                .type => row.use.copied.ty = .u32,
+                .symbol => row.use.copied.symbol = 13,
+                .annotation => view[2].base.operands[1] = .{ .reg = 1 },
+                .creation => row.use.copied.created.before = maskOf(.active),
+                .returned => row.use.copied.returned.reg = 2,
+                .no_copy => row.use = edge.use,
+            }
+            try expect(!dag.resolve(&owner, &input, &merged) and slot.final == .pending);
+        }
+        try expect(dag.resolve(&owner, &input, &merged));
+        try expect(slot.final == .value and std.meta.eql(slot.final.value, original) and !dag.ready(slot));
+    }
 
     // Reuse the abstract relation twice with the same local numbers,
     // types and argument contents. Only the original leaf is shareable.

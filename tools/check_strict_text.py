@@ -81,7 +81,7 @@ INTEGER_PROJECTIONS = {
 
 # An ordinary caller precedes its private leaf. The first leaf parameter
 # is the caller's second input, including through the leaf's local copy.
-# Copying a call result in the caller is legal but not signed by this edge.
+# A local copy following a single call must preserve the same projection.
 INVOICE = """@export invoice(fee: i32, price: i32) -> i32:
     amount = call @base_price(price, fee)
     return amount
@@ -112,7 +112,7 @@ INTEGER_CALLS = {
 
 @base_price(base: i32, tax: i32) -> i32:
     return base
-""", ("direct_call", 1)),
+""", None),
 }
 
 
