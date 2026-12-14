@@ -682,9 +682,8 @@ fn verifyPlanned(
     samples: Samples,
 ) !NativeResult {
     if (builtin.is_test) for (samples) |*sample| {
-        sample.expected = null;
-        sample.projection = null;
-        sample.observed_input = null;
+        // Only the query survives reuse, never a previous batch's answers.
+        sample.* = .{ .declaration = sample.declaration, .offset = sample.offset, .observe_call = sample.observe_call };
     };
     if (!options.check_exit_leaks or options.sax_context != null or
         options.predecoded_symbol_names.len != 0 or options.predecoded_function_sigs.len != 0)
@@ -833,7 +832,7 @@ fn verifyCore(
             // Read only *after* the real decision and dependency resolution,
             // while the receipt arrays still exist. Never affect that decision.
             if (builtin.is_test and planned) for (samples) |*sample| {
-                sample.expected = sample.read(&selection, &admission);
+                sample.verdict = sample.read(&selection, &admission) orelse .unproved;
                 sample.projection = sample.readInput(&selection, &admission);
                 if (admission == .strict and sample.declaration < selection.strict.plans.len and sample.offset != 0) {
                     if (selection.strict.plans[sample.declaration].plain) |group| {
@@ -885,10 +884,9 @@ pub fn verify(
     return verifyWithOptions(allocator, instructions, const_decls, .{});
 }
 
-// This query projects a single *expectation*, never an executed drop.
-// A null result is unproved here (not permission to omit cleanup). The
-// snapshot owns no pointers: its coordinates have meaning only within this
-// one batch. Names, addresses and final masks do not choose a disposition.
+// Static expectations, never executed drops. The snapshot owns no pointers:
+// its coordinates have meaning only within this one batch. Missing evidence
+// and an explicit decision to retain a particular owner are distinct.
 const DispositionSample = struct {
     const ledger = @import("ownership_ledger.zig");
     const Generation = @TypeOf(@as(ledger.Ref, undefined).generation);
@@ -915,9 +913,17 @@ const DispositionSample = struct {
         } = null,
     };
 
+    const Verdict = union(enum) {
+        unproved,
+        expected: Expected,
+        // Only for an actual signed read of this root at this exact call.
+        // The later release stays owed; it is NOT a disposition at the read.
+        no_disposition: struct { annotation: usize, later_release: Expected },
+    };
+
     declaration: u32,
     offset: usize, // relative to the declaration, including its header
-    expected: ?Expected = null,
+    verdict: Verdict = .unproved,
     projection: ?Projection = null,
     observe_call: bool = false,
     batch: ?@import("text_effects.zig").TestValueEdge = null,
@@ -945,10 +951,18 @@ const DispositionSample = struct {
         }, self.offset);
     }
 
+    fn disposition(self: DispositionSample) !Expected {
+        return switch (self.verdict) {
+            .expected => |row| row,
+            .unproved => error.UnprovedDisposition,
+            .no_disposition => error.NoDispositionAtSite,
+        };
+    }
+
     // A known suffix is absent on early return. A position without a
     // receipt has no such proof, even if its instruction follows the cut.
     fn onQuestion(self: DispositionSample, exit: enum { early, success }) enum { unproved, outside_path, expected } {
-        const item = self.expected orelse return .unproved;
+        const item = self.disposition() catch return .unproved;
         const q = item.question orelse return .unproved;
         return if (exit == .early and q.segment == .success_only) .outside_path else .expected;
     }
@@ -962,13 +976,13 @@ const DispositionSample = struct {
     }
 
     // Selection.finish has already joined both worker traces to their
-    // respective calls, typed edits and signed leaf. Project only their
-    // dispositions: a read itself is neither a handoff nor a release.
-    fn readOrdered(self: DispositionSample, plan: *const @import("text_effects.zig").ExitPlan, start: usize) ?Expected {
+    // respective calls, typed edits and signed leaf. Project a proven
+    // non-disposition only when the read and later release are both bound.
+    fn readOrdered(self: DispositionSample, plan: *const @import("text_effects.zig").ExitPlan, start: usize) ?Verdict {
         const first = if (plan.send) |*e| e else return null;
         const last = if (plan.following) |*e| e else return null;
         const input = plan.scope.input;
-        var found: ?Expected = null;
+        var found: ?Verdict = null;
         for ([2]@TypeOf(first){ first, last }, 0..) |edge, i| {
             const point = edge.point orelse return null;
             const proof = edge.proof orelse return null;
@@ -993,24 +1007,30 @@ const DispositionSample = struct {
                 .read, .disposed => return null,
             };
             const site = if (effect == .handoff) point.call else point.end - 1;
-            if (self.offset != site) continue;
+            if (effect == .release and site <= point.call) return null;
+            const retained_read = opening.role == .lent and self.offset == point.call;
+            if (self.offset != site and !retained_read) continue;
             if (found != null) return null;
-            found = self.at(start + site, .{
+            var due = self.at(start + site, .{
                 .root = opening.owner.root,
                 .generation = opening.owner.generation,
                 .at = point.root,
             }, effect);
-            found.?.ordered = .{
+            due.ordered = .{
                 .target = edge.target,
                 .ordinal = edge.ordinal,
                 .call = start + point.call,
                 .terminal = start + input.len - 1,
             };
+            found = if (retained_read)
+                .{ .no_disposition = .{ .annotation = start + point.call, .later_release = due } }
+            else
+                .{ .expected = due };
         }
         return found;
     }
 
-    fn read(self: DispositionSample, selected: *const schedule.Selection, admission: *const schedule.Admission) ?Expected {
+    fn read(self: DispositionSample, selected: *const schedule.Selection, admission: *const schedule.Admission) ?Verdict {
         if (selected.* != .strict or admission.* != .strict) return null;
         const batch = &selected.strict;
         if (self.declaration >= batch.plans.len) return null;
@@ -1047,7 +1067,7 @@ const DispositionSample = struct {
                         .terminal = start + end.input.len - 1,
                         .segment = if (side == 0) .shared_prefix else .success_only,
                     };
-                    return result;
+                    return .{ .expected = result };
                 }
             }
             return null;
@@ -1057,12 +1077,13 @@ const DispositionSample = struct {
             if (direct.values == null and !plan.separateExits()) return null;
             for (direct.slots) |*saved| {
                 if (saved.source != raw) continue;
-                return switch (saved.role) {
+                const due = switch (saved.role) {
                     .release => |key| self.at(index, key, .{ .release = null }),
                     .returned => |exit| self.at(index, exit.key, .{ .release = exit.label }),
                     .end_view => |loan| self.at(index, loan.parent, .{ .end_view = .{ .view = loan.view, .generation = loan.view_generation } }),
-                    .acquire, .move, .open_view => null,
+                    .acquire, .move, .open_view => return null,
                 };
+                return .{ .expected = due };
             }
             return null;
         }
@@ -1080,14 +1101,14 @@ const DispositionSample = struct {
                 const point = edge.point orelse return null;
                 if (proof.final != .claimed or proof.final.claimed.via != null or
                     proof.final.claimed.source.effect != .consumes or point.call != self.offset) return null;
-                return self.at(index, transfer.opened, .{ .handoff = .{ .target = edge.target, .ordinal = edge.ordinal } });
+                return .{ .expected = self.at(index, transfer.opened, .{ .handoff = .{ .target = edge.target, .ordinal = edge.ordinal } }) };
             },
             .disposed => |drop| {
                 // The signed receiver's trace covers exactly its disposal
                 // and scalar return. No source-name or annotation inference.
                 if (proof.final != .signed or proof.final.signed.effect != .consumes or
                     proof.trace.steps != 2 or plan.scope.input.len - self.offset != proof.trace.steps) return null;
-                return self.at(index, drop.holder, .{ .release = null });
+                return .{ .expected = self.at(index, drop.holder, .{ .release = null }) };
             },
         }
     }
@@ -1145,7 +1166,7 @@ test "text dispatch: direct numeric calls bind the actual input without a compat
             };
             defer out.checked.deinit(a);
             try out.admission.requireStrict(flat.instructions, &out.checked);
-            try expect(samples[0].batch == null and samples[0].expected == null and samples[0].projection == null);
+            try expect(samples[0].batch == null and samples[0].verdict == .unproved and samples[0].projection == null);
             try expect(samples[0].observed_input == null);
             try std.testing.expectEqual(@as(?u32, 1), samples[0].signed_input);
         }
@@ -1236,7 +1257,7 @@ test "text dispatch: signed leaf samples distinguish the original formal from a 
         for (samples[0..3], [_]u32{ 1, 0, 1 }, [_]u32{ 3, 0, 3 }) |sample, formal, dest| {
             const actual = sample.projection orelse return error.TestUnexpectedResult;
             const decl = out.checked.function_sigs[sample.declaration];
-            try expect(sample.expected == null and actual.declaration == decl.id);
+            try expect(sample.verdict == .unproved and actual.declaration == decl.id);
             try expect(actual.formal == formal and actual.symbol == decl.param_ids[formal]);
             try expect(actual.ty == decl.params[formal].ty and actual.ty == decl.return_ty);
             try expect(actual.result_slot == dest and actual.result_symbol == decl.reg_ids[dest]);
@@ -1265,7 +1286,7 @@ test "text dispatch: observe only signed dispositions before releasing batch evi
                 // Same first body and same release opcodes, but neither
                 // annotation can issue (or inherit) a signed expectation.
                 for (samples) |sample| {
-                    try expect(sample.declaration == 0 and sample.expected == null);
+                    try expect(sample.declaration == 0 and sample.verdict == .unproved);
                     try expect(out.checked.annotated[sample.offset].base.kind == .release);
                 }
                 return;
@@ -1273,7 +1294,8 @@ test "text dispatch: observe only signed dispositions before releasing batch evi
             try out.admission.requireStrict(flat.instructions, &out.checked);
             // Only now look at the returned annotations. The two distinct
             // cleanup expectations deliberately correspond to the same opcode.
-            for (samples) |sample| if (sample.expected) |row| {
+            for (samples) |sample| if (sample.verdict == .expected) {
+                const row = sample.verdict.expected;
                 const actual = out.checked.annotated[row.annotation];
                 try expect(actual.base.kind == (if (row.effect == .handoff) inst.InstKind.call else inst.InstKind.release));
                 const subject = if (row.effect == .end_view) row.effect.end_view.view else row.holder.place;
@@ -1294,11 +1316,11 @@ test "text dispatch: observe only signed dispositions before releasing batch evi
             \\    return weight
         ;
         try Control.observe(basic, jobs, &direct, true);
-        const end = direct[0].expected orelse return error.TestUnexpectedResult;
-        const drop = direct[1].expected orelse return error.TestUnexpectedResult;
+        const end = try direct[0].disposition();
+        const drop = try direct[1].disposition();
         try expect(end.effect == .end_view and drop.effect == .release and drop.effect.release == null);
         try expect(std.meta.eql(end.holder, drop.holder) and end.effect.end_view.generation != drop.holder.generation);
-        try expect(direct[2].expected == null); // consuming a number is not a disposal
+        try expect(direct[2].verdict == .unproved); // no disposition witness at the scalar return
         try Control.observe(basic ++ "\n\n@export flat_fee(value: i64) -> i64:\n    return 7\n", jobs, direct[0..2], false);
 
         var arms = [_]Q{ .{ .declaration = 0, .offset = 4 }, .{ .declaration = 0, .offset = 7 } };
@@ -1313,8 +1335,8 @@ test "text dispatch: observe only signed dispositions before releasing batch evi
             \\    !parcel
             \\    return 7
         , jobs, &arms, true);
-        const left = arms[0].expected orelse return error.TestUnexpectedResult;
-        const right = arms[1].expected orelse return error.TestUnexpectedResult;
+        const left = try arms[0].disposition();
+        const right = try arms[1].disposition();
         try expect(std.meta.eql(left.holder, right.holder) and left.annotation != right.annotation);
         try expect(left.effect == .release and right.effect == .release);
         try expect(left.effect.release != null and right.effect.release != null and left.effect.release != right.effect.release);
@@ -1330,8 +1352,8 @@ test "text dispatch: observe only signed dispositions before releasing batch evi
             \\    balance = call @credit(^parcel)
             \\    return balance
         , jobs, &call_sites, true);
-        const send = call_sites[0].expected orelse return error.TestUnexpectedResult;
-        const leaf = call_sites[1].expected orelse return error.TestUnexpectedResult;
+        const send = try call_sites[0].disposition();
+        const leaf = try call_sites[1].disposition();
         try expect(send.effect == .handoff and leaf.effect == .release);
         try expect(send.holder.declaration != leaf.holder.declaration and send.effect.handoff.ordinal == 0);
         try expect(send.effect.handoff.target.declaration == leaf.holder.declaration);
@@ -1387,8 +1409,8 @@ test "text dispatch: ordered calls project two handoffs or two caller releases, 
             };
             defer out.checked.deinit(a);
             try out.admission.requireStrict(flat.instructions, &out.checked);
-            const first = samples[1].expected orelse return error.TestUnexpectedResult;
-            const second = samples[0].expected orelse return error.TestUnexpectedResult;
+            const first = try samples[1].disposition();
+            const second = try samples[0].disposition();
             try expect(first.holder.root != second.holder.root and first.holder.generation != second.holder.generation);
             try expect(first.holder.place != second.holder.place and first.annotation < second.annotation);
             const body = out.checked.annotated;
@@ -1402,19 +1424,29 @@ test "text dispatch: ordered calls project two handoffs or two caller releases, 
                     try expect(row.effect == .handoff and row.annotation == link.call);
                     try expect(row.effect.handoff.ordinal == i and std.meta.eql(row.effect.handoff.target, link.target));
                     try expect(actual.delta.changes.len == 2);
+                    try expect(samples[2 + i].verdict == .unproved); // no sample for acquisition
                 } else {
                     try expect(row.effect == .release and row.effect.release == null and row.annotation == link.call + 1);
                     try expect(actual.base.kind == .release and actual.delta.changes.len == 1);
+                    const read = samples[2 + i];
+                    try expect(read.verdict == .no_disposition);
+                    const kept = read.verdict.no_disposition;
+                    try expect(kept.annotation == link.call and kept.annotation < row.annotation);
+                    const read_edits = body[kept.annotation].delta.changes;
+                    try expect(read_edits.len == 1 and read_edits[0].reg != row.holder.place);
+                    try expect(std.meta.eql(kept.later_release, row));
+                    try expect(!std.meta.eql(kept.later_release, if (i == 0) second else first));
+                    try std.testing.expectError(error.NoDispositionAtSite, read.disposition());
+                    try expect(read.onQuestion(.early) == .unproved);
                 }
                 try expect(actual.delta.changes[0].reg == row.holder.place);
             }
-            // Neither acquisition nor a read call nor a scalar return
-            // is a disposal. The leaf body has its own separate scope.
-            for (samples[2..5]) |sample| try expect(sample.expected == null);
+            // Unobserved sites cannot inherit the signed read decision.
+            try std.testing.expectError(error.UnprovedDisposition, samples[4].disposition());
             if (moved) {
-                const leaf = samples[5].expected orelse return error.TestUnexpectedResult;
+                const leaf = try samples[5].disposition();
                 try expect(leaf.holder.declaration == 0 and leaf.effect == .release and leaf.ordered == null);
-            } else try expect(samples[5].expected == null);
+            } else try expect(samples[5].verdict == .unproved);
         }
     }
 }
@@ -1454,8 +1486,8 @@ test "text dispatch: a sealed question projects only the settled prefix onto ear
             };
             defer out.checked.deinit(a);
             try out.admission.requireStrict(flat.instructions, &out.checked);
-            const first = samples[2].expected orelse return error.TestUnexpectedResult;
-            const last = samples[0].expected orelse return error.TestUnexpectedResult;
+            const first = try samples[2].disposition();
+            const last = try samples[0].disposition();
             const prefix = first.question orelse return error.TestUnexpectedResult;
             const suffix = last.question orelse return error.TestUnexpectedResult;
             try expect(prefix.segment == .shared_prefix and suffix.segment == .success_only);

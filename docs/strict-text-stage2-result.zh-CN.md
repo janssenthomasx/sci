@@ -396,3 +396,11 @@ python3 tools/check_strict_text.py --sa "$SA" --baseline "$PREV" --work-dir "$WO
 **上线停止线。** 在正式现场能逐笔证明上述关系、合批能重新对应每条原指令及增量之前，不改变第 10.6 节的选域。不能靠末态推断期间没有读取，不能把测试假设写成正式前驱，也不能在严格核验中途降级。正式实现若可行，应一次交付并对照原有单边、独立调用者共享叶和默认兼容的合法产物；本节没有构造或编译新组合。
 
 **阶段二仍有两项独立工作。** 一是让选中的正文从现场到最终签收完整对应；结果链、跨模块或间接调用等未证情形继续按原兼容边界处理。二是第 10.3 节的首次发射消费；调用证明不能替代两族真实发射入口的交付核对。本节不改变发射、缓存、默认行为或运行时清理。
+
+### 10.8 两笔普通整数直调与只读借用：留存的是什么？
+
+**数值结果。** 第 10.7 节是前版设计。[7402068b](https://github.com/layola13/sci/commit/7402068b295ba05b2e12263bd317fb41bb65d05d) 已按同一次 [worker 终结](https://github.com/layola13/sci/blob/7402068b295ba05b2e12263bd317fb41bb65d05d/src/verifier/text_effects.zig#L5031-L5078)和[依赖图签收](https://github.com/layola13/sci/blob/7402068b295ba05b2e12263bd317fb41bb65d05d/src/verifier/text_effects.zig#L3058-L3099)接通两笔。每笔只读原整数形参，调用同一私有叶，结果各用一个新槽。前笔仍有效，既没返回也不能用作后笔实参；只有末笔被返回消费。多个调用者仍只共享叶证明。[换序正控](https://github.com/layola13/sci/blob/7402068b295ba05b2e12263bd317fb41bb65d05d/tools/check_strict_text.py#L100-L112)对照 1198cea5，两种 jobs 的前版严格检查均拒证，本版严格冷暖与默认相符，默认对前版不变；调用者另复制结果仍严格拒证。显式 `--stage2` 覆盖 LLVM 开 140 组（58 对）、关 38 组（17 对），不累加历史组数。不能由槽仍有效推断一般结果链的来源。
+
+**持有责任。** 本节随附的测试查询（`src/verifier/free_annotated_slice.zig`，Git blob `eac34fec38face16ed639ccaab063deb704d3a24`）只在原来[逐笔已核的只读调用](https://github.com/layola13/sci/blob/7402068b295ba05b2e12263bd317fb41bb65d05d/src/verifier/text_effects.zig#L3253-L3284)处确认 `no_disposition`。第 10.2 节的 `price_pair` 在第 3、7 条各只读一次，原持有者仍分别欠第 4、8 条的释放。查询逐笔核对同一根、持有代和调用边，不得交换。其余已有 `release`、`end_view`、`handoff` 仍是应做的处置；`?` 的已证成功后缀对早退仍属路径外。没取到对应收据就是 `unproved`，不能当作无需处置。
+
+**证据分开。** 本节仅改测试查询，定向 Debug、ReleaseSafe 各 33/33。另对照 7402068b，按第 10.1 节 `--normal-exit` 以 jobs 1/2 静态核对的是普通直线正控的对象与 bitcode，四组一致；不是上面两笔调用的发射或运行证明。未执行生成物，首次发射消费仍停在第 10.3 节。
