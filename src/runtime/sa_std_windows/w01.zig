@@ -570,8 +570,15 @@ pub const DirEntrySnapshot = struct { name: []u8, kind: u32 };
 
 pub const DirEntriesResource = struct {
     entries: []DirEntrySnapshot,
+    // All entry names in one allocation (muse 53636, mirroring
+    // dir_stat.zig); snapshot.name slices point into it.
+    name_blob: []u8 = &.{},
     pub fn close(self: *DirEntriesResource) void {
-        for (self.entries) |entry| std.heap.page_allocator.free(entry.name);
+        if (self.name_blob.len != 0) {
+            std.heap.page_allocator.free(self.name_blob);
+        } else {
+            for (self.entries) |entry| std.heap.page_allocator.free(entry.name);
+        }
         std.heap.page_allocator.free(self.entries);
         self.* = undefined;
     }

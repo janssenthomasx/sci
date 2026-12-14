@@ -57,6 +57,7 @@
 @extern sa_fs_dir_buffer_free(^buffer: u64) -> i32
 @extern sa_fs_read_dir_entries(&path: ptr, path_len: u64, max_entries: u64) -> u64!
 @extern sa_fs_dir_entries_len(entries: u64) -> u64
+@extern sa_fs_dir_entries_entry(entries: u64, index: u64, &out_name_ptr: ptr, &out_name_len: ptr, &out_kind: ptr) -> i32
 @extern sa_fs_dir_entries_free(^entries: u64) -> i32
 @extern sa_fs_dir_entry_name_ptr(entry: u64) -> &ptr
 @extern sa_fs_dir_entry_name_len(entry: u64) -> u64

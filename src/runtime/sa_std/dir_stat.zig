@@ -34,14 +34,22 @@ pub const DirEntrySnapshot = struct {
 pub const DirEntriesHandle = struct {
     allocator: std.mem.Allocator,
     entries: []DirEntrySnapshot,
+    // All entry names concatenated in one allocation (muse 53636);
+    // snapshot.name slices point into it. Empty only for handles
+    // built without the blob, whose names are freed individually.
+    name_blob: []u8 = &.{},
     // Owned copy of the enumerated directory path, kept so a lazy
     // ino query can statx dir_path + "/" + name. Empty when the
     // platform branch resolved inos eagerly.
     dir_path: []u8,
 
     pub fn deinit(self: *DirEntriesHandle) void {
-        for (self.entries) |entry| {
-            if (entry.name.len != 0) self.allocator.free(entry.name);
+        if (self.name_blob.len != 0) {
+            self.allocator.free(self.name_blob);
+        } else {
+            for (self.entries) |entry| {
+                if (entry.name.len != 0) self.allocator.free(entry.name);
+            }
         }
         if (self.entries.len != 0) self.allocator.free(self.entries);
         if (self.dir_path.len != 0) self.allocator.free(self.dir_path);
@@ -345,9 +353,14 @@ pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHand
     if (comptime is_wasm) return error.Unsupported;
 
     var out = std.array_list.Managed(DirEntrySnapshot).init(std.heap.smp_allocator);
+    // Names accumulate in one blob (muse 53636): during enumeration
+    // snapshot.name.ptr encodes the blob offset (the blob may
+    // reallocate); slices are fixed up once both lists are owned.
+    // This replaces one smp dupe allocation per entry.
+    var blob = std.array_list.Managed(u8).init(std.heap.smp_allocator);
     errdefer {
-        for (out.items) |entry| if (entry.name.len != 0) std.heap.smp_allocator.free(entry.name);
         out.deinit();
+        blob.deinit();
     }
 
     if (comptime is_linux) {
@@ -378,8 +391,8 @@ pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHand
                 const name = std.mem.sliceTo(@as([*:0]u8, @ptrCast(&linux_entry.name)), 0);
                 if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
 
-                const owned_name = try std.heap.smp_allocator.dupe(u8, name);
-                errdefer std.heap.smp_allocator.free(owned_name);
+                const name_off = blob.items.len;
+                try blob.appendSlice(name);
                 // Lazy ino (muse 51008): enumeration no longer statx-es
                 // every entry just to canonicalize the inode. getdents
                 // d_ino is not canonical on all filesystems (on
@@ -395,7 +408,7 @@ pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHand
                 // removed in between resolves to the replacement's
                 // inode, or to d_ino when it is gone.
                 try out.append(.{
-                    .name = owned_name,
+                    .name = @as([*]u8, @ptrFromInt(name_off))[0..name.len],
                     .kind = dirEntryKindFromLinuxType(linux_entry.type),
                     .ino = linux_entry.ino,
                     .ino_resolved = false,
@@ -410,10 +423,10 @@ pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHand
             const next = try it.next();
             const entry = next orelse break;
             if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-            const owned_name = try std.heap.smp_allocator.dupe(u8, entry.name);
-            errdefer std.heap.smp_allocator.free(owned_name);
+            const name_off = blob.items.len;
+            try blob.appendSlice(entry.name);
             try out.append(.{
-                .name = owned_name,
+                .name = @as([*]u8, @ptrFromInt(name_off))[0..entry.name.len],
                 .kind = dirEntryKindFromIo(entry.kind),
                 .ino = @intCast(entry.inode),
                 .ino_resolved = true,
@@ -421,24 +434,32 @@ pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHand
         }
     }
 
-    // Sorted by name (muse 53545): consumers (gosla os.ReadDir)
-    // need Go's sorted order; sorting snapshots natively here
-    // replaces an emitted SLA quicksort with a per-byte helper
-    // compare (~1.0-1.6ms of the 7.7ms sci/src --files cell).
-    std.sort.pdq(DirEntrySnapshot, out.items, {}, struct {
-        fn lessThan(_: void, a: DirEntrySnapshot, b: DirEntrySnapshot) bool {
-            return std.mem.order(u8, a.name, b.name) == .lt;
-        }
-    }.lessThan);
-
     const dir_path: []u8 = if (comptime is_linux)
         try std.heap.smp_allocator.dupe(u8, path)
     else
         &.{};
     errdefer if (dir_path.len != 0) std.heap.smp_allocator.free(dir_path);
+    const entries = try out.toOwnedSlice();
+    errdefer std.heap.smp_allocator.free(entries);
+    const name_blob = try blob.toOwnedSlice();
+    errdefer std.heap.smp_allocator.free(name_blob);
+    for (entries) |*entry| {
+        const off = @intFromPtr(entry.name.ptr);
+        entry.name = name_blob[off..][0..entry.name.len];
+    }
+    // Sorted by name (muse 53545): consumers (gosla os.ReadDir)
+    // need Go's sorted order; sorting snapshots natively here
+    // replaces an emitted SLA quicksort with a per-byte helper
+    // compare (~1.0-1.6ms of the 7.7ms sci/src --files cell).
+    std.sort.pdq(DirEntrySnapshot, entries, {}, struct {
+        fn lessThan(_: void, a: DirEntrySnapshot, b: DirEntrySnapshot) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lessThan);
     return .{
         .allocator = std.heap.smp_allocator,
-        .entries = try out.toOwnedSlice(),
+        .entries = entries,
+        .name_blob = name_blob,
         .dir_path = dir_path,
     };
 }

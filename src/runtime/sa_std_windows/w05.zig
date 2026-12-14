@@ -535,25 +535,36 @@ pub fn readDirSnapshots(path_ptr: ?[*]const u8, path_len: u64, max_entries: u64)
     var dir = try sio.cwd().openDir(path, .{ .iterate = true });
     defer dir.close();
     var list = std.array_list.Managed(DirEntrySnapshot).init(std.heap.page_allocator);
+    // Names in one blob (muse 53636, mirroring dir_stat.zig):
+    // snapshot.name.ptr encodes the blob offset until fixup below.
+    var blob = std.array_list.Managed(u8).init(std.heap.page_allocator);
     errdefer {
-        for (list.items) |entry| std.heap.page_allocator.free(entry.name);
         list.deinit();
+        blob.deinit();
     }
     var iterator = dir.iterate();
     while (list.items.len < limit) {
         const entry = try iterator.next() orelse break;
-        const name = try std.heap.page_allocator.dupe(u8, entry.name);
-        errdefer std.heap.page_allocator.free(name);
-        try list.append(.{ .name = name, .kind = dirEntryKind(entry.kind) });
+        const name_off = blob.items.len;
+        try blob.appendSlice(entry.name);
+        try list.append(.{ .name = @as([*]u8, @ptrFromInt(name_off))[0..entry.name.len], .kind = dirEntryKind(entry.kind) });
+    }
+    const entries = try list.toOwnedSlice();
+    errdefer std.heap.page_allocator.free(entries);
+    const name_blob = try blob.toOwnedSlice();
+    errdefer std.heap.page_allocator.free(name_blob);
+    for (entries) |*entry| {
+        const off = @intFromPtr(entry.name.ptr);
+        entry.name = name_blob[off..][0..entry.name.len];
     }
     // Sorted by name (muse 53545), mirroring dir_stat.zig: gosla
     // os.ReadDir needs Go's sorted order without an emitted sort.
-    std.sort.pdq(DirEntrySnapshot, list.items, {}, struct {
+    std.sort.pdq(DirEntrySnapshot, entries, {}, struct {
         fn lessThan(_: void, a: DirEntrySnapshot, b: DirEntrySnapshot) bool {
             return std.mem.order(u8, a.name, b.name) == .lt;
         }
     }.lessThan);
-    return .{ .entries = try list.toOwnedSlice() };
+    return .{ .entries = entries, .name_blob = name_blob };
 }
 
 pub export fn sa_fs_read_dir_json(path_ptr: ?[*]const u8, path_len: u64, max_entries: u64) FallibleU64 {
@@ -651,6 +662,28 @@ pub export fn sa_std_fs_dir_entries_get(handle: u64, index: u64, out_entry_handl
 
 pub export fn sa_fs_dir_entries_free(handle: u64) i32 {
     return sa_std_close(handle);
+}
+
+// Fused per-entry read (muse 53636, mirroring fs.zig): name
+// ptr/len/kind straight from the snapshot, no dupe, no child
+// registration. The name pointer borrows snapshot storage.
+pub export fn sa_fs_dir_entries_entry(handle: u64, index: u64, out_name_ptr: ?*u64, out_name_len: ?*u64, out_kind: ?*u32) i32 {
+    const name_ptr_slot = out_name_ptr orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    const name_len_slot = out_name_len orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    const kind_slot = out_kind orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    name_ptr_slot.* = 0;
+    name_len_slot.* = 0;
+    kind_slot.* = 0;
+    const idx = std.math.cast(usize, index) orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    while (!dir_mutex.tryLock()) { std.Thread.yield() catch {}; }
+    defer dir_mutex.unlock();
+    const parent_idx = dirEntriesSlotLocked(handle) orelse return finish(SA_STD_ERR_INVALID_HANDLE);
+    const entries = dir_entries_slots.items[parent_idx].?.entries;
+    if (idx >= entries.len) return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    name_ptr_slot.* = @intFromPtr(entries[idx].name.ptr);
+    name_len_slot.* = @as(u64, @intCast(entries[idx].name.len));
+    kind_slot.* = entries[idx].kind;
+    return finish(SA_STD_OK);
 }
 
 pub export fn sa_fs_dir_entry_name_ptr(handle: u64) ?[*]u8 {

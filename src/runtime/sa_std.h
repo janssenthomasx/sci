@@ -465,6 +465,7 @@ uint64_t sa_fs_dir_buffer_len(uint64_t handle);
 int32_t sa_fs_dir_buffer_free(uint64_t handle);
 sa_std_fallible_u64 sa_fs_read_dir_entries(const uint8_t *path, uint64_t path_len, uint64_t max_entries);
 uint64_t sa_fs_dir_entries_len(uint64_t handle);
+int32_t sa_fs_dir_entries_entry(uint64_t handle, uint64_t index, uint64_t *out_name_ptr, uint64_t *out_name_len, uint32_t *out_kind);
 int32_t sa_fs_dir_entries_free(uint64_t handle);
 uint8_t *sa_fs_dir_entry_name_ptr(uint64_t handle);
 uint64_t sa_fs_dir_entry_name_len(uint64_t handle);

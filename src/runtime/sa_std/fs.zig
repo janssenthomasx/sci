@@ -376,6 +376,37 @@ pub export fn sa_fs_dir_entries_free(handle: u64) i32 {
     return sa_std_close(handle);
 }
 
+// Fused per-entry read (muse 53636): name ptr/len/kind straight from
+// the snapshot in one registry lock, no name dupe and no child entry
+// registration. The name pointer borrows snapshot storage and stays
+// valid until the entries handle is freed; callers that keep names
+// past that point must copy (gosla os.ReadDir keeps the handle).
+pub export fn sa_fs_dir_entries_entry(handle: u64, index: u64, out_name_ptr: ?*u64, out_name_len: ?*u64, out_kind: ?*u32) i32 {
+    const name_ptr_slot = out_name_ptr orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    const name_len_slot = out_name_len orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    const kind_slot = out_kind orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    name_ptr_slot.* = 0;
+    name_len_slot.* = 0;
+    kind_slot.* = 0;
+    const idx = std.math.cast(usize, index) orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    while (!sa_std.registry_mutex.tryLock()) {
+        std.Thread.yield() catch {};
+    }
+    defer sa_std.registry_mutex.unlock();
+    const resource = getResourceLocked(handle) orelse return finish(SA_STD_ERR_INVALID_HANDLE);
+    return switch (resource.*) {
+        .dir_entries => |*entries| blk: {
+            if (idx >= entries.entries.len) return finish(SA_STD_ERR_INVALID_ARGUMENT);
+            const snapshot = entries.entries[idx];
+            name_ptr_slot.* = @intFromPtr(snapshot.name.ptr);
+            name_len_slot.* = @as(u64, @intCast(snapshot.name.len));
+            kind_slot.* = snapshot.kind;
+            break :blk finish(SA_STD_OK);
+        },
+        else => finish(SA_STD_ERR_INVALID_HANDLE),
+    };
+}
+
 pub export fn sa_fs_dir_entry_name_ptr(handle: u64) ?[*]u8 {
     while (!sa_std.registry_mutex.tryLock()) {
         std.Thread.yield() catch {};
