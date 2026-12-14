@@ -2273,10 +2273,6 @@ pub const ExitPlan = struct {
             const body = plan.scope.input;
             if (self.temporary.len != shape.temporary_pairs or self.paired != self.temporary.len)
                 return error.MissingTextDisposition;
-            for (self.temporary) |*pair| {
-                if (pair.trial != end.trial or pair.steps[0].source == null or pair.steps[1].source == null)
-                    return error.WrongTextDisposition;
-            }
             if (slots.len != 2 or slots[0].source != &body[1] or slots[1].source != end.release or
                 end.label != shape.done or end.release != &body[body.len - 2] or end.terminal != &body[body.len - 1] or
                 slots[0].len != 1 or slots[1].len != 1 or slots[0].role != .acquire or slots[1].role != .release or
@@ -2294,6 +2290,19 @@ pub const ExitPlan = struct {
                 };
                 if (!std.meta.eql(due, point.event) or !std.meta.eql(stamp, point.stamp) or
                     !std.meta.eql(end.key, point.key) or live != point.mask) return error.WrongTextSuccessor;
+            }
+            // Only now is end.trial bound to the real opening and both
+            // closed edges. Each temporary was already paired with its
+            // typed end in consumeLoop, which removes it from the slot
+            // map. Check freshness across pairs within THIS trial only.
+            // Hidden loan IDs can leave gaps. Ends issue no new binding.
+            var issued = ledger.Session.BindingOrder{ .through = @backingInt(end.trial) };
+            for (self.temporary) |*pair| {
+                if (pair.trial != end.trial or pair.steps[0].source == null or pair.steps[1].source == null)
+                    return error.WrongTextDisposition;
+                const opening = pair.steps[0].role;
+                if (opening != .acquire and opening != .open_view) return error.WrongTextDisposition;
+                issued = try opening.after(issued);
             }
         }
     };
@@ -9176,6 +9185,21 @@ test "text dispatch: both successor obligations require the header's actual clos
         try expect(cursor == 4);
         try actions[1].role.pair(&joined);
         try expect(joined.count() == 0);
+        // Keep both ends of each abstract pair consistent. Neither a
+        // pre-trial generation nor a generation from the previous pair
+        // is fresh, even though the former slot has already been retired.
+        const issued = temporary;
+        const stale = @as(D.Generation, @fromBackingInt(@backingInt(opened.id)));
+        temporary[0].steps[0].role.open_view.view_generation = stale;
+        temporary[0].steps[1].role.end_view.view_generation = stale;
+        try expectError(error.WrongTextDisposition, tracked.requireLoopTrace());
+        temporary = issued;
+        temporary[1].steps[0].role.acquire.generation = ticket.generation;
+        temporary[1].steps[1].role.release.generation = ticket.generation;
+        try expectError(error.WrongTextDisposition, tracked.requireLoopTrace());
+        temporary = issued;
+        try expect(@backingInt(page.generation) > @backingInt(ticket.generation) + 1);
+        try tracked.requireLoopTrace();
         const exact = trace;
         for (0..trace.points.len) |at| {
             trace.points[at] = null;
