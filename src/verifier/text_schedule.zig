@@ -337,6 +337,18 @@ pub const Admission = union(enum) {
     };
 };
 
+// verify_body seeds parameters and restores label snapshots outside the
+// executable delta stream. Check that contract once at the merge, before
+// using any plan-specific receipt. A zero-edit executable is still a step;
+// neither this role nor its cost can establish an ownership transition.
+fn requireMergedSite(site: effects.Site, header: bool, edits: usize, cost: u32) !void {
+    if ((site == .declaration) != header) return error.WrongTextDeclaration;
+    switch (site) {
+        .declaration, .label => if (edits != 0 or cost != 0) return error.WrongTextStructure,
+        .execute => if (cost != 1) return error.WrongTextStructure,
+    }
+}
+
 /// Fixed after the declaration pass, before any body is checked. Admit
 /// only entire modules of local fixed-integer leaves with every
 /// scheduled exit individually discharged. Other
@@ -561,27 +573,27 @@ pub const Selection = union(enum) {
                             }
                         }
                         if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
+                        try requireMergedSite(effects.site(item.kind), j == 0, annotation.delta.changes.len, annotation.gas_step_cost);
+                        if (j == 0) continue;
                         if (values != null) {
-                            if (j == 0) {
-                                if (annotation.delta.changes.len != 0) return error.WrongTextValueDelta;
-                            } else try effects.ExitPlan.ValueDelta.consume(&edits, &pending, item, annotation, &joined);
+                            try effects.ExitPlan.ValueDelta.consume(&edits, &pending, item, annotation, &joined);
                             continue;
                         }
-                        if (j != 0 and !plan.plans[i].stableDispositionSite(item)) {
+                        if (!plan.plans[i].stableDispositionSite(item)) {
                             try plan.plans[i].consumeLoop(j, annotation, &trial_cursor, &joined);
                             continue;
                         }
-                        if (j != 0 and plan.plans[i].separateExits()) {
+                        if (plan.plans[i].separateExits()) {
                             try plan.plans[i].consumeSeparate(&pending, item, annotation);
                             continue;
                         }
-                        if (plan.plans[i].shared_trace) |trace| if (j != 0) {
+                        if (plan.plans[i].shared_trace) |trace| {
                             if (plan.plans[i].alternativeJoin() != null) {
                                 try trace.consumePaths(&pending, item, annotation);
                                 continue;
                             }
                             try trace.requireDelta(item.kind, annotation.delta.changes);
-                        };
+                        }
                         if (direct != null) try effects.ExitPlan.DirectDisposition.consume(&pending, item, annotation, &joined);
                         if (plan.plans[i].adjacent) |call| {
                             if (j == call.at + 1) try plan.plans[i].mergeQuestion(item, pending, &joined);
@@ -1117,6 +1129,23 @@ test "text dispatch: compatibility confines offsets and predecessor evidence to 
     try std.testing.expect(need.belongs(&tags));
     need.predecessor = 1;
     try std.testing.expect(!need.belongs(&tags));
+}
+
+test "text dispatch: merged headers and labels remain separate from zero-edit execution" {
+    // Abstract annotation roles only. Equal step totals and an equal
+    // number of edits do not license exchanging their source positions.
+    try requireMergedSite(.declaration, true, 0, 0);
+    try requireMergedSite(.label, false, 0, 0);
+    try requireMergedSite(.execute, false, 0, 1);
+    try requireMergedSite(.execute, false, 2, 1);
+    for ([_]effects.Site{ .declaration, .label }) |site| {
+        const header = site == .declaration;
+        try std.testing.expectError(error.WrongTextDeclaration, requireMergedSite(site, !header, 0, 0));
+        try std.testing.expectError(error.WrongTextStructure, requireMergedSite(site, header, 1, 0));
+        try std.testing.expectError(error.WrongTextStructure, requireMergedSite(site, header, 0, 1));
+    }
+    try std.testing.expectError(error.WrongTextDeclaration, requireMergedSite(.execute, true, 0, 1));
+    try std.testing.expectError(error.WrongTextStructure, requireMergedSite(.execute, false, 0, 0));
 }
 
 test "text dispatch: a straight handoff checks ordered values in addition to live slice identity" {
