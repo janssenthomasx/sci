@@ -683,6 +683,7 @@ fn verifyPlanned(
 ) !NativeResult {
     if (builtin.is_test) for (samples) |*sample| {
         sample.expected = null;
+        sample.projection = null;
     };
     if (!options.check_exit_leaks or options.sax_context != null or
         options.predecoded_symbol_names.len != 0 or options.predecoded_function_sigs.len != 0)
@@ -818,6 +819,7 @@ fn verifyCore(
             // while the receipt arrays still exist. Never affect that decision.
             if (builtin.is_test and planned) for (samples) |*sample| {
                 sample.expected = sample.read(&selection, &admission);
+                sample.projection = sample.readInput(&selection, &admission);
             };
             symbols_moved = true;
             finalized = true;
@@ -879,6 +881,27 @@ const DispositionSample = struct {
     declaration: u32,
     offset: usize, // relative to the declaration, including its header
     expected: ?Expected = null,
+    projection: ?Projection = null,
+
+    // An independent numeric observation, not a disposition. Borrow the
+    // current transferred signature, never the worker's old header.
+    const Projection = @import("text_effects.zig").ExitPlan.LocalDeclaration.Projection;
+
+    fn readInput(self: DispositionSample, selected: *const schedule.Selection, admission: *const schedule.Admission) ?Projection {
+        if (selected.* != .strict or admission.* != .strict) return null;
+        const batch = &selected.strict;
+        const permit = &admission.strict;
+        const id = self.declaration;
+        if (id >= batch.plans.len or id >= permit.signatures.len or !std.meta.eql(batch.input, permit.input)) return null;
+        const local = batch.plans[id].local_declaration orelse return null;
+        const starts = batch.issuer.function_starts.items;
+        const end = if (id + 1 < starts.len) starts[id + 1] else permit.input.len;
+        return local.projectedInput(.{
+            .issuer = batch.issuer,
+            .input = permit.input[starts[id]..end],
+            .decl = &permit.signatures[id],
+        }, self.offset);
+    }
 
     // A known suffix is absent on early return. A position without a
     // receipt has no such proof, even if its instruction follows the cut.
@@ -977,6 +1000,48 @@ const DispositionSample = struct {
         }
     }
 };
+
+test "text dispatch: signed leaf samples distinguish the original formal from a copy" {
+    const a = std.testing.allocator;
+    const expect = std.testing.expect;
+    const source =
+        \\@export base_price(base: i32, tax: i32) -> i32:
+        \\    return base
+        \\@export pick_quantity(packed: u32, shipped: u32, due: u32) -> u32:
+        \\    amount = shipped
+        \\    return amount
+        \\@export item_fee(total: u64, fee: i32, units: u32) -> i32:
+        \\    amount = fee
+        \\    return amount
+        \\
+    ;
+    var flat = try @import("../flattener.zig").flatten(a, source);
+    defer flat.deinit(a);
+    for ([_]usize{ 1, 2 }) |jobs| {
+        var samples = [_]DispositionSample{
+            .{ .declaration = 2, .offset = 2 },
+            .{ .declaration = 0, .offset = 1 },
+            .{ .declaration = 1, .offset = 2 },
+            .{ .declaration = 1, .offset = 1 },
+        };
+        var out = switch (try verifyPlanned(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, &samples)) {
+            .ok => |ok| ok,
+            .trap => return error.TestUnexpectedResult,
+        };
+        defer out.checked.deinit(a);
+        try out.admission.requireStrict(flat.instructions, &out.checked);
+        for (samples[0..3], [_]u32{ 1, 0, 1 }, [_]u32{ 3, 0, 3 }) |sample, formal, dest| {
+            const actual = sample.projection orelse return error.TestUnexpectedResult;
+            const decl = out.checked.function_sigs[sample.declaration];
+            try expect(sample.expected == null and actual.declaration == decl.id);
+            try expect(actual.formal == formal and actual.symbol == decl.param_ids[formal]);
+            try expect(actual.ty == decl.params[formal].ty and actual.ty == decl.return_ty);
+            try expect(actual.result_slot == dest and actual.result_symbol == decl.reg_ids[dest]);
+            try expect(if (dest == formal) actual.copied_at == null else actual.copied_at == 1);
+        }
+        try expect(samples[3].projection == null);
+    }
+}
 
 test "text dispatch: observe only signed dispositions before releasing batch evidence" {
     const expect = std.testing.expect;

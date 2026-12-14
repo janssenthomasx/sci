@@ -3,6 +3,7 @@
 //! Local heap transitions require a checked plan before annotation. This
 //! projection is neither a whole-body proof nor a generator input.
 const std = @import("std");
+const is_test = @import("builtin").is_test;
 const isa = @import("../common/instruction.zig");
 const sig = @import("../common/signature.zig");
 const text = @import("../flattener/line_classifier.zig");
@@ -936,11 +937,63 @@ pub const ExitPlan = struct {
     // publish a shallow header only at its final verified terminal. The
     // nested slices belong to the transferred signature, not the worker.
     pub const LocalDeclaration = struct {
+        // Test-only, read after the actual terminal and declaration have
+        // been checked. No worker pointer, caller summary or call authority.
+        pub const Projection = struct {
+            declaration: u32,
+            formal: u32,
+            symbol: u32,
+            ty: sig.PrimType,
+            result_slot: u32,
+            result_symbol: u32,
+            copied_at: ?usize,
+
+            const Copy = struct { at: usize, from: IntegerBinding, to: IntegerBinding };
+
+            // The live bindings are available only on the worker. Keep
+            // the original parameter, not merely the last numeric slot.
+            fn freeze(scope: Scope, state: *const ledger.Ledger, facts: *const IntegerFacts, named: u32, result: ScalarResult, copy: ?Copy) ?Projection {
+                const decl = scope.decl;
+                if (result.domain != state.session or result.scope != decl.id or result.ty != decl.return_ty or
+                    result.source != .binding or result.source.binding.calculated != null or state.bindings.count() != 0)
+                    return null;
+                const dest = facts.lookup(state, decl, result.source.binding.at) orelse return null;
+                if (dest.symbol != named or dest.ty != result.ty) return null;
+                const source = if (copy) |c| from: {
+                    if (!std.meta.eql(c.to, dest) or dest.at < decl.params.len or c.at == 0 or
+                        c.at >= scope.input.len or c.at + 1 >= scope.input.len) return null;
+                    // Check the selected copy against its own source site;
+                    // two identical-width formals are not interchangeable.
+                    const assignment = &scope.input[c.at];
+                    if (assignment.kind != .assign or assignment.operands[0] != .reg or assignment.operands[0].reg != dest.symbol or
+                        assignment.operands[1] != .reg or assignment.operands[1].reg != c.from.symbol) return null;
+                    break :from c.from;
+                } else dest;
+                if (source.at >= decl.params.len or source.ty != result.ty or
+                    !std.meta.eql(source, facts.lookup(state, decl, source.at) orelse return null)) return null;
+                const entry = if (source.at == 0) facts.initial orelse return null else if (source.at <= facts.remaining.len)
+                    facts.remaining[source.at - 1]
+                else
+                    return null;
+                if (!std.meta.eql(entry, source)) return null;
+                return .{
+                    .declaration = decl.id,
+                    .formal = source.at,
+                    .symbol = source.symbol,
+                    .ty = source.ty,
+                    .result_slot = dest.at,
+                    .result_symbol = dest.symbol,
+                    .copied_at = if (copy) |c| c.at else null,
+                };
+            }
+        };
+
         end: ?struct {
             issuer: *const anyopaque,
             signature: sig.FunctionSig,
             input: []const isa.Instruction,
             terminal: *const isa.Instruction,
+            projection: if (is_test) ?Projection else void = if (is_test) null else {},
         } = null,
 
         fn record(self: *LocalDeclaration, scope: Scope, terminal: *const isa.Instruction) !void {
@@ -951,6 +1004,13 @@ pub const ExitPlan = struct {
         pub fn require(self: *const LocalDeclaration, transferred: Scope) !void {
             const receipt = if (self.end) |*end| end else return error.MissingTextDeclaration;
             if (!CallProof.matchesScope(receipt, transferred)) return error.WrongTextDeclaration;
+        }
+
+        pub fn projectedInput(self: *const LocalDeclaration, transferred: Scope, offset: usize) ?Projection {
+            if (!is_test) return null;
+            self.require(transferred) catch return null;
+            if (offset != transferred.input.len - 1) return null;
+            return self.end.?.projection;
         }
     };
 
@@ -3415,6 +3475,7 @@ pub const ExitCoverage = struct {
     };
 
     plan: *const ExitPlan,
+    selected_copy: if (is_test) ?ExitPlan.LocalDeclaration.Projection.Copy else void = if (is_test) null else {},
     cursor: usize = 0,
     recorded: usize = 0,
     values_recorded: usize = 0,
@@ -3605,6 +3666,9 @@ pub const ExitCoverage = struct {
             // instruction follows its declaration at scope.input[0].
             const at = self.recorded + self.values_recorded;
             if (at >= scope.input.len or raw != &scope.input[at]) return error.WrongTextValueDelta;
+            if (is_test and action == .scalar_access and action.scalar_access.op == .copy and
+                self.plan.named_result == action.scalar_access.scalar.symbol)
+                self.selected_copy = .{ .at = at, .from = action.scalar_access.op.copy, .to = action.scalar_access.scalar };
             return;
         };
         if (self.plan.loop_trace) |trace| {
@@ -4095,7 +4159,19 @@ pub const ExitCoverage = struct {
         // The first terminal of a split is not the end of its body.
         // The joined walk must still independently accept every edge.
         if (self.plan.local_declaration) |slot| {
-            if (self.seal()) |sealed| try slot.record(sealed, raw);
+            if (self.seal()) |sealed| {
+                try slot.record(sealed, raw);
+                if (is_test) if (self.plan.named_result) |named| {
+                    slot.end.?.projection = ExitPlan.LocalDeclaration.Projection.freeze(
+                        sealed,
+                        &vb.local_owners,
+                        integers,
+                        named,
+                        result,
+                        self.selected_copy,
+                    );
+                };
+            }
         }
     }
 
@@ -5345,6 +5421,67 @@ test "text dispatch: named integer inputs need each frozen slot and the actual s
     frozen[1] = last;
     frozen[1].symbol = first.symbol;
     try expect(!facts.partition(&state, &decl, terminal, rows));
+}
+
+test "text dispatch: leaf projection keeps the selected copy in its original session and span" {
+    const expect = testing.expect;
+    const Local = ExitPlan.LocalDeclaration;
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const decl = sig.FunctionSig{
+        .id = 7,
+        .name = "quote",
+        .params = &.{
+            .{ .name = "cost", .ty = .u32, .cap = .by_value },
+            .{ .name = "fee", .ty = .u32, .cap = .by_value },
+        },
+        .reg_ids = &.{ 31, 18, 26 },
+        .param_ids = &.{ 31, 18 },
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .u32,
+        .return_cap = null,
+    };
+    const first = IntegerBinding.formal(&state, &decl, 0).?;
+    const second = IntegerBinding.formal(&state, &decl, 1).?;
+    const dest = IntegerBinding.named(&state, &decl, 2, .u32).?;
+    var facts = IntegerFacts{ .initial = first, .remaining = &.{second} };
+    defer facts.locals.deinit(testing.allocator);
+    try facts.remember(testing.allocator, dest);
+    const issuers = [_]u8{ 0, 0 };
+    var sites = [_]isa.Instruction{
+        isa.makeInstruction(.func_decl, 1, 1, null, ""),
+        isa.makeInstruction(.assign, 2, 1, null, ""),
+        isa.makeInstruction(.return_, 3, 1, null, ""),
+    };
+    sites[1].operands[0] = .{ .reg = dest.symbol };
+    sites[1].operands[1] = .{ .reg = second.symbol };
+    const scope = ExitPlan.Scope{ .issuer = &issuers[0], .input = &sites, .decl = &decl };
+    const result = ScalarResult{ .domain = &session, .scope = decl.id, .ty = .u32, .source = .{ .binding = .{ .at = 2, .name = "sum" } } };
+    const copy = Local.Projection.Copy{ .at = 1, .from = second, .to = dest };
+    const capture = Local.Projection.freeze;
+    var local: Local = .{};
+    try local.record(scope, &sites[2]);
+    local.end.?.projection = capture(scope, &state, &facts, dest.symbol, result, copy);
+    const selected = local.projectedInput(scope, 2) orelse return error.TestUnexpectedResult;
+    try expect(selected.formal == 1 and selected.symbol == 18 and selected.result_slot == 2 and selected.copied_at == 1);
+    try expect(local.projectedInput(scope, 1) == null);
+    var other = scope;
+    other.issuer = &issuers[1];
+    try expect(local.projectedInput(other, 2) == null);
+    var wrong = copy;
+    wrong.from = first;
+    try expect(capture(scope, &state, &facts, dest.symbol, result, wrong) == null);
+    wrong = copy;
+    var another: ledger.Session = .{};
+    wrong.from.domain = &another;
+    try expect(capture(scope, &state, &facts, dest.symbol, result, wrong) == null);
+    wrong = copy;
+    wrong.from.scope += 1;
+    try expect(capture(scope, &state, &facts, dest.symbol, result, wrong) == null);
+    try expect(capture(scope, &state, &facts, dest.symbol, result, null) == null);
 }
 
 test "text dispatch: a heterogeneous integer projection checks every input against its own declaration" {
