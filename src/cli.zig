@@ -42,7 +42,12 @@ fn executeStrictText(
     stderr: anytype,
     exec_options: ExecuteOptions,
 ) !u8 {
-    if (at < 2 or commandFromName(argv[1]) != .check) return error.UnsupportedStrictTextMode;
+    if (at < 2) return error.UnsupportedStrictTextMode;
+    const command = commandFromName(argv[1]) orelse return error.UnsupportedStrictTextMode;
+    switch (command) {
+        .check, .build_obj, .build_exe, .build_lib => {},
+        else => return error.UnsupportedStrictTextMode,
+    }
     const args = try allocator.alloc([]const u8, argv.len - 1);
     defer allocator.free(args);
     @memcpy(args[0..at], argv[0..at]);

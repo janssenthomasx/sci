@@ -54,8 +54,8 @@ const NativeModule = struct {
     product: CompileOk,
     admission: @import("../verifier/text_schedule.zig").Admission,
 
-    fn borrow(self: *const NativeModule) !*const CompileOk {
-        try self.admission.require(self.product.flat.instructions, &self.product.verified);
+    fn borrow(self: *const NativeModule, options: *const CompileOptions) !*const CompileOk {
+        try self.admission.requireFor(self.product.flat.instructions, &self.product.verified, options.strict_text);
         return &self.product;
     }
 };
@@ -78,8 +78,8 @@ const NativeInput = union(enum) {
         if (std.meta.activeTag(job.request.kind) != kind) return error.WrongCompilation;
         const binary = NativeSource.classify(job.request.source.source_path) == .binary;
         const result: *const CompileOk = switch (self.*) {
-            .text => |*unit| if (!binary) try (try unit.take(job)).borrow() else return error.WrongCompilation,
-            .binary => |*other| if (binary) other else return error.WrongCompilation,
+            .text => |*unit| if (!binary) try (try unit.take(job)).borrow(&job.request.source.options) else return error.WrongCompilation,
+            .binary => |*other| if (binary and job.request.source.options.strict_text == null) other else return error.WrongCompilation,
         };
         const cmd = switch (kind) {
             .object => "sa build-obj",
@@ -189,6 +189,7 @@ fn compileFor(
 ) !if (consumer == .text_native) VerifiedNative else CompileResult {
     const source_path = source_request.source_path;
     const options = source_request.options;
+    if (consumer != .text_native and options.strict_text != null) return error.UnsupportedStrictTextMode;
     var memory_metrics: ?CompileMemoryMetrics = if (options.mem_report) .{} else null;
     if (memory_metrics) |*memory| {
         memory.recordStart();
@@ -408,7 +409,14 @@ fn compileFor(
 
     return switch (verified) {
         .ok => |output| blk: {
-            const ok = if (consumer == .text_native) output.checked else output;
+            var ok = if (consumer == .text_native) output.checked else output;
+            // Refuse a missing permit before recording a verdict or
+            // making the job ready. The exact job rechecks the binding
+            // at take(), before releasing any instruction storage.
+            if (consumer == .text_native and options.strict_text != null) {
+                errdefer ok.deinit(allocator);
+                try output.admission.requireFor(flat.instructions, &ok, options.strict_text);
+            }
             if (!verdict_hit) incr_verify.recordVerified(content_hash, "build-exe");
             var metrics = computeCompileMetrics(&flat, &ok, if (options.profile) .{ .load_ns = load_ns, .setup_ns = setup_ns, .flatten_ns = flatten_ns, .verify_ns = verify_ns, .total_ns = if (total_start) |start| elapsedNs(start) else null } else null, memory_metrics);
             metrics.cache = .{ .kind = "verdict", .hit = verdict_hit };

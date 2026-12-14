@@ -61,6 +61,7 @@ const projectFunctionCacheManifestPath = @import("cache.zig").projectFunctionCac
 const writeJsonString = @import("json.zig").writeJsonString;
 
 pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, out_path: []const u8, debug: bool, optimization: driver.Optimization, incremental: bool, compile_options_in: CompileOptions, stderr: anytype, diagnostics_mode: DiagnosticsMode) !u8 {
+    try compile_options_in.requireNativeTextMode(source_path, null);
     var compile_options = compile_options_in;
     if (stageTimingEnabled()) compile_options.profile = true;
     const total_start = if (compile_options.profile) std.Io.Clock.awake.now(sio.io()) else null;
@@ -436,6 +437,7 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
 }
 
 pub fn executeBuildObj(allocator: std.mem.Allocator, source_path: []const u8, out_path: []const u8, debug: bool, optimization: driver.Optimization, incremental: bool, compile_options: CompileOptions, stderr: anytype, diagnostics_mode: DiagnosticsMode) !u8 {
+    try compile_options.requireNativeTextMode(source_path, null);
     const total_start = if (compile_options.profile) std.Io.Clock.awake.now(sio.io()) else null;
     const project_root_owned = compile_options.project_root == null;
     const project_root = compile_options.project_root orelse try projectRootFromSourcePath(allocator, source_path);

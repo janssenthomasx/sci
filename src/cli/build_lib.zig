@@ -133,6 +133,7 @@ pub fn parseLibContract(arena: std.mem.Allocator, contract_path: []const u8, sou
 }
 
 pub fn executeBuildLib(allocator: std.mem.Allocator, source_path: []const u8, out_path: []const u8, kind: LibKind, contract_path: []const u8, debug: bool, optimization: driver.Optimization, compile_options: CompileOptions, stderr: anytype, diagnostics_mode: DiagnosticsMode) !u8 {
+    try compile_options.requireNativeTextMode(source_path, kind);
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

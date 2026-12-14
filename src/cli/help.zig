@@ -230,8 +230,9 @@ pub fn printCommandHelp(writer: anytype, cmd: Command, args: []const []const u8)
         },
         .build_exe => {
             try writer.writeAll("usage: sa build-exe <file> [options]\n\n");
-            try writer.writeAll("Build a standalone native executable. This is an alias for `sa build`.\n\n");
+            try writer.writeAll("Build a standalone native executable.\n\n");
             try writer.writeAll("Options:\n");
+            try writer.writeAll("  --strict-text                  Require this build's complete .sa permit (host only)\n");
             try writeBuildOptionsHelp(writer, "the executable", true);
             try writer.writeAll("  -h, --help                     Show this help message\n");
         },
@@ -239,6 +240,7 @@ pub fn printCommandHelp(writer: anytype, cmd: Command, args: []const []const u8)
             try writer.writeAll("usage: sa build-obj <file> [options]\n\n");
             try writer.writeAll("Build a native object file from a .sa source file or .sab binary.\n\n");
             try writer.writeAll("Options:\n");
+            try writer.writeAll("  --strict-text                  Require this build's complete .sa permit (host only)\n");
             try writeBuildOptionsHelp(writer, "the object file", true);
             try writer.writeAll("  -h, --help                     Show this help message\n");
         },
@@ -248,6 +250,7 @@ pub fn printCommandHelp(writer: anytype, cmd: Command, args: []const []const u8)
             try writer.writeAll("Options:\n");
             try writer.writeAll("  --contract <file>              Export contract file (@export declarations; required)\n");
             try writer.writeAll("  --kind shared|static           Select the library kind (default: shared)\n");
+            try writer.writeAll("  --strict-text                  Require this build's complete .sa permit (host, --kind static only)\n");
             try writeBuildOptionsHelp(writer, "the library", false);
             try writer.writeAll("  -h, --help                     Show this help message\n");
         },

@@ -129,6 +129,14 @@ pub const CompileOptions = struct {
     /// the option parser before any emission happens.
     asm_retpoline: AsmSecurityFlag = .off,
     asm_cet_endbr64: AsmSecurityFlag = .off,
+
+    // Call before any binary/project lookup or language frontend work.
+    // The strict evidence is for this compiler's ordinary host SA input.
+    pub fn requireNativeTextMode(self: *const CompileOptions, path: []const u8, library: ?LibKind) !void {
+        if (self.strict_text == null) return;
+        if (!std.mem.endsWith(u8, path, ".sa") or self.target_triple != null or
+            (library != null and library != .static)) return error.UnsupportedStrictTextMode;
+    }
 };
 
 pub const WasmTarget = struct {
