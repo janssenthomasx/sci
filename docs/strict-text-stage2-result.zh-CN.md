@@ -217,6 +217,21 @@ Selection.choose ── strict ──→ 原 ExitPlan、真实正文和调用 DA
 
 本节没有改验证器、发射入口或清理策略，没有执行产物、故障试验或平台 CI；不作阶段完成结论。
 
+### 8.3 为什么不能用预选表证明两个根互不影响
+
+**结论：保持 `disjoint_move`。** 本节只读核对 [7c768571](https://github.com/layola13/sci/commit/7c7685715a895de3de8a8b32155cd814318511db)（树 `b1ce09605d6990f24fc432b0cc1c6f30ce309063`）。[选择计划](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/free_annotated_slice.zig#L764-L784)发生在[正文验证](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/free_annotated_slice.zig#L799-L811)前。[预选表](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_effects.zig#L4675-L4719)以扁平符号记录生产者类别：`heap` 带长度，`relocated` 不带原根，`direct_view` 不带父根。它能认出新名字，不能证明资源相异。账本要到[实际取得与移动](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/ownership_ledger.zig#L274-L310)时才签发根令牌和每次持有代；移动换持有代，不换根。
+
+|已有动作|本轮类型验证的依据|合批时实际保留的依据|
+|---|---|---|
+|建立、结束直接视图|[核对根和视图的变化](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_effects.zig#L5308-L5361)，由[提交后事实](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_effects.zig#L5235-L5252)确认父根、持有代、视图代。结束视图不释放父根。|[逐根配对](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_effects.zig#L1652-L1694)要求当前持有者和当初打开的视图相符。仍有兄弟视图时，根的状态位可以不变。|
+|普通定宽字段写入、读取|[IntegerField](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_effects.zig#L638-L659)核对声明内的持有代、令牌、范围、偏移和类型。[ScalarAccess](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_effects.zig#L4976-L5069)还核对当前无借用及本轮先写后读；中间只保留受支持的已核纯数值复制。|[ValueDelta](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_effects.zig#L1548-L1588)保留原指令位置和零或一次寄存器编辑，[合批](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_schedule.zig#L589-L608)核对本次声明、注解与收据。零编辑的写入也得有记录，但这张收据本身没有保留字段根令牌和持有代。|
+
+[正式动作分类](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_schedule.zig#L18-L33)已经区分视图与数值访问。[预选的共同限制](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_effects.zig#L4737-L4790)则把建立视图和字段读写都记入 `access_at`；结束视图与释放根在正文按[实际绑定](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_effects.zig#L197-L206)区分。预选执行到这一限制时，若函数同时出现移动与上述任一访问，报告两者首次出现位置中较后的一处，不发严格凭证。只拆开记录位置不会增加证据。
+
+[已有抽象测试](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_effects.zig#L6697-L6771)验证了两个独立根在两种动作顺序下各自结清，并拒收错根、旧代或重复凭据。该测试由账本签发两个根，未经过预选、类型掩码或发射；不能反推一段文本具备这个前提。
+
+**下一个独立验收点（尚未实现）。** 仅对已签直线定宽字段，在[原提交点](https://github.com/layola13/sci/blob/7c7685715a895de3de8a8b32155cd814318511db/src/verifier/text_effects.zig#L4045-L4067)保留已核字段的按值身份，让对应写、读各自核对本声明仍在账的同根、同槽、同代、无活视图，再核同一字段。若相同掩码和偏移能让另一根或旧代的收据通过，即未达标。不能从裸注解反造身份，也不能借此开放移动与访问组合。本节未编译组合源、未执行目标或新增运行时验收。
+
 ## 9. 已签混合模块的交付核对与编译成本
 
 本节更新第 5 节在旧版本观察到的直线限制。**现在只要是本轮已签模块，直线和混合都核交付内容；仍只核到 `check` 或原生单元的 `take()`。** 不是先算摘要再给模块签证。所有路径、声明、注解与调用依赖[先通过原验证](https://github.com/layola13/sci/blob/d5a17107e53d649d6cc5aa04ec4addf776264169/src/verifier/text_schedule.zig#L627-L641)，再[按序封存](https://github.com/layola13/sci/blob/d5a17107e53d649d6cc5aa04ec4addf776264169/src/verifier/text_schedule.zig#L184-L247)原指令、函数签名及槽映射、符号名序列和合批注解。领取时[先核三组活切片，再核内容](https://github.com/layola13/sci/blob/d5a17107e53d649d6cc5aa04ec4addf776264169/src/verifier/text_schedule.zig#L321-L335)。这是签发和领取两个时点，不据此删去任一检查；没有证明额外的重复扫描。
