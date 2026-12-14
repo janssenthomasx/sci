@@ -4954,13 +4954,20 @@ pub const ExitCoverage = struct {
         }
     }
 
+    fn exactRelease(state: *const ledger.Ledger, drop: Drop) bool {
+        const owner = ledger.Ledger.Single{ .ref = drop.ref, .root = drop.root, .origin = .heap };
+        return owner.releasedHere(state);
+    }
+
     fn releasedDrop(state: *const ledger.Ledger, drop: Drop, slot: usize) bool {
         return releasedRange(state, drop, slot, slot + 1);
     }
 
     fn releasedRange(state: *const ledger.Ledger, drop: Drop, slot: usize, limit: usize) bool {
-        return state.session == drop.ref.domain and drop.ref.place == slot and state.resourcesReleased(slot, limit) and
-            state.resources.count() == 1 and state.resources.contains(drop.root) and state.bindings.contains(drop.ref.place);
+        // The complete range rules out other duties; only the selected
+        // path's final holder can account for this particular release.
+        return drop.ref.place == slot and state.resources.count() == 1 and
+            exactRelease(state, drop) and state.resourcesReleased(slot, limit);
     }
 
     fn released(self: *const ExitCoverage, vb: *const Context, proof: Origin, returned: bool) bool {
@@ -5068,10 +5075,10 @@ pub const ExitCoverage = struct {
                 const field = seen.field orelse return error.MissingTextSender;
                 // The aggregate release check above bounds the partition,
                 // not which holder actually settled this specific root.
-                const held_owner = ledger.Ledger.Single{ .ref = field.owner, .root = field.token, .origin = .heap };
+                const released_owner = Drop{ .ref = field.owner, .root = field.token };
                 if (seen.edge != connection or !seen.result.current(state, connection.caller) or seen.result.at != point.result or
-                    !held_owner.releasedHere(state)) return error.WrongTextSender;
-                break :blk .{ .ref = field.owner, .root = field.token };
+                    !exactRelease(state, released_owner)) return error.WrongTextSender;
+                break :blk released_owner;
             } else blk: {
                 const proof = self.completed[index] orelse return error.MissingTextSender;
                 if (proof.edge != connection or proof.token.origin != connection.sourceOrigin() or
@@ -8513,6 +8520,48 @@ test "text dispatch: exact terminal pairs cannot be replaced by last success" {
     try expect(leaf.seal() == null);
     try expect(leaf.record(scope, finish) and leaf.seal() != null);
     try expect(!leaf.record(scope, finish) and leaf.seal() == null);
+}
+
+test "text dispatch: same root at the same place requires this path's final holder" {
+    const T = ExitCoverage;
+    const expect = std.testing.expect;
+    var session: ledger.Session = .{};
+    var base = session.start(std.testing.allocator);
+    defer base.deinit();
+    const initial = (try base.apply(.{ .acquire = .{ .at = 2, .origin = .heap } })).?;
+    const root = base.localHeap(2).?;
+
+    // Two genuine local transitions, not two different source programs.
+    // Both ranges balance and the root, place and session all agree.
+    var left = try base.fork();
+    defer left.deinit();
+    var right = try base.fork();
+    defer right.deinit();
+    var drops: [2]T.Drop = undefined;
+    for ([_]*ledger.Ledger{ &left, &right }, &drops) |side, *drop| {
+        const next = (try side.apply(.{ .move = .{ .from = initial, .to = 1 } })).?;
+        drop.* = .{ .ref = next, .root = root };
+        _ = try side.apply(.{ .release = next });
+        try expect(side.resourcesReleased(1, 3) and T.releasedRange(side, drop.*, 1, 3));
+    }
+    try expect(drops[0].ref.generation != drops[1].ref.generation);
+    try expect(!T.releasedRange(&left, drops[1], 1, 3) and !T.releasedRange(&right, drops[0], 1, 3));
+
+    // Only the actual post-invariant release of the carried owner can
+    // yield a normal exit receipt, not a balanced temporary in the trial.
+    var header = ledger.Incoming{ .expected = 2 };
+    defer header.deinit();
+    try header.observe(&base);
+    var body = (try header.beginTrial()).?;
+    defer body.deinit();
+    const local = (try body.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
+    const temp = T.Drop{ .ref = local, .root = body.localHeap(1).? };
+    _ = try body.apply(.{ .release = local });
+    try expect(!T.exactRelease(&body, temp));
+    try expect(header.confirmTrial(&body) != null);
+    _ = try body.apply(.{ .release = initial });
+    try expect(body.resourcesReleased(1, 3) and !T.exactRelease(&body, temp));
+    try expect(T.exactRelease(&body, .{ .ref = initial, .root = root }));
 }
 
 test "text dispatch: both exact committed predecessors must reach the common release" {

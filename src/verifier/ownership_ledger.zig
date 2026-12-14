@@ -293,7 +293,11 @@ pub const Ledger = struct {
     // No allocation or second decision after all owner checks pass.
     fn settleChecked(self: *Ledger, id: ResourceId, ref: Ref, duty: Duty) void {
         self.resources.getPtr(id).?.duty = duty;
-        self.bindings.getPtr(ref.place).?.* = .{ .spent = .{ .root = id, .generation = ref.generation } };
+        // A loop trial can balance its own temporaries. Confirming its
+        // invariant later must not turn those edits into exit receipts.
+        self.bindings.getPtr(ref.place).?.* = .{
+            .spent = if (self.trial != null or self.incomplete) null else .{ .root = id, .generation = ref.generation },
+        };
     }
 
     /// Validate both ends and reserve capacity before changing any facts.
