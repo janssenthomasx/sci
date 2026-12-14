@@ -181,14 +181,15 @@ pub const StrictRequest = struct {
     }
 };
 
-/// Additional value check for modules where every worker supplied the
-/// straight-line partition. Identity of the three live slices is still
-/// required: equal bytes from another verification are not admission.
+/// Additional value check after every path and call has been verified.
+/// The partition tag describes the module; neither variant is unchecked.
+/// Identity of the three live slices is still required: equal bytes from
+/// another verification are not admission.
 /// The value does not borrow an ExitPlan, authorize a cache product or
 /// travel into codegen. In particular the executable can release the flat
 /// storage immediately after take(), just as before.
 const Handoff = union(enum) {
-    other_plans,
+    other_plans: [32]u8,
     straight: [32]u8,
 
     const Hash = std.crypto.hash.sha2.Sha256;
@@ -229,22 +230,19 @@ const Handoff = union(enum) {
         }
     }
 
-    fn stamp(input: []const isa.Instruction, result: *const regs.VerifyOk) [32]u8 {
+    fn bind(input: []const isa.Instruction, result: *const regs.VerifyOk, all_straight: bool) Handoff {
         var h = Hash.init(.{});
-        h.update("SA/verified-straight-handoff");
+        h.update(if (all_straight) "SA/verified-straight-handoff" else "SA/verified-other-plans-handoff");
         feed(&h, input);
         feed(&h, result.function_sigs);
         feed(&h, result.symbols.names.items);
         feed(&h, result.annotated);
-        return h.finalResult();
+        const value = h.finalResult();
+        return if (all_straight) .{ .straight = value } else .{ .other_plans = value };
     }
 
     fn require(self: Handoff, input: []const isa.Instruction, result: *const regs.VerifyOk) !void {
-        switch (self) {
-            .other_plans => {},
-            .straight => |expected| if (!std.mem.eql(u8, &expected, &stamp(input, result)))
-                return error.WrongTextHandoff,
-        }
+        if (!std.meta.eql(self, bind(input, result, self == .straight))) return error.WrongTextHandoff;
     }
 };
 
@@ -639,7 +637,7 @@ pub const Selection = union(enum) {
                     .input = plan.input,
                     .annotated = result.annotated,
                     .signatures = result.function_sigs,
-                    .handoff = if (all_straight) .{ .straight = Handoff.stamp(plan.input, result) } else .other_plans,
+                    .handoff = Handoff.bind(plan.input, result, all_straight),
                 } };
             },
         }
@@ -1444,11 +1442,16 @@ test "text dispatch: independently released forward exits in either source order
     ;
     const literal = "@main() -> i32:\n    return 0\n\n";
     const sibling = plainSibling;
+    // A value can outlive its verification here, but not grant admission.
+    // Both mixed modules use the same declarations and different arm order.
+    var first: ?Handoff = null;
+    const Case = enum { signed, original, reordered, compatible };
     for ([_][]const u8{
         head ++ basic ++ express,                    literal ++ head ++ express ++ basic,
         head ++ express ++ basic ++ "\n" ++ literal, sibling ++ head ++ basic ++ express,
-        sumSibling ++ head ++ basic ++ express,      detachedSibling ++ head ++ basic ++ express,
-    }, [_]bool{ true, true, true, true, true, false }) |source, strict| {
+        sibling ++ head ++ express ++ basic,         sumSibling ++ head ++ basic ++ express,
+        detachedSibling ++ head ++ basic ++ express,
+    }, [_]Case{ .signed, .signed, .signed, .original, .reordered, .signed, .compatible }) |source, case| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
@@ -1457,10 +1460,29 @@ test "text dispatch: independently released forward exits in either source order
                 .trap => return error.TestUnexpectedResult,
             };
             defer out.checked.deinit(a);
-            try std.testing.expectEqual(strict, out.admission == .strict);
-            if (strict) {
-                try std.testing.expect(out.admission.strict.handoff == .other_plans);
-                try out.admission.strict.require(flat.instructions, &out.checked);
+            const input = flat.instructions;
+            const checked = &out.checked;
+            if (case == .compatible) {
+                try out.admission.require(input, checked);
+                try std.testing.expectError(error.MissingStrictTextPermit, out.admission.requireStrict(input, checked));
+                continue;
+            }
+            try out.admission.requireStrict(input, checked);
+            const stamp = out.admission.strict.handoff;
+            try std.testing.expect(stamp == .other_plans);
+            if (case == .original) {
+                if (first) |prior| try std.testing.expect(std.meta.eql(prior, stamp)); // j1 and j2
+                first = stamp;
+            } else if (case == .reordered) {
+                // Abstract pairing only. Neither verified module is edited
+                // or emitted. Slice identity still matches this invocation.
+                var other = out.admission;
+                other.strict.handoff = first orelse return error.TestUnexpectedResult;
+                var request = StrictRequest{};
+                try std.testing.expectError(error.WrongTextHandoff, other.requireFor(input, checked, &request));
+                try std.testing.expect(request.missing == null);
+                try std.testing.expectError(error.WrongTextHandoff, other.require(input, checked));
+                try out.admission.requireFor(input, checked, &request);
             }
         }
     }
