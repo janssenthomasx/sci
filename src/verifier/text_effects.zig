@@ -2908,10 +2908,48 @@ pub const ExitPlan = struct {
         const Ordered = struct {
             const Binding = struct { owner: Actual, role: Disposition, at: u32, symbol: u32 };
             const Progress = enum { empty, first, both, retained, returned };
+            // Capture the typed event while this particular heap owner is
+            // still live. A later prefix can attest its disposition, but
+            // cannot issue the opening on behalf of either occurrence.
+            const Opening = struct {
+                owner: Actual,
+                role: Disposition,
+
+                fn matches(self: Opening, entry: Binding) bool {
+                    return self.role == entry.role and std.meta.eql(self.owner, entry.owner);
+                }
+            };
+            opened: ?Opening = null,
             value: ?Binding = null,
             phase: Progress = .empty,
 
+            fn open(self: *Ordered, state: *const ledger.Ledger, proof: anytype) !void {
+                const edge = proof.edge;
+                const point = edge.point orelse return error.WrongTextSender;
+                if (self.opened != null or self.phase != .empty or self.value != null or
+                    edge.caller == null or edge.relay != null) return error.WrongTextSender;
+                const held = ledger.Ledger.Single.captureAt(state, .heap, point.root) orelse return error.MissingTextSender;
+                const role: Disposition = switch (@TypeOf(proof)) {
+                    Handoff => blk: {
+                        if (edge.read_offset != null or !std.meta.eql(held, proof.token)) return error.WrongTextSender;
+                        break :blk .delivered;
+                    },
+                    ReadVisit => blk: {
+                        const field = proof.field orelse return error.MissingTextSender;
+                        if (!proof.live(state, edge.caller) or !field.owner.same(held.ref) or
+                            field.token != held.root) return error.WrongTextSender;
+                        break :blk .lent;
+                    },
+                    else => @compileError("expected a committed direct call witness"),
+                };
+                self.opened = .{
+                    .owner = Actual.capture(edge, state, held.ref, held.root) orelse return error.WrongTextSender,
+                    .role = role,
+                };
+            }
+
             fn observe(self: *Ordered, entry: Binding, mask: u16, count: usize, returned: bool) bool {
+                if (!(self.opened orelse return false).matches(entry)) return false;
                 const edge = entry.owner.edge;
                 const point = edge.point orelse return false;
                 const earlier = edge.ordinal == 0;
@@ -2936,6 +2974,7 @@ pub const ExitPlan = struct {
 
             fn matches(self: *const Ordered, end: *const End, body: []const regs.AnnotatedInstruction) bool {
                 const seen = self.value orelse return false;
+                if (!(self.opened orelse return false).matches(seen)) return false;
                 const point = end.edge.point orelse return false;
                 const at = seen.at;
                 if (seen.owner.edge != end.edge or seen.role != end.role or
@@ -4242,6 +4281,7 @@ pub const ExitCoverage = struct {
         } else {
             const slot = proof.edge.proof orelse return error.MissingTextReceiver;
             if (slot.projection == .visit) try slot.projection.visit.observe(proof, &vb.local_owners);
+            if (slot.projection == .ordered) try slot.projection.ordered.open(&vb.local_owners, proof);
         }
     }
 
@@ -4275,6 +4315,7 @@ pub const ExitCoverage = struct {
         if (!self.advance(scope, step, null, .{ .endpoint = proof })) return error.WrongTextReceiver;
         const slot = connection.proof orelse return error.MissingTextReceiver;
         if (slot.projection == .transfer) try slot.projection.transfer.open(proof);
+        if (slot.projection == .ordered) try slot.projection.ordered.open(state, proof);
     }
 
     pub fn closeOwner(self: *ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan) !void {
@@ -9064,6 +9105,7 @@ test "text dispatch: successive calls bind distinct resources to both typed posi
     second.ordinal = 1;
     second.point = TestSites.second;
     var claims: [2]Proof.Claim = undefined;
+    var openings: [2]Proof.Ordered = @splat(.{});
     var settled: [2]ledger.Ledger.Single = undefined;
     // Opaque identities for two separately issued effect summaries.
     var summaries: [2]Proof.Authority = undefined;
@@ -9077,7 +9119,12 @@ test "text dispatch: successive calls bind distinct resources to both typed posi
             try expect(settled[0].endedAt(&book, target) and !settled[0].ended(&book, target));
             try expect(Proof.Actual.capture(endpoint, &book, settled[0].ref, settled[0].root) == null);
         }
+        const witness = Handoff{ .edge = endpoint, .token = duty, .before = maskOf(.active) };
+        try openings[i].open(&book, witness);
+        try testing.expectError(error.WrongTextSender, openings[i].open(&book, witness));
         _ = try book.apply(.{ .handoff = .{ .from = ref, .recipient = .{ .callee = target } } });
+        var late: Proof.Ordered = .{};
+        try testing.expectError(error.MissingTextSender, late.open(&book, witness));
         try expect(duty.endedAt(&book, target) and book.exit() == .settled);
         settled[i] = duty;
         claims[i] = .{ .source = &summaries[0], .actual = Proof.Actual.capture(endpoint, &book, ref, duty.root).? };
@@ -9100,8 +9147,10 @@ test "text dispatch: successive calls bind distinct resources to both typed posi
     const spent = maskOf(.consumed);
     const left = Ordered.Binding{ .owner = claims[0].actual, .role = .delivered, .at = 1, .symbol = 82 };
     const right = Ordered.Binding{ .owner = claims[1].actual, .role = .delivered, .at = 3, .symbol = 84 };
-    var a: Ordered = .{};
-    var b: Ordered = .{};
+    var empty: Ordered = .{};
+    try expect(!empty.observe(left, live, 1, false));
+    var a = openings[0];
+    var b = openings[1];
     try expect(!a.observe(left, live, 2, false) and !b.observe(right, live, 1, false));
     try expect(a.observe(left, live, 1, false) and !a.observe(left, live, 1, false));
     try expect(!a.observe(left, live, 2, true));
@@ -9153,6 +9202,19 @@ test "text dispatch: successive calls bind distinct resources to both typed posi
     body[5].delta = .{ .changes = changes[6..7] };
     var end = Proof.End{ .issuer = &input, .edge = &first, .role = .delivered, .actual = left.owner, .signature = decl, .input = &input, .terminal = &input[5] };
     try expect(a.matches(&end, &body) and !b.matches(&end, &body));
+    // Keep all terminal edits, claims and observations identical. Each
+    // earlier opening must still be present and belong to its actual edge.
+    for (0..5) |i| {
+        var unrelated = a;
+        switch (i) {
+            0 => unrelated.opened = null,
+            1 => unrelated.opened.?.owner.edge = &second,
+            2 => unrelated.opened.?.owner.root = right.owner.root,
+            3 => unrelated.opened.?.owner.generation = right.owner.generation,
+            else => unrelated.opened.?.role = .lent,
+        }
+        try expect(!unrelated.matches(&end, &body));
+    }
     changes[6].reg = 1;
     try expect(!a.matches(&end, &body));
     end.edge = &second;
@@ -9162,6 +9224,54 @@ test "text dispatch: successive calls bind distinct resources to both typed posi
     try expect(b.matches(&end, &body) and !a.matches(&end, &body));
     end.role = .lent;
     try expect(!b.matches(&end, &body));
+}
+
+test "text dispatch: ordered observations bind the live owner before its local release" {
+    const expect = testing.expect;
+    const Proof = ExitPlan.CallProof;
+    var session: ledger.Session = .{};
+    var book = session.start(testing.allocator);
+    defer book.deinit();
+    const first = ExitPlan.Link{ .caller = 1, .target = .{ .declaration = 3, .symbol = 44 }, .ty = .u64, .point = TestSites.read, .read_offset = 0 };
+    var second = first;
+    second.ordinal = 1;
+    second.point = .{ .begin = 5, .root = 3, .result = 4, .call = 7, .end = 9 };
+    var rows: [2]Proof.Ordered = @splat(.{});
+    var entries: [2]Proof.Ordered.Binding = undefined;
+    const live = maskOf(.active);
+    for ([_]*const ExitPlan.Link{ &first, &second }, 0..) |edge, i| {
+        const point = edge.point.?;
+        const ref = (try book.apply(.{ .acquire = .{ .at = point.root, .origin = .heap } })).?;
+        const token = ledger.Ledger.Single.captureAt(&book, .heap, point.root).?;
+        const seen = ReadVisit{
+            .edge = edge,
+            .field = .{ .owner = ref, .token = token.root, .scope = 1, .extent = 8, .offset = 0, .ty = .u64 },
+            .result = .{ .domain = &session, .scope = 1, .at = point.result, .symbol = 80 + point.result, .ty = .u64 },
+        };
+        try testing.expectError(error.WrongTextSender, rows[i].open(&book, Handoff{ .edge = edge, .token = token, .before = live }));
+        var stale = seen;
+        stale.field.?.owner.generation = @fromBackingInt(0);
+        try testing.expectError(error.WrongTextSender, rows[i].open(&book, stale));
+        try rows[i].open(&book, seen);
+        try expect(rows[i].opened.?.role == .lent and book.exit().owed.same(ref));
+        _ = try book.apply(.{ .release = ref });
+        try expect(token.releasedHere(&book) and !token.handedTo(&book, edge.target));
+        var late: Proof.Ordered = .{};
+        try testing.expectError(error.MissingTextSender, late.open(&book, seen));
+        entries[i] = .{
+            .owner = Proof.Actual.capture(edge, &book, ref, token.root).?,
+            .role = .lent,
+            .at = point.result,
+            .symbol = seen.result.symbol,
+        };
+        for (0..i + 1) |n| try expect(rows[n].observe(entries[n], live, i + 1, false));
+    }
+    var swapped = rows[0];
+    swapped.opened = rows[1].opened;
+    try expect(!swapped.observe(entries[0], live, 2, true));
+    try expect(rows[0].observe(entries[0], live, 2, true));
+    try expect(rows[1].observe(entries[1], maskOf(.consumed), 2, true));
+    try expect(rows[1].follows(&rows[0]));
 }
 
 test "text dispatch: a single read keeps the actual generation owed until its own release" {
