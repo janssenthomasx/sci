@@ -765,6 +765,42 @@ test "text dispatch: check consumes the same plan without issuing a native unit"
     }
 }
 
+test "text dispatch: strict requests require a separate permit for each module" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const flattener = @import("../flattener.zig");
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const modules = [_]flattener.FlattenResult{
+        try flattener.flatten(a, plainSibling),
+        try flattener.flatten(a, detachedSibling),
+    };
+    const Unit = struct { admission: Admission, checked: regs.VerifyOk };
+    var units: [modules.len]Unit = undefined;
+    for (&units, modules) |*unit, module| {
+        unit.* = switch (try verify(a, module.instructions, module.const_decls, .{})) {
+            .ok => |out| .{ .admission = out.admission, .checked = out.checked },
+            .trap => return error.TestUnexpectedResult,
+        };
+        try unit.admission.requireFor(module.instructions, &unit.checked, null);
+    }
+    // Same-sized ordinary units. A shared request carries diagnostics, not
+    // permission to use a previous module's result or its default verdict.
+    const good = units[0];
+    const other = units[1];
+    try std.testing.expectEqual(modules[0].instructions.len, modules[1].instructions.len);
+    for ([_]bool{ false, true }) |after_good| {
+        var request = StrictRequest{};
+        if (after_good) try good.admission.requireFor(modules[0].instructions, &good.checked, &request);
+        try std.testing.expectError(error.WrongTextAdmission, good.admission.requireFor(modules[1].instructions, &other.checked, &request));
+        try std.testing.expectError(error.WrongTextCompatibility, other.admission.requireFor(modules[0].instructions, &good.checked, &request));
+        try std.testing.expect(request.missing == null);
+        try std.testing.expectError(error.MissingStrictTextPermit, other.admission.requireFor(modules[1].instructions, &other.checked, &request));
+        try std.testing.expectEqualStrings("result_binding", request.missing.?.reason);
+        try std.testing.expectEqual(@as(?usize, 1), request.missing.?.instruction);
+    }
+}
+
 test "text dispatch: compatibility keeps the actual gap and only the original result" {
     const a = std.testing.allocator;
     const verify = @import("free_annotated_slice.zig").verifyForEmission;
