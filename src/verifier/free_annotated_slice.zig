@@ -889,6 +889,12 @@ const DispositionSample = struct {
         annotation: usize,
         holder: struct { declaration: u32, root: ledger.ResourceId, place: u32, generation: Generation },
         effect: Effect,
+        ordered: ?struct {
+            target: ledger.Formal,
+            ordinal: u1,
+            call: usize,
+            terminal: usize,
+        } = null,
         question: ?struct {
             target: ledger.Formal,
             cutoff: usize,
@@ -939,6 +945,55 @@ const DispositionSample = struct {
             .holder = .{ .declaration = self.declaration, .root = owner.root, .place = owner.at, .generation = owner.generation },
             .effect = effect,
         };
+    }
+
+    // Selection.finish has already joined both worker traces to their
+    // respective calls, typed edits and signed leaf. Project only their
+    // dispositions: a read itself is neither a handoff nor a release.
+    fn readOrdered(self: DispositionSample, plan: *const @import("text_effects.zig").ExitPlan, start: usize) ?Expected {
+        const first = if (plan.send) |*e| e else return null;
+        const last = if (plan.following) |*e| e else return null;
+        const input = plan.scope.input;
+        var found: ?Expected = null;
+        for ([2]@TypeOf(first){ first, last }, 0..) |edge, i| {
+            const point = edge.point orelse return null;
+            const proof = edge.proof orelse return null;
+            if (edge.caller != self.declaration or edge.ordinal != i or proof.final != .claimed or
+                proof.projection != .ordered or point.call >= point.end or point.end >= input.len) return null;
+            const claim = &proof.final.claimed;
+            const ordered = &proof.projection.ordered;
+            const opening = ordered.opened orelse return null;
+            const receipt = if (proof.finished) |*row| row else return null;
+            if (receipt.* != .resource or claim.via != null or opening.owner.edge != edge or
+                !std.meta.eql(opening.owner, claim.actual) or
+                (if (i == 0) ordered.phase != .retained else ordered.phase != .returned)) return null;
+            const end = &receipt.resource;
+            if (end.edge != edge or end.role != opening.role or end.terminal != &input[input.len - 1] or
+                !std.meta.eql(opening.owner, end.actual orelse return null)) return null;
+            const effect: Effect = switch (opening.role) {
+                .delivered => if (claim.source.effect == .consumes)
+                    .{ .handoff = .{ .target = edge.target, .ordinal = edge.ordinal } }
+                else
+                    return null,
+                .lent => if (claim.source.effect == .observes) .{ .release = null } else return null,
+                .read, .disposed => return null,
+            };
+            const site = if (effect == .handoff) point.call else point.end - 1;
+            if (self.offset != site) continue;
+            if (found != null) return null;
+            found = self.at(start + site, .{
+                .root = opening.owner.root,
+                .generation = opening.owner.generation,
+                .at = point.root,
+            }, effect);
+            found.?.ordered = .{
+                .target = edge.target,
+                .ordinal = edge.ordinal,
+                .call = start + point.call,
+                .terminal = start + input.len - 1,
+            };
+        }
+        return found;
     }
 
     fn read(self: DispositionSample, selected: *const schedule.Selection, admission: *const schedule.Admission) ?Expected {
@@ -998,9 +1053,10 @@ const DispositionSample = struct {
             return null;
         }
 
+        if (plan.following != null) return self.readOrdered(plan, start);
+
         // Only a direct signed consuming leaf and its single-edge callers.
         // The sender claim and receiver authority have different holders.
-        if (plan.following != null) return null;
         const edge = if (plan.send) |*sender| sender else if (plan.receive) |*receiver| receiver else return null;
         const proof = edge.proof orelse return null;
         if (edge.relay != null or proof.projection != .transfer) return null;
@@ -1189,6 +1245,87 @@ test "text dispatch: observe only signed dispositions before releasing batch evi
         try expect(send.effect == .handoff and leaf.effect == .release);
         try expect(send.holder.declaration != leaf.holder.declaration and send.effect.handoff.ordinal == 0);
         try expect(send.effect.handoff.target.declaration == leaf.holder.declaration);
+    }
+}
+
+test "text dispatch: ordered calls project two handoffs or two caller releases, never the reads" {
+    const a = std.testing.allocator;
+    const expect = std.testing.expect;
+    const transfers =
+        \\@credit(^voucher: ptr) -> u32:
+        \\    !voucher
+        \\    return 3
+        \\
+        \\@export deposit_pair() -> u32:
+        \\    parcel = alloc 8
+        \\    balance = call @credit(^parcel)
+        \\    payment_slip = alloc 8
+        \\    charged = call @credit(^payment_slip)
+        \\    return charged
+    ;
+    const visits =
+        \\@inspect_fee(&tag: ptr) -> u64:
+        \\    fee = load tag+0 as u64
+        \\    return fee
+        \\
+        \\@export price_pair(value: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    store parcel+0, value as u64
+        \\    quoted = call @inspect_fee(&parcel)
+        \\    !parcel
+        \\    invoice = alloc 8
+        \\    store invoice+0, value as u64
+        \\    charge = call @inspect_fee(&invoice)
+        \\    !invoice
+        \\    return charge
+    ;
+    for ([_][]const u8{ transfers, visits }, [_]bool{ true, false }) |source, moved| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var samples = [_]DispositionSample{
+                .{ .declaration = 1, .offset = if (moved) 4 else 8 },
+                .{ .declaration = 1, .offset = if (moved) 2 else 4 },
+                .{ .declaration = 1, .offset = if (moved) 1 else 3 },
+                .{ .declaration = 1, .offset = if (moved) 3 else 7 },
+                .{ .declaration = 1, .offset = if (moved) 5 else 9 },
+                .{ .declaration = 0, .offset = 1 },
+            };
+            var out = switch (try verifyPlanned(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, &samples)) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try out.admission.requireStrict(flat.instructions, &out.checked);
+            const first = samples[1].expected orelse return error.TestUnexpectedResult;
+            const second = samples[0].expected orelse return error.TestUnexpectedResult;
+            try expect(first.holder.root != second.holder.root and first.holder.generation != second.holder.generation);
+            try expect(first.holder.place != second.holder.place and first.annotation < second.annotation);
+            const body = out.checked.annotated;
+            for ([_]DispositionSample.Expected{ first, second }, 0..) |row, i| {
+                const link = row.ordered orelse return error.TestUnexpectedResult;
+                try expect(row.holder.declaration == 1 and link.ordinal == i and link.target.declaration == 0);
+                try expect(link.target.symbol == out.checked.function_sigs[0].param_ids[0]);
+                try expect(body[link.call].base.kind == .call and link.terminal == body.len - 1);
+                const actual = body[row.annotation];
+                if (moved) {
+                    try expect(row.effect == .handoff and row.annotation == link.call);
+                    try expect(row.effect.handoff.ordinal == i and std.meta.eql(row.effect.handoff.target, link.target));
+                    try expect(actual.delta.changes.len == 2);
+                } else {
+                    try expect(row.effect == .release and row.effect.release == null and row.annotation == link.call + 1);
+                    try expect(actual.base.kind == .release and actual.delta.changes.len == 1);
+                }
+                try expect(actual.delta.changes[0].reg == row.holder.place);
+            }
+            // Neither acquisition nor a read call nor a scalar return
+            // is a disposal. The leaf body has its own separate scope.
+            for (samples[2..5]) |sample| try expect(sample.expected == null);
+            if (moved) {
+                const leaf = samples[5].expected orelse return error.TestUnexpectedResult;
+                try expect(leaf.holder.declaration == 0 and leaf.effect == .release and leaf.ordered == null);
+            } else try expect(samples[5].expected == null);
+        }
     }
 }
 
