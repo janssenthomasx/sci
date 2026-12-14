@@ -304,3 +304,34 @@ python3 tools/check_strict_text.py --normal-exit --sa "$SA_ON" --baseline "$PARE
 |本机领取后的首次发射|[当次内容核对](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/text_schedule.zig#L233-L246)已含严格直线和混合，实际[准入凭证](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/text_schedule.zig#L321-L335)仍需本次输入。领取后的路径仅沿用第 5 节钉版记录，本次不追加发射端验证。|在原单元存活时把任务、导出合同、签名、符号、注解和分片范围绑定到同次只读借用。两族发射必须共同核对实际传入视图，分片汇合后才释放。不能回读已释放的正文，也不能由裸 `VerifyOk`、旧缓存或相同产物补发凭证。缺任一路则不得声称统一消费。|
 
 二者可分别核对，但不能互相代证。今后有实现时，应在同一冻结源码和工具链上合并做正常编译差分，分开报告是否取得严格准入、是否在首次发射实际消费、是否仅有静态产物观察。
+
+### 10.4 普通整数直调：一条边，两端同批签收
+
+[本次实现](https://github.com/layola13/sci/commit/770dc972cd46bd8a6fb16fd0c84963d7c3bb3812) 相对 [§10.3 基线](https://github.com/layola13/sci/commit/01df2a18c8b716ce76fa17e6d614f4c335c1d961) 只新增一种可获严格凭证的内部调用。调用方把全部定宽整数形参按值逐个传给同模块普通叶，可以换序，不可重复或遗漏；叶直接返回一项原形参，调用方把唯一新结果原样返回。每批至多一条这样的边，非递归、非可失败。叶含副本、转换、算术、外部或间接调用，以及资源交接，不由此合同签证。默认兼容策略和通用 `boundary` 未改。
+
+1. **先选两端，再核正文。** [调用方预选](https://github.com/layola13/sci/blob/770dc972cd46bd8a6fb16fd0c84963d7c3bb3812/src/verifier/text_effects.zig#L2575-L2618)核对签名、形参排列、结果位；[同批连边](https://github.com/layola13/sci/blob/770dc972cd46bd8a6fb16fd0c84963d7c3bb3812/src/verifier/text_effects.zig#L2628-L2645)只接受既有的原参直返叶计划。预选不是签证。
+2. **当场取数。** [armCall](https://github.com/layola13/sci/blob/770dc972cd46bd8a6fb16fd0c84963d7c3bb3812/src/verifier/verify_body_arms_call_return.zig#L148-L179)在正常读检查后，将每个实参按真实位置交给[当前形参与入口快照对照](https://github.com/layola13/sci/blob/770dc972cd46bd8a6fb16fd0c84963d7c3bb3812/src/verifier/text_effects.zig#L4053-L4101)。[结果增量](https://github.com/layola13/sci/blob/770dc972cd46bd8a6fb16fd0c84963d7c3bb3812/src/verifier/text_effects.zig#L4355-L4369)只能是一个新槽的建立与一次返回。[调用方终结](https://github.com/layola13/sci/blob/770dc972cd46bd8a6fb16fd0c84963d7c3bb3812/src/verifier/text_effects.zig#L4836-L4873)还要求其他输入留在原有状态，不能借用另一条调用的收据。
+3. **合批后签收。** [依赖图](https://github.com/layola13/sci/blob/770dc972cd46bd8a6fb16fd0c84963d7c3bb3812/src/verifier/text_effects.zig#L2941-L2976)先认本批叶真实终结，再核调用方；[来源反查](https://github.com/layola13/sci/blob/770dc972cd46bd8a6fb16fd0c84963d7c3bb3812/src/verifier/text_effects.zig#L3460-L3506)用双向位置映射、两边实际签名、终值槽和合并后的增量定位原实参。缺项不回退；[纯状态对照](https://github.com/layola13/sci/blob/770dc972cd46bd8a6fb16fd0c84963d7c3bb3812/src/verifier/text_effects.zig#L6436-L6495)覆盖缺调用方收据、重复签收、过期批次、位置或类型错配等。兼容采样不参加签发。
+
+**实测。** Linux x86-64，Zig 0.17.0，同工具链直接前版。[仓内合法订单输入](https://github.com/layola13/sci/blob/770dc972cd46bd8a6fb16fd0c84963d7c3bb3812/src/verifier/free_annotated_slice.zig#L1089-L1119)中，叶选第 1 形参，实际对应调用者第 2 形参 `price`。声明先后互换、`--jobs 1/2`，均由正式签收取得零基序号 1；测试观察项为空。Debug / ReleaseSafe 定向测试各 32/32，两项构建各 3/3。
+
+|编译对照|结果|
+|---|---|
+|显式运行 `tools/check_strict_text.py --stage2` 并指定同工具链前版 `--baseline`|LLVM 开：100 组、38 对 jobs；LLVM 关并加 `--check-only`：28 组、12 对 jobs。|
+|另用上述原输入复用脚本的 `exercise`，两种声明顺序 × 两种 jobs × check / obj / static / exe × 前后版|共 32 组，不计入上一行。旧版严格冷暖 16 组均明确未签 `direct_call`，新版严格冷暖 16 组均通过。前后版默认均通过。|
+|同输入、同入口比较产物（不跨声明顺序比较）|按声明顺序和入口分 22 个文件角色，逐一复核 220 份文件 SHA-256，严格冷暖、默认及前版默认一致。|
+
+这不是通用调用支持。没有运行目标，不据此推断运行时清理、平台 CI 或实际并行调度；§10.3 的首次发射消费仍未证明，阶段二未完成。
+
+**随仓复跑。** 在本节所用的编译器 `770dc972` 和基线 `01df2a18` 上，用更新后的脚本合并核对两个普通输入，不另起验收通道。`SA` / `PREV` 是同工具链、同构建参数的一对可执行文件，`WORK` 是已有的可写工作目录；LLVM 关时换成对应的另一对并追加 `--check-only`。
+
+```sh
+python3 tools/check_strict_text.py --sa "$SA" --baseline "$PREV" --work-dir "$WORK" --stage2
+```
+
+- `plain-call`：上述换序订单，调用者写在叶前。默认、严格冷启动和严格暖启动均通过。
+- `plain-call-copy`：只把叶改成先把 `base` 复制到局部整数，再返回该副本。默认合法；严格冷暖均须给出 `MissingStrictTextPermit`、`direct_call`、指令 1。拒绝时核对已有输出不变且空输出目录仍为空。单独能核实局部复制，不等于已核实跨调用的副本来源。
+
+新增输入只测非增量，check / obj / static / exe 均以相同路径和优化参数配对 `--jobs 1` 与 `--jobs 2`，用 `--baseline` 核对直接前版默认结果。合并后 LLVM 开 **116 组、46 对 jobs**；LLVM 关加 `--check-only` **32 组、14 对 jobs**。包含原矩阵，不与上表相加。
+
+**何时能重估余量。** 先固定普通调用中必须获证和允许明确拒证的边界，再确认是否能在两族首次发射入口共同核对同轮、同单元凭证及实际视图。第一条调用已获证，但两处发射不能靠其中一处或字节相等代验；这两项边界未定前，不能用本节用例数外推阶段工期。

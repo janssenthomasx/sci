@@ -79,6 +79,21 @@ INTEGER_PROJECTIONS = {
 }
 
 
+# An ordinary caller precedes its private leaf. The first leaf parameter
+# is the caller's second input. A local copy is legal on its own, but is
+# outside this edge's direct-return contract; the call is instruction 1.
+INVOICE = """@export invoice(fee: i32, price: i32) -> i32:
+    amount = call @base_price(price, fee)
+    return amount
+
+@base_price(base: i32, tax: i32) -> i32:
+"""
+INTEGER_CALLS = {
+    "plain-call": (INVOICE + "    return base\n", None),
+    "plain-call-copy": (INVOICE + "    quoted = base\n    return quoted\n", ("direct_call", 1)),
+}
+
+
 # Ordinary positive controls from src/verifier/text_schedule.zig. The CLI
 # proves admission, not which internal edge fired or what a target would do.
 FORK = """@export service_fee(priority: u8) -> u16:
@@ -302,6 +317,7 @@ def acceptance(root, args, modes):
         paired = {key: (body, None) for key, body in cases.items()}
         if not incremental:
             paired.update(INTEGER_PROJECTIONS)
+            paired.update(INTEGER_CALLS)
         for label, (source, missing) in paired.items():
             if verb == "build-exe":
                 source += ENTRY
