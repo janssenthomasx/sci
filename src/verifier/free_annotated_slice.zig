@@ -868,11 +868,25 @@ const DispositionSample = struct {
         annotation: usize,
         holder: struct { declaration: u32, root: ledger.ResourceId, place: u32, generation: Generation },
         effect: Effect,
+        question: ?struct {
+            target: ledger.Formal,
+            cutoff: usize,
+            terminal: usize,
+            segment: enum { shared_prefix, success_only },
+        } = null,
     };
 
     declaration: u32,
     offset: usize, // relative to the declaration, including its header
     expected: ?Expected = null,
+
+    // A known suffix is absent on early return. A position without a
+    // receipt has no such proof, even if its instruction follows the cut.
+    fn onQuestion(self: DispositionSample, exit: enum { early, success }) enum { unproved, outside_path, expected } {
+        const item = self.expected orelse return .unproved;
+        const q = item.question orelse return .unproved;
+        return if (exit == .early and q.segment == .success_only) .outside_path else .expected;
+    }
 
     fn at(self: DispositionSample, index: usize, owner: anytype, effect: Effect) Expected {
         return .{
@@ -889,8 +903,41 @@ const DispositionSample = struct {
         const plan = &batch.plans[self.declaration];
         if (self.offset >= plan.scope.input.len) return null;
         const raw = &plan.scope.input[self.offset];
-        const index = batch.issuer.function_starts.items[self.declaration] + self.offset;
+        const start = batch.issuer.function_starts.items[self.declaration];
+        const index = start + self.offset;
         if (index >= admission.strict.annotated.len or raw != &admission.strict.input[index]) return null;
+
+        // The worker's early receipt captured two windows. The second was
+        // only reserved then; it is readable after the terminal, merge and
+        // leaf resolution. Membership comes from the windows, not the PC.
+        if (plan.adjacent != null) {
+            const proof = plan.scalar_proof orelse return null;
+            if (proof.final != .question or proof.final.question.final != .scalar_leaf) return null;
+            const receipt = if (proof.finished) |*row| row else return null;
+            if (receipt.* != .scalar) return null;
+            const end = &receipt.scalar;
+            const site = end.window orelse return null;
+            const locals = end.locals orelse return null;
+            const cutoff = site.at + 1;
+            if (!std.meta.eql(end.input, plan.scope.input) or cutoff >= end.input.len or
+                end.crossed != &end.input[cutoff] or end.terminal != &end.input[end.input.len - 1]) return null;
+            inline for (.{ locals.before, locals.after }, 0..) |segment, side| {
+                for (segment) |*saved| {
+                    if (saved.source != raw) continue;
+                    if (saved.role != .release or self.offset == cutoff or
+                        (self.offset < cutoff) != (side == 0)) return null;
+                    var result = self.at(index, saved.role.release, .{ .release = null });
+                    result.question = .{
+                        .target = site.pair.target,
+                        .cutoff = start + cutoff,
+                        .terminal = start + end.input.len - 1,
+                        .segment = if (side == 0) .shared_prefix else .success_only,
+                    };
+                    return result;
+                }
+            }
+            return null;
+        }
 
         if (plan.direct) |direct| {
             if (direct.values == null and !plan.separateExits()) return null;
@@ -1020,5 +1067,64 @@ test "text dispatch: observe only signed dispositions before releasing batch evi
         try expect(send.effect == .handoff and leaf.effect == .release);
         try expect(send.holder.declaration != leaf.holder.declaration and send.effect.handoff.ordinal == 0);
         try expect(send.effect.handoff.target.declaration == leaf.holder.declaration);
+    }
+}
+
+test "text dispatch: a sealed question projects only the settled prefix onto early return" {
+    const expect = std.testing.expect;
+    const a = std.testing.allocator;
+    const leaf =
+        \\@subtotal(cents: u64) -> u64!:
+        \\    return cents
+    ;
+    const caller =
+        \\@export route_by_due(cents: u64) -> u64!:
+        \\    parcel = alloc 8
+        \\    !parcel
+        \\    price = call @subtotal(cents)
+        \\    amount = ?price
+        \\    stamp = alloc 8
+        \\    !stamp
+        \\    return amount
+    ;
+    for ([_][]const u8{ caller ++ "\n\n" ++ leaf, leaf ++ "\n\n" ++ caller }, 0..) |source, index| {
+        const id: u32 = @intCast(index);
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            // Ask out of order, including two non-disposition positions.
+            var samples = [_]DispositionSample{
+                .{ .declaration = id, .offset = 6 },
+                .{ .declaration = id, .offset = 4 },
+                .{ .declaration = id, .offset = 2 },
+                .{ .declaration = id, .offset = 7 },
+            };
+            var out = switch (try verifyPlanned(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, &samples)) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try out.admission.requireStrict(flat.instructions, &out.checked);
+            const first = samples[2].expected orelse return error.TestUnexpectedResult;
+            const last = samples[0].expected orelse return error.TestUnexpectedResult;
+            const prefix = first.question orelse return error.TestUnexpectedResult;
+            const suffix = last.question orelse return error.TestUnexpectedResult;
+            try expect(prefix.segment == .shared_prefix and suffix.segment == .success_only);
+            try expect(prefix.target.declaration == 1 - id and std.meta.eql(prefix.target, suffix.target));
+            try expect(prefix.cutoff == suffix.cutoff and prefix.terminal == suffix.terminal);
+            try expect(first.annotation < prefix.cutoff and prefix.cutoff < last.annotation and last.annotation < prefix.terminal);
+            try expect(first.holder.root != last.holder.root and first.holder.generation != last.holder.generation);
+            for ([_]DispositionSample.Expected{ first, last }) |row| {
+                try expect(row.holder.declaration == id and row.effect == .release);
+                const actual = out.checked.annotated[row.annotation];
+                try expect(actual.base.kind == .release and actual.delta.changes.len == 1);
+                try expect(actual.delta.changes[0].reg == row.holder.place);
+            }
+            try expect(samples[2].onQuestion(.early) == .expected and samples[2].onQuestion(.success) == .expected);
+            try expect(samples[0].onQuestion(.early) == .outside_path and samples[0].onQuestion(.success) == .expected);
+            for ([_]usize{ 1, 3 }) |i| {
+                try expect(samples[i].onQuestion(.early) == .unproved and samples[i].onQuestion(.success) == .unproved);
+            }
+        }
     }
 }
