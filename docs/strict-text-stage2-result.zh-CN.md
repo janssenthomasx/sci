@@ -378,3 +378,21 @@ python3 tools/check_strict_text.py --sa "$SA" --baseline "$PREV" --work-dir "$WO
 **下一次验收条件（设计，未执行）。** 先限同一私有叶，两个同型按值原参。两次分别按相反排列读这两个原参，叶只选第一项，各自建立新结果，只返回第二笔。应由同一计划将每笔绑定到真实调用位置、各自实参窗口、原形参来源和结果槽；第二笔须核首笔确实已签且结果仍有效，出口须证明首结果没有再被使用或改写、第二个结果恰好返回一次。不能只凭“没有改写”推断“没有读取”：两次实际参数都必须来自原形参。缺前驱、窗口互换、重复占用结果、拿首结果给下一笔、终值错配均应在抽象状态中拒证。没有这些事实就不复用资源角色或另开通道。
 
 首次发射仍只沿用 §10.3 的只读结论：两个发射入口均须核实本批实际交付视图；本次没有实施或验证该消费，产物一致不能替代它。阶段二仍未通过。
+
+### 10.7 单个调用者的有序纯值边：能复用作用域，不能复用每笔都返回的假设
+
+**结论：现有生产路径仍只签单边。** [抽象对照](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/text_effects.zig#L9097-L9231)只联用了现有依赖排序、窗口归属和整数分区。八个反向状态的终态分区均成立，联合条件均不成立。前驱签收是测试假设，两个节点都没有 worker 终结记录；这不是一次新程序的编译证据。
+
+生产代码里有两个名字相近、作用不同的事实。[matchesScope / bind](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/text_effects.zig#L3450-L3475) 检查 `terminal` 是否是**这个函数的最后一条原指令**，将本批签名、正文和注解绑定。多笔可以共用这个锚点。[PlainValue.origin](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/text_effects.zig#L3495-L3572) 检查 `returned` 是否是**本笔新结果被返回消费的增量**。只有末笔有它。简单改成可空会混淆“有证据表明结果仍有效”和“没收到证据”。
+
+以下是单次迁移的实施顺序，不是分步放行。每步沿用同一 `Selection` 和依赖图，任一步缺证都不得发行严格凭证。
+
+1. **先分开作用域和结果用途。** 保留唯一函数出口及[声明封口](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/text_effects.zig#L5076-L5088)，不追加第二个出口。把每笔的真实调用点、目标声明、结果槽/符号/类型和创建增量与其用途一起保存。用途必须二选一：前笔有已核的留存证据；末笔有唯一的返回增量。单边就是只有末笔。先在原单边保留所有检查，不启用新路由。
+2. **在原图分配实例。** [当前分配器](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/text_effects.zig#L2777-L2834)按叶声明共享依赖，按调用者切片。将后者改为按同一调用者的真实指令位置切片，依次覆盖全部调用；每笔独占一个待签节点及两张实参表的对应范围。图中 `earlier` 指向紧邻的前一实例，不由数组位置、相同参数或任务顺序推断。仅限同一私有整数叶，禁止夹入别的动作、转交结果或进入另一种调用角色。
+3. **在原 worker 留取证据。** [实参解析](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/verify_body_arms_call_return.zig#L141-L178)与[逐位读证](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/text_effects.zig#L4129-L4168)仍要求每笔实参都匹配冻结原参，而非上笔结果。把参数数目与结果槽号分开；每次目标必须确实新鲜。[提交次序](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/verify_body.zig#L945-L966)是 typed commit → `committedEndpoint` → [remember](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/text_forward.zig#L179-L193)。因此先保存本次唯一创建增量，再登记该结果；在下一现场核实前笔绑定仍相同且有效。不能提前假定当前结果已经登记。
+4. **先闭合整份正文，再交付每笔。** [finish](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/text_effects.zig#L4904-L4939)先以 `localExit` 核所有原参和留存槽仍有效、只有末槽已消费，再核真实返回与唯一封口。此时才能把逐笔证据交给原节点，不传出 worker 局部表指针，不在叶尚未完成时替它作证。[签名移交](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/free_annotated_slice.zig#L804-L833)后按 `result.function_sigs` 复核，不能再解引用预选时的声明地址。
+5. **只在同批签收。** [ready / resolve](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/text_effects.zig#L2968-L3039)按已核叶来源逐笔核对各自窗口、实际调用处的创建增量及用途。后笔必须看到同批、同调用者、同叶、确切前一位置已签的纯值来源和留存记录，不接受资源的 `.claimed`。末端只匹配一次真实返回；失败时前笔即便已内部解析，也不能向外提供半份许可。[模块准入](https://github.com/layola13/sci/blob/c1bc4f692df8194714681e7e5cc978fc2cdf478a/src/verifier/text_schedule.zig#L634-L649)仍以全图成功为必要条件。
+
+**上线停止线。** 在正式现场能逐笔证明上述关系、合批能重新对应每条原指令及增量之前，不改变第 10.6 节的选域。不能靠末态推断期间没有读取，不能把测试假设写成正式前驱，也不能在严格核验中途降级。正式实现若可行，应一次交付并对照原有单边、独立调用者共享叶和默认兼容的合法产物；本节没有构造或编译新组合。
+
+**阶段二仍有两项独立工作。** 一是让选中的正文从现场到最终签收完整对应；结果链、跨模块或间接调用等未证情形继续按原兼容边界处理。二是第 10.3 节的首次发射消费；调用证明不能替代两族真实发射入口的交付核对。本节不改变发射、缓存、默认行为或运行时清理。
