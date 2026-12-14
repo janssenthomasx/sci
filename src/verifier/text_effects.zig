@@ -1123,71 +1123,117 @@ pub const ExitPlan = struct {
     /// the worker's ledger references nor the typed delta escape here.
     pub const DirectDisposition = struct {
         source: ?*const isa.Instruction = null,
-        role: union(enum) { acquire, release, open_view: Loan, end_view: Loan } = undefined,
-        at: u32 = undefined,
+        role: Confirmed = undefined,
         len: u8 = 0,
         edits: [2]regs.RegStateChange = undefined,
 
         // Only compare serials in the same declaration's receipt segment.
-        // No worker Session pointer survives the join. A view slot indexes
-        // the outstanding pair; the slot alone never establishes identity.
+        // No worker Session pointer survives the join. Both the acquisition
+        // and the discharge use a worker-confirmed Single, never a token
+        // reconstructed from the operand or from the acquired byte count.
         const Generation = @TypeOf(@as(ledger.Ref, undefined).generation);
-        const Loan = struct {
+        const Owner = struct {
             root: ledger.ResourceId,
-            owner: u32,
-            owner_generation: Generation,
+            at: u32,
+            generation: Generation,
+
+            fn capture(ref: ledger.Ref, token: ledger.ResourceId) Owner {
+                return .{ .root = token, .at = ref.place, .generation = ref.generation };
+            }
+
+            fn match(self: Owner, joined: *Joined) !*Held {
+                const entry = joined.getPtr(self.at) orelse return error.MissingTextDisposition;
+                if (entry.* != .owner or !std.meta.eql(entry.owner.key, self)) return error.WrongTextDisposition;
+                return &entry.owner;
+            }
+        };
+        const Loan = struct {
+            parent: Owner,
+            view: u32,
             view_generation: Generation,
 
             fn capture(owner: ledger.Ref, token: ledger.ResourceId, view: ledger.Ref) !Loan {
                 if (owner.domain != view.domain or owner.place == view.place or owner.generation == view.generation)
                     return error.WrongTextDisposition;
-                return .{ .root = token, .owner = owner.place, .owner_generation = owner.generation, .view_generation = view.generation };
+                return .{ .parent = Owner.capture(owner, token), .view = view.place, .view_generation = view.generation };
             }
         };
-        pub const Views = std.AutoHashMap(u32, Loan);
+        const Held = struct { key: Owner, views: u32 = 0 };
+        pub const Joined = std.AutoHashMap(u32, union(enum) { owner: Held, view: Loan });
+        const Confirmed = union(enum) {
+            acquire: Owner,
+            release: Owner,
+            open_view: Loan,
+            end_view: Loan,
+
+            fn subject(self: Confirmed) u32 {
+                return switch (self) {
+                    .acquire, .release => |key| key.at,
+                    .open_view, .end_view => |key| key.view,
+                };
+            }
+
+            // Join only the already checked receipts. No borrow/ownership
+            // policy is inferred here. An outstanding view keeps exactly
+            // its own acquisition open, not all acquisitions in this body.
+            fn pair(self: Confirmed, joined: *Joined) !void {
+                switch (self) {
+                    .acquire => |key| {
+                        const entry = try joined.getOrPut(key.at);
+                        if (entry.found_existing) return error.WrongTextDisposition;
+                        entry.value_ptr.* = .{ .owner = .{ .key = key } };
+                    },
+                    .release => |key| {
+                        if ((try key.match(joined)).views != 0) return error.WrongTextDisposition;
+                        _ = joined.remove(key.at);
+                    },
+                    .open_view => |loan| {
+                        // Reserve before taking a pointer into the same map.
+                        try joined.ensureUnusedCapacity(1);
+                        const held = try loan.parent.match(joined);
+                        if (joined.contains(loan.view)) return error.WrongTextDisposition;
+                        held.views += 1;
+                        joined.putAssumeCapacityNoClobber(loan.view, .{ .view = loan });
+                    },
+                    .end_view => |loan| {
+                        const opened = joined.get(loan.view) orelse return error.MissingTextDisposition;
+                        if (opened != .view or !std.meta.eql(opened.view, loan)) return error.WrongTextDisposition;
+                        const held = try loan.parent.match(joined);
+                        if (held.views == 0) return error.WrongTextDisposition;
+                        held.views -= 1;
+                        _ = joined.remove(loan.view);
+                    },
+                }
+            }
+        };
 
         fn tracked(kind: isa.InstKind) bool {
             return kind == .alloc or kind == .borrow or kind == .release;
         }
 
-        fn record(self: *DirectDisposition, raw: *const isa.Instruction, confirmed: LocalPlan.Post, updated: ?ledger.Ref, changes: []const regs.RegStateChange) !void {
+        fn record(self: *DirectDisposition, raw: *const isa.Instruction, role: Confirmed, changes: []const regs.RegStateChange) !void {
             if (self.source != null or changes.len == 0 or changes.len > self.edits.len)
                 return error.WrongTextDisposition;
-            switch (confirmed) {
-                .acquire => |at| self.* = .{ .source = raw, .role = .acquire, .at = at },
-                .release => |owner| self.* = .{ .source = raw, .role = .release, .at = owner.ref.place },
-                .open_view => |loan| self.* = .{
-                    .source = raw,
-                    .role = .{ .open_view = try Loan.capture(loan.owner, loan.token, updated orelse return error.MissingTextDisposition) },
-                    .at = loan.at,
-                },
-                .end_view => |loan| self.* = .{
-                    .source = raw,
-                    .role = .{ .end_view = try Loan.capture(loan.owner, loan.token, loan.view) },
-                    .at = loan.view.place,
-                },
-                .move => return error.WrongTextDisposition,
-            }
-            self.len = @intCast(changes.len);
+            self.* = .{ .source = raw, .role = role, .len = @intCast(changes.len) };
             @memcpy(self.edits[0..changes.len], changes);
         }
 
         /// Consume in source order in the existing final annotation walk.
         /// The role comes from Post.confirm, never from the spelling of !.
-        pub fn consume(rest: *[]const DirectDisposition, raw: *const isa.Instruction, actual: *const regs.AnnotatedInstruction, views: *Views) !void {
+        pub fn consume(rest: *[]const DirectDisposition, raw: *const isa.Instruction, actual: *const regs.AnnotatedInstruction, joined: *Joined) !void {
             if (!tracked(raw.kind)) return;
             if (rest.len == 0 or rest.*[0].source == null) return error.MissingTextDisposition;
             const saved = &rest.*[0];
             const changes = actual.delta.changes;
             const subject = actual.base.operands[0];
-            if (saved.source != raw or actual.base.kind != raw.kind or subject != .reg or subject.reg != saved.at or
+            if (saved.source != raw or actual.base.kind != raw.kind or subject != .reg or subject.reg != saved.role.subject() or
                 (saved.role == .acquire) != (raw.kind == .alloc) or (saved.role == .open_view) != (raw.kind == .borrow) or
                 changes.len != saved.len)
                 return error.WrongTextDisposition;
             var found = false;
             for (changes, saved.edits[0..saved.len]) |change, expected| {
                 if (!std.meta.eql(change, expected)) return error.WrongTextDisposition;
-                if (change.reg == saved.at) found = switch (saved.role) {
+                if (change.reg == subject.reg) found = switch (saved.role) {
                     .acquire => true,
                     .release => change.after == maskOf(.consumed),
                     .open_view => change.after == LocalEvidence.viewMask(true),
@@ -1197,21 +1243,11 @@ pub const ExitPlan = struct {
             if (!found) return error.WrongTextDisposition;
             // Only join receipts whose *actual* merged deltas match. A
             // sibling may keep the owner locked, leaving a one-edit delta.
-            switch (saved.role) {
-                .open_view => |loan| {
-                    const owner = actual.base.operands[1];
-                    if (owner != .reg or owner.reg != loan.owner) return error.WrongTextDisposition;
-                    const entry = try views.getOrPut(saved.at);
-                    if (entry.found_existing) return error.WrongTextDisposition;
-                    entry.value_ptr.* = loan;
-                },
-                .end_view => |loan| {
-                    const opening = views.get(saved.at) orelse return error.MissingTextDisposition;
-                    if (!std.meta.eql(opening, loan)) return error.WrongTextDisposition;
-                    _ = views.remove(saved.at);
-                },
-                .acquire, .release => {},
+            if (saved.role == .open_view) {
+                const owner = actual.base.operands[1];
+                if (owner != .reg or owner.reg != saved.role.open_view.parent.at) return error.WrongTextDisposition;
             }
+            try saved.role.pair(joined);
             rest.* = rest.*[1..];
         }
     };
@@ -3604,7 +3640,8 @@ pub const LocalPlan = union(enum) {
         open_view: struct { owner: ledger.Ref, token: ledger.ResourceId, at: u32, scope: u32, count: u32 },
         end_view: struct { owner: ledger.Ref, token: ledger.ResourceId, view: ledger.Ref, remaining: u32 },
 
-        fn confirm(self: Post, action: ledger.Action, state: *const ledger.Ledger, updated: ?ledger.Ref) !void {
+        fn confirm(self: Post, action: ledger.Action, state: *const ledger.Ledger, updated: ?ledger.Ref) !?ExitPlan.DirectDisposition.Confirmed {
+            const D = ExitPlan.DirectDisposition;
             switch (self) {
                 .acquire, .move => {
                     const next = updated orelse return error.MissingDestination;
@@ -3617,11 +3654,15 @@ pub const LocalPlan = union(enum) {
                             prior.ref.domain != next.domain or prior.ref.generation == next.generation or
                             state.current(prior.ref.place) != null or !state.bindings.contains(prior.ref.place) or
                             held.root != prior.root) return error.MissingProof;
-                    } else if (action != .acquire or action.acquire.at != at or action.acquire.origin != .heap) return error.MissingProof;
+                        return null; // The move domain is not a direct disposition plan.
+                    }
+                    if (action != .acquire or action.acquire.at != at or action.acquire.origin != .heap) return error.MissingProof;
+                    return .{ .acquire = D.Owner.capture(held.ref, held.root) };
                 },
                 .release => |owner| {
                     if (action != .release or !owner.ref.same(action.release) or updated != null or
                         !owner.releasedHere(state)) return error.MissingLocalDischarge;
+                    return .{ .release = D.Owner.capture(owner.ref, owner.root) };
                 },
                 .open_view => |loan| {
                     const view = updated orelse return error.MissingDestination;
@@ -3630,6 +3671,7 @@ pub const LocalPlan = union(enum) {
                         !(try state.directParent(view, loan.scope)).same(loan.owner) or
                         state.localHeap(loan.owner.place) != loan.token or try state.directCount(loan.owner) != loan.count)
                         return error.MissingProof;
+                    return .{ .open_view = try D.Loan.capture(loan.owner, loan.token, view) };
                 },
                 .end_view => |loan| {
                     // The view alone is spent. The exact owner must still
@@ -3638,6 +3680,7 @@ pub const LocalPlan = union(enum) {
                         !state.bindings.contains(loan.view.place) or state.current(loan.view.place) != null or
                         state.localHeap(loan.owner.place) != loan.token or
                         try state.directCount(loan.owner) != loan.remaining) return error.MissingLocalDischarge;
+                    return .{ .end_view = try D.Loan.capture(loan.owner, loan.token, loan.view) };
                 },
             }
         }
@@ -3827,13 +3870,13 @@ pub const LocalPlan = union(enum) {
                 }
                 const updated = try state.apply(a);
                 if (post) |expected| {
-                    try expected.confirm(a, state, updated);
+                    const role = try expected.confirm(a, state, updated);
                     const typed = evidence.strict_owner orelse return error.MissingEvidence;
                     if (typed.sink) |sink| {
                         const gate = sink.gate;
                         const direct = gate.plan.direct orelse return error.WrongTextDisposition;
                         if (gate.recorded >= direct.slots.len) return error.WrongTextDisposition;
-                        try direct.slots[gate.recorded].record(sink.raw, expected, updated, changes);
+                        try direct.slots[gate.recorded].record(sink.raw, role orelse return error.WrongTextDisposition, changes);
                         gate.recorded += 1;
                     }
                 }
@@ -4373,7 +4416,8 @@ test "text dispatch: strict owner delta requires the exact operation and both ma
         try expect(outgoing.exit() == .settled);
         try expectError(error.MissingLocalDischarge, receipt.confirm(release.action, &outgoing, null));
         try release.commit(end, &state, &.{ spent, 0 }, &minus);
-        try receipt.confirm(release.action, &state, null);
+        const confirmed = (try receipt.confirm(release.action, &state, null)).?;
+        try expect(confirmed == .release and confirmed.release.root == token and confirmed.release.generation == receipt.release.ref.generation);
         try expect(state.resourcesReleased(0, 1));
     }
 }
@@ -4395,17 +4439,18 @@ test "text dispatch: direct dispositions match each merged sparse edit at exactl
     };
     var joined = regs.AnnotatedInstruction{ .base = sites[0], .delta = .{ .changes = &changes }, .gas_step_cost = 1 };
     joined.base.operands[0] = .{ .reg = 1 };
-    var views = D.Views.init(testing.allocator);
+    var views = D.Joined.init(testing.allocator);
     defer views.deinit();
-    const key = D.Loan{ .root = @fromBackingInt(2), .owner = 0, .owner_generation = @fromBackingInt(1), .view_generation = @fromBackingInt(3) };
-    try views.put(1, key);
-    const slot = D{ .source = &sites[0], .role = .{ .end_view = key }, .at = 1, .len = 2, .edits = changes };
+    const key = D.Loan{ .parent = .{ .root = @fromBackingInt(2), .at = 0, .generation = @fromBackingInt(1) }, .view = 1, .view_generation = @fromBackingInt(3) };
+    try (D.Confirmed{ .acquire = key.parent }).pair(&views);
+    try (D.Confirmed{ .open_view = key }).pair(&views);
+    const slot = D{ .source = &sites[0], .role = .{ .end_view = key }, .len = 2, .edits = changes };
     var copies = [_]D{.{}};
     var rest: []const D = &copies;
     try expectError(error.MissingTextDisposition, D.consume(&rest, &sites[0], &joined, &views));
     copies[0] = slot;
     try expectError(error.WrongTextDisposition, D.consume(&rest, &sites[1], &joined, &views));
-    copies[0].role = .release;
+    copies[0].role = .{ .release = key.parent };
     try expectError(error.WrongTextDisposition, D.consume(&rest, &sites[0], &joined, &views));
     copies[0] = slot;
     joined.delta.changes = changes[1..];
@@ -4419,6 +4464,8 @@ test "text dispatch: direct dispositions match each merged sparse edit at exactl
     std.mem.swap(regs.RegStateChange, &changes[0], &changes[1]);
     try testing.expectEqual(@as(usize, 1), rest.len);
     try D.consume(&rest, &sites[0], &joined, &views);
+    try testing.expect(views.count() == 1);
+    try (D.Confirmed{ .release = key.parent }).pair(&views);
     try testing.expect(views.count() == 0);
     try testing.expectEqual(@as(usize, 0), rest.len);
     try expectError(error.MissingTextDisposition, D.consume(&rest, &sites[0], &joined, &views));
@@ -4448,37 +4495,89 @@ test "text dispatch: joining a direct view requires the same token and both bind
     var end = regs.AnnotatedInstruction{ .base = closed, .delta = .{ .changes = edits[1..] }, .gas_step_cost = 1 };
     end.base.operands[0] = .{ .reg = 2 };
     var slots = [_]D{
-        .{ .source = &opened, .role = .{ .open_view = key }, .at = 2, .len = 1, .edits = .{ edits[0], undefined } },
-        .{ .source = &closed, .role = .{ .end_view = key }, .at = 2, .len = 1, .edits = .{ edits[1], undefined } },
+        .{ .source = &opened, .role = .{ .open_view = key }, .len = 1, .edits = .{ edits[0], undefined } },
+        .{ .source = &closed, .role = .{ .end_view = key }, .len = 1, .edits = .{ edits[1], undefined } },
     };
-    var views = D.Views.init(a);
+    var views = D.Joined.init(a);
     defer views.deinit();
     var pending: []const D = &slots;
+    try expectError(error.MissingTextDisposition, D.consume(&pending, &opened, &begin, &views));
+    try (D.Confirmed{ .acquire = key.parent }).pair(&views);
+    const sibling = try D.Loan.capture(try state.directParent(first, 3), token, first);
+    try (D.Confirmed{ .open_view = sibling }).pair(&views);
     try D.consume(&pending, &opened, &begin, &views);
     var again: []const D = &slots;
     try expectError(error.WrongTextDisposition, D.consume(&again, &opened, &begin, &views));
-    var other = D.Views.init(a);
+    var other = D.Joined.init(a);
     defer other.deinit();
     try expectError(error.MissingTextDisposition, D.consume(&pending, &closed, &end, &other));
     const Difference = enum { root, owner, owner_generation, view_generation };
     for (std.enums.values(Difference)) |field| {
         var wrong = key;
         switch (field) {
-            .root => wrong.root = @fromBackingInt(8),
-            .owner => wrong.owner = 1,
-            .owner_generation => wrong.owner_generation = first.generation,
+            .root => wrong.parent.root = @fromBackingInt(8),
+            .owner => wrong.parent.at = 1,
+            .owner_generation => wrong.parent.generation = first.generation,
             .view_generation => wrong.view_generation = first.generation,
         }
         slots[1].role.end_view = wrong;
         try expectError(error.WrongTextDisposition, D.consume(&pending, &closed, &end, &views));
-        try testing.expect(pending.len == 1 and views.count() == 1);
+        try testing.expect(pending.len == 1 and views.count() == 3);
     }
     slots[1].role.end_view = key;
     try D.consume(&pending, &closed, &end, &views);
-    try testing.expect(pending.len == 0 and views.count() == 0);
+    try testing.expect(pending.len == 0 and views.count() == 2);
+    try expectError(error.WrongTextDisposition, (D.Confirmed{ .release = key.parent }).pair(&views));
+    try (D.Confirmed{ .end_view = sibling }).pair(&views);
+    try (D.Confirmed{ .release = key.parent }).pair(&views);
+    try testing.expect(views.count() == 0);
     _ = try state.apply(.{ .end = second });
     _ = try state.apply(.{ .end = first });
     _ = try state.apply(.{ .release = owner });
+    try state.checkExit();
+}
+
+test "text dispatch: direct owner receipts join exact acquisition through all view pairs to discharge" {
+    const D = ExitPlan.DirectDisposition;
+    const expectError = testing.expectError;
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    var joined = D.Joined.init(testing.allocator);
+    defer joined.deinit();
+    var held: [2]ledger.Ledger.Single = undefined;
+    for (&held, 0..) |*entry, i| {
+        const slot: u32 = @intCast(i);
+        const action = ledger.Action{ .acquire = .{ .at = slot, .origin = .heap } };
+        const updated = try state.apply(action);
+        const receipt = (try (LocalPlan.Post{ .acquire = slot }).confirm(action, &state, updated)).?;
+        entry.* = ledger.Ledger.Single.captureAt(&state, .heap, slot).?;
+        try testing.expect(receipt == .acquire and receipt.acquire.root == entry.root and receipt.acquire.generation == entry.ref.generation);
+        try receipt.pair(&joined);
+        try expectError(error.WrongTextDisposition, receipt.pair(&joined));
+    }
+    const view = (try state.apply(.{ .lend = .{ .from = held[0].ref, .to = 2, .access = .shared, .scope = 7 } })).?;
+    const loan = try D.Loan.capture(try state.directParent(view, 7), held[0].root, view);
+    for ([_]bool{ false, true }) |swap_root| {
+        var other = loan;
+        if (swap_root) other.parent.root = held[1].root else other.parent.generation = held[1].ref.generation;
+        try expectError(error.WrongTextDisposition, (D.Confirmed{ .open_view = other }).pair(&joined));
+        try expectError(error.WrongTextDisposition, (D.Confirmed{ .release = other.parent }).pair(&joined));
+    }
+    try (D.Confirmed{ .open_view = loan }).pair(&joined);
+    // The second owner's real receipt is independent of the first loan.
+    for ([_]usize{ 1, 0 }) |i| {
+        if (i == 0) {
+            _ = try state.apply(.{ .end = view });
+            try (D.Confirmed{ .end_view = loan }).pair(&joined);
+        }
+        const action = ledger.Action{ .release = held[i].ref };
+        const updated = try state.apply(action);
+        const receipt = (try (LocalPlan.Post{ .release = held[i] }).confirm(action, &state, updated)).?;
+        try receipt.pair(&joined);
+        try expectError(error.MissingTextDisposition, receipt.pair(&joined));
+    }
+    try testing.expect(joined.count() == 0);
     try state.checkExit();
 }
 
@@ -4738,7 +4837,8 @@ test "text dispatch: strict direct loans require exactly the sparse root and vie
                 const opened = state.current(slot).?.ref;
                 try testing.expect(effect == .open_view and effect.open_view.owner.same(root) and
                     effect.open_view.token == id and effect.open_view.at == slot and effect.open_view.count == count);
-                try effect.confirm(plan.action, &state, opened);
+                const confirmed = (try effect.confirm(plan.action, &state, opened)).?;
+                try testing.expect(confirmed == .open_view and confirmed.open_view.parent.root == id);
                 var wrong = effect;
                 wrong.open_view.count += 1;
                 try testing.expectError(error.MissingProof, wrong.confirm(plan.action, &state, opened));
@@ -4746,7 +4846,8 @@ test "text dispatch: strict direct loans require exactly the sparse root and vie
             } else {
                 try testing.expect(effect == .end_view and effect.end_view.owner.same(root) and
                     effect.end_view.token == id and effect.end_view.view.place == slot and effect.end_view.remaining == count);
-                try effect.confirm(plan.action, &state, null);
+                const confirmed = (try effect.confirm(plan.action, &state, null)).?;
+                try testing.expect(confirmed == .end_view and confirmed.end_view.parent.root == id);
                 var wrong = effect;
                 wrong.end_view.remaining += 1;
                 try testing.expectError(error.MissingLocalDischarge, wrong.confirm(plan.action, &state, null));
