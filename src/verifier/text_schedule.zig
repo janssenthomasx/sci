@@ -448,8 +448,8 @@ pub const Selection = union(enum) {
                             }
                         }
                         if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
-                        if (plan.plans[i].shared_trace != null and j != 0 and item.kind != .alloc and
-                            item.kind != .release and annotation.delta.changes.len != 0) return error.WrongTextDisposition;
+                        if (plan.plans[i].shared_trace) |trace| if (j != 0)
+                            try trace.requireDelta(item.kind, annotation.delta.changes);
                         if (direct != null) try effects.ExitPlan.DirectDisposition.consume(&pending, item, annotation, &joined);
                     }
                     if (pending.len != 0 or joined.count() != 0) return error.WrongTextDisposition;
