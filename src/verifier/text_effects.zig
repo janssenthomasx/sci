@@ -1664,6 +1664,42 @@ pub const ExitPlan = struct {
     // Index into this declaration's immutable input, including its header.
     const Adjacent = struct { pair: ScalarPair, at: usize };
 
+    // Split the declaration's existing disposition segment at the real
+    // checked question. Only the prefix is initialized at that point;
+    // the suffix is a reservation, not a receipt for the early exit.
+    const ScalarLocals = struct {
+        before: []const DirectDisposition,
+        after: []const DirectDisposition,
+    };
+
+    fn scalarLocals(self: *const ExitPlan, recorded: usize) ?ScalarLocals {
+        const call = self.adjacent orelse return null;
+        const part = self.direct orelse return null;
+        const input = self.scope.input;
+        // Header, call, unwrap and terminal are the only non-local sites.
+        if (input.len < 4 or call.at == 0 or recorded != call.at - 1 or recorded > part.count or
+            part.count != input.len - 4 or part.slots.len != part.count) return null;
+        return .{ .before = part.slots[0..recorded], .after = part.slots[recorded..] };
+    }
+
+    /// The existing final annotation walk has matched every preceding
+    /// acquire/release, including root and generation. It must arrive at
+    /// the exact worker cutoff with no open owner *before* consuming any
+    /// success-only receipt. A settled function end alone isn't enough.
+    pub fn mergeQuestion(self: *const ExitPlan, raw: *const isa.Instruction, pending: []const DirectDisposition, joined: *const DirectDisposition.Joined) !void {
+        const call = self.adjacent orelse return error.MissingTextQuestion;
+        const part = self.direct orelse return error.MissingTextDisposition;
+        const slot = self.scalar_proof orelse return error.MissingTextReceiver;
+        const end = if (slot.finished) |*receipt| receipt else return error.MissingTextQuestion;
+        if (end.* != .scalar or slot.final != .pending or end.scalar.crossed != null or
+            !std.meta.eql(end.scalar.window, self.adjacent) or !std.meta.eql(end.scalar.input, self.scope.input) or
+            joined.count() != 0 or pending.len > part.count) return error.WrongTextQuestion;
+        const current = self.scalarLocals(part.count - pending.len) orelse return error.WrongTextDisposition;
+        if (!std.meta.eql(current, end.scalar.locals orelse return error.MissingTextDisposition) or
+            !std.meta.eql(current.after, pending) or raw != &self.scope.input[call.at + 1]) return error.WrongTextDisposition;
+        end.scalar.crossed = raw;
+    }
+
     // Each declaration owns a distinct endpoint. An internal leaf has
     // no caller of its own; never nominate one sender to stand in for it.
     // All senders keep their own heap identity and terminal obligation.
@@ -2511,6 +2547,8 @@ pub const ExitPlan = struct {
             input: []const isa.Instruction,
             terminal: *const isa.Instruction,
             window: ?Adjacent,
+            locals: ?ScalarLocals,
+            crossed: ?*const isa.Instruction = null,
 
             // Only the leaf's own final receipt can satisfy this edge.
             // Reuse the contract on the two declarations actually bound
@@ -2537,7 +2575,8 @@ pub const ExitPlan = struct {
                     if (slot.node.definition != null or id >= issuer.exit_plans.len or
                         issuer.exit_plans[id].scalar_proof != target or !self.accepts(target)) return false;
                     const body = bound.body;
-                    if (call_site.at >= body.len or body.len - call_site.at < 3 or
+                    if (call_site.at >= body.len or body.len - call_site.at < 3 or self.input.len != body.len or
+                        self.locals == null or self.crossed != &self.input[call_site.at + 1] or
                         !ReadVisit.change(body[call_site.at], pair.source, 0, maskOf(.fallible)) or
                         !ReadVisit.change(body[call_site.at + 1], pair.payload, 0, maskOf(.active)) or
                         !ReadVisit.change(body[body.len - 1], pair.payload, maskOf(.active), maskOf(.consumed))) return false;
@@ -2546,7 +2585,8 @@ pub const ExitPlan = struct {
                     const leaf = plan.leaf orelse return false;
                     const table = issuer.checked_receivers orelse return false;
                     const proof = table.find(&self.signature) orelse return false;
-                    if (slot.node.recipient != null or slot.node.definition != self.signature.id or !leaf.requested or proof != .scalar or
+                    if (self.locals != null or self.crossed != null or slot.node.recipient != null or
+                        slot.node.definition != self.signature.id or !leaf.requested or proof != .scalar or
                         !std.meta.eql(leaf.target, proof.scalar) or
                         !std.meta.eql(proof.scalar, Receivers.scalar(&self.signature) orelse return false) or
                         !Receivers.scalarResult(bound.body)) return false;
@@ -2562,10 +2602,19 @@ pub const ExitPlan = struct {
             if (self.finished != null or gate.plan.scalar_proof != self or self.final != .pending or
                 row.result.source != .binding or row.result.source.binding.calculated != null) return false;
             var window: ?Adjacent = null;
+            var locals: ?ScalarLocals = null;
             if (gate.plan.adjacent != null) {
                 window = gate.checkedQuestion(row) orelse return false;
+                locals = gate.early.?.locals;
             } else if (gate.plan.leaf == null or row.result.source.binding.at != 0) return false;
-            self.finished = .{ .scalar = .{ .issuer = scope.issuer, .signature = scope.decl.*, .input = scope.input, .terminal = row.terminal, .window = window } };
+            self.finished = .{ .scalar = .{
+                .issuer = scope.issuer,
+                .signature = scope.decl.*,
+                .input = scope.input,
+                .terminal = row.terminal,
+                .window = window,
+                .locals = locals,
+            } };
             return true;
         }
 
@@ -2678,12 +2727,14 @@ pub const ExitPlan = struct {
         const parser = @import("sax_trap_report.zig");
         var slot: usize = 1;
         var at: usize = 0;
+        var dispositions: usize = 0;
         while (at < body.len - 1) {
             if (at + 1 >= body.len - 1 or slot >= decl.reg_ids.len) return null;
             const first = &body[at];
             const next = &body[at + 1];
             const sym = decl.reg_ids[slot];
             if (heap(first, sym) and drops(next, sym)) {
+                dispositions += 2;
                 at += 2;
                 slot += 1;
                 continue;
@@ -2710,6 +2761,7 @@ pub const ExitPlan = struct {
             slot += 2;
         }
         if (slot != decl.reg_ids.len or goal.adjacent == null) return null;
+        goal.direct = .{ .count = dispositions };
         return goal;
     }
 
@@ -3124,7 +3176,7 @@ pub const ExitCoverage = struct {
     early: ?PairProof = null,
     success: ?PairProof = null,
 
-    const PairProof = struct { domain: *const ledger.Session, pair: ScalarPair };
+    const PairProof = struct { domain: *const ledger.Session, pair: ScalarPair, locals: ExitPlan.ScalarLocals };
     const Witness = union(enum) {
         ordinary,
         opened: ledger.Trial,
@@ -3196,7 +3248,8 @@ pub const ExitCoverage = struct {
             const call_site = self.plan.adjacent orelse return false;
             if (live != null or witness != .checked or actual.question.phase != witness.checked.phase) return false;
             const proof = witness.checked.proof;
-            if (!std.meta.eql(call_site.pair, proof.pair)) return false;
+            if (!std.meta.eql(call_site.pair, proof.pair) or
+                !std.meta.eql(proof.locals, self.plan.scalarLocals(self.recorded) orelse return false)) return false;
             switch (actual.question.phase) {
                 .call => self.issued = proof,
                 .early => {
@@ -3515,7 +3568,11 @@ pub const ExitCoverage = struct {
     /// exit scans but before introducing its success-only destination.
     pub fn question(self: *ExitCoverage, vb: *const Context, raw: *const isa.Instruction, pair: ScalarPair, phase: ExitPlan.Phase) !void {
         const scope = self.current(vb) orelse return error.WrongTextDeclaration;
-        const proof = PairProof{ .domain = vb.local_owners.session, .pair = pair };
+        const proof = PairProof{
+            .domain = vb.local_owners.session,
+            .pair = pair,
+            .locals = self.plan.scalarLocals(self.recorded) orelse return error.MissingTextDisposition,
+        };
         const event = ExitPlan.Event{ .question = .{ .phase = phase, .source = raw } };
         if (!pairState(vb, pair, if (phase == .success) .active else .fresh) or
             !self.advance(scope, event, null, .{ .checked = .{ .phase = phase, .proof = proof } })) return error.WrongTextQuestion;
@@ -6765,9 +6822,11 @@ test "text dispatch: scalar question evidence is bound to its phase and one veri
     var batch_owner: regs.CollectResult = undefined;
     batch_owner.checked_receivers = null;
     const scope = ExitPlan.Scope{ .issuer = &batch_owner, .input = sites[2..], .decl = &caller };
+    const D = ExitPlan.DirectDisposition;
+    var records: [4]D = @splat(.{});
     var plans = [_]ExitPlan{
         .{ .scope = .{ .issuer = &batch_owner, .input = sites[0..2], .decl = &leaf }, .leaf = .{ .target = target } },
-        .{ .scope = scope, .adjacent = .{ .pair = pair, .at = 3 } },
+        .{ .scope = scope, .adjacent = .{ .pair = pair, .at = 3 }, .direct = .{ .count = records.len, .slots = &records } },
     };
     try expect(!ExitPlan.linkCalls(plans[0..1]));
     plans[1].adjacent.?.pair.target.symbol += 1;
@@ -6790,10 +6849,12 @@ test "text dispatch: scalar question evidence is bound to its phase and one veri
         .terminal = &sites[9],
         .result = .{ .domain = &session, .scope = caller.id, .ty = .u64, .source = .{ .binding = .{ .at = 3, .name = "amount" } } },
     };
-    var gate = T{ .plan = plan };
+    const cutoff = plan.scalarLocals(2).?;
+    try expect(plan.scalarLocals(0) == null and plan.scalarLocals(4) == null);
+    var gate = T{ .plan = plan, .recorded = 2 };
     for ([_]ExitPlan.Phase{ .call, .early, .success }, 0..) |phase, i| {
         const expected = plan.obligation(i).?;
-        const evidence = T.Witness{ .checked = .{ .phase = phase, .proof = .{ .domain = &session, .pair = pair } } };
+        const evidence = T.Witness{ .checked = .{ .phase = phase, .proof = .{ .domain = &session, .pair = pair, .locals = cutoff } } };
         var missing = gate;
         try expect(!missing.record(scope, row) and missing.seal() == null);
         missing = gate;
@@ -6803,6 +6864,13 @@ test "text dispatch: scalar question evidence is bound to its phase and one veri
         missing = gate;
         try expect(!missing.advance(scope, wrong, null, evidence));
         var different = evidence;
+        different.checked.proof.locals.before = cutoff.after;
+        missing = gate;
+        try expect(!missing.advance(scope, expected, null, different));
+        missing = gate;
+        missing.recorded = records.len;
+        try expect(!missing.advance(scope, expected, null, evidence));
+        different = evidence;
         different.checked.proof.pair.target.declaration += 1;
         missing = gate;
         try expect(!missing.advance(scope, expected, null, different));
@@ -6828,6 +6896,9 @@ test "text dispatch: scalar question evidence is bound to its phase and one veri
     var other_result = row;
     other_result.result.source.binding.at = pair.input;
     try expect(!missed.record(scope, other_result));
+    missed = gate;
+    try expect(missed.record(scope, row) and missed.seal() == null);
+    gate.recorded = records.len;
     try expect(gate.record(scope, row) and gate.seal() != null);
     // A sealed terminal by itself must never sign either successor.
     inline for (.{ "issued", "early", "success" }) |field| {
@@ -6842,6 +6913,22 @@ test "text dispatch: scalar question evidence is bound to its phase and one veri
     try expect(sender.recordScalar(&gate) and !sender.recordScalar(&gate));
     try expect(sender.resource() == null and receiver.finished == null and sender.final == .pending);
     try expect(std.meta.eql(sender.finished.?.scalar.window.?, plans[1].adjacent.?));
+    // The merged prefix and suffix are equal in length, not interchangeable.
+    // Test only the boundary; the ordinary CLI supplies real typed records.
+    var joined = D.Joined.init(a);
+    defer joined.deinit();
+    const at = &sites[6];
+    const key = D.Owner{ .root = @fromBackingInt(2), .at = 1, .generation = @fromBackingInt(1) };
+    try (D.Confirmed{ .acquire = key }).pair(&joined);
+    try testing.expectError(error.WrongTextQuestion, plan.mergeQuestion(at, cutoff.after, &joined));
+    try (D.Confirmed{ .release = key }).pair(&joined);
+    try testing.expectError(error.WrongTextDisposition, plan.mergeQuestion(at, cutoff.before, &joined));
+    try testing.expectError(error.WrongTextDisposition, plan.mergeQuestion(at, &.{}, &joined));
+    try testing.expectError(error.WrongTextDisposition, plan.mergeQuestion(&sites[5], cutoff.after, &joined));
+    try expect(sender.finished.?.scalar.crossed == null);
+    try plan.mergeQuestion(at, cutoff.after, &joined);
+    try expect(sender.finished.?.scalar.crossed == at);
+    try testing.expectError(error.WrongTextQuestion, plan.mergeQuestion(at, cutoff.after, &joined));
     const leaf_row = T.Receipt{
         .discharge = null,
         .terminal = &sites[1],

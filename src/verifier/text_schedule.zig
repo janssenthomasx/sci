@@ -475,6 +475,9 @@ pub const Selection = union(enum) {
                             try trace.requireDelta(item.kind, annotation.delta.changes);
                         };
                         if (direct != null) try effects.ExitPlan.DirectDisposition.consume(&pending, item, annotation, &joined);
+                        if (plan.plans[i].adjacent) |call| {
+                            if (j == call.at + 1) try plan.plans[i].mergeQuestion(item, pending, &joined);
+                        }
                     }
                     if (pending.len != 0 or joined.count() != 0) return error.WrongTextDisposition;
                     try plan.plans[i].requireSharedTrace();
