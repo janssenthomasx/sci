@@ -414,6 +414,8 @@ pub const Selection = union(enum) {
                     if (start >= end or end > plan.input.len or (i == 0 and start != 0)) return error.WrongTextDeclaration;
                     const direct = plan.plans[i].direct;
                     var pending: []const effects.ExitPlan.DirectDisposition = if (direct) |d| d.slots else &.{};
+                    var views = effects.ExitPlan.DirectDisposition.Views.init(plan.issuer.sigs.allocator);
+                    defer views.deinit();
                     for (plan.input[start..end], result.annotated[start..end], 0..) |*item, *annotation, j| {
                         // The typed walk localizes body operands. Recover
                         // the exact input symbols from THIS signature,
@@ -427,9 +429,9 @@ pub const Selection = union(enum) {
                             }
                         }
                         if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
-                        if (direct != null) try effects.ExitPlan.DirectDisposition.consume(&pending, item, annotation);
+                        if (direct != null) try effects.ExitPlan.DirectDisposition.consume(&pending, item, annotation, &views);
                     }
-                    if (pending.len != 0) return error.WrongTextDisposition;
+                    if (pending.len != 0 or views.count() != 0) return error.WrongTextDisposition;
                 }
                 // Only after the complete source and all typed bodies
                 // match. Follow the pre-bound dependencies, not declaration
