@@ -396,8 +396,8 @@ pub fn emitShim(writer: anytype, name: []const u8) !bool {
             \\  if (ndl.length === 0) return Math.min(start, hay.length);
             \\  if (ndl.length > hay.length || start > hay.length - ndl.length) return -1;
             \\  if (ndl.length === 1) { for (let i = start; i < hay.length; i++) if (hay[i] === ndl[0]) return i; return -1; }
-            \\  let skip = sa_string_index_of._skip; const key = sa_string_index_of._ndl;
-            \\  if (!skip || !key || key.length !== ndl.length || !key.every((b, j) => b === ndl[j])) { skip = new Array(256).fill(ndl.length); for (let j = 0; j < ndl.length - 1; j++) skip[ndl[j]] = ndl.length - 1 - j; sa_string_index_of._skip = skip; sa_string_index_of._ndl = Array.from(ndl); }
+            \\  const slots = sa_string_index_of._slots || (sa_string_index_of._slots = []); let slot = slots.find((s) => s.ndl.length === ndl.length && s.ndl.every((b, j) => b === ndl[j]));
+            \\  if (!slot) { const skip = new Array(256).fill(ndl.length); for (let j = 0; j < ndl.length - 1; j++) skip[ndl[j]] = ndl.length - 1 - j; slot = { ndl: Array.from(ndl), skip }; slots.unshift(slot); if (slots.length > 2) slots.pop(); } else if (slots[0] !== slot) { slots.splice(slots.indexOf(slot), 1); slots.unshift(slot); } const skip = slot.skip;
             \\  outer: for (let i = start; i + ndl.length <= hay.length; i += skip[hay[i + ndl.length - 1]]) {
             \\    for (let j = 0; j < ndl.length; j++) if (hay[i + j] !== ndl[j]) continue outer;
             \\    return i;
@@ -417,8 +417,8 @@ pub fn emitShim(writer: anytype, name: []const u8) !bool {
             \\  if (ndl.length === 0) return Math.min(start, hay.length);
             \\  if (ndl.length > hay.length || start > hay.length - ndl.length) return -1;
             \\  if (ndl.length === 1) { for (let i = start; i < hay.length; i++) if (fold(hay[i]) === fold(ndl[0])) return i; return -1; }
-            \\  let skip = sa_string_index_of_fold._skip; const key = sa_string_index_of_fold._ndl;
-            \\  if (!skip || !key || key.length !== ndl.length || !key.every((b, j) => b === ndl[j])) { skip = new Array(256).fill(ndl.length); for (let j = 0; j < ndl.length - 1; j++) skip[fold(ndl[j])] = ndl.length - 1 - j; sa_string_index_of_fold._skip = skip; sa_string_index_of_fold._ndl = Array.from(ndl); }
+            \\  const slots = sa_string_index_of_fold._slots || (sa_string_index_of_fold._slots = []); let slot = slots.find((s) => s.ndl.length === ndl.length && s.ndl.every((b, j) => b === ndl[j]));
+            \\  if (!slot) { const skip = new Array(256).fill(ndl.length); for (let j = 0; j < ndl.length - 1; j++) skip[fold(ndl[j])] = ndl.length - 1 - j; slot = { ndl: Array.from(ndl), skip }; slots.unshift(slot); if (slots.length > 2) slots.pop(); } else if (slots[0] !== slot) { slots.splice(slots.indexOf(slot), 1); slots.unshift(slot); } const skip = slot.skip;
             \\  outer: for (let i = start; i + ndl.length <= hay.length; i += skip[fold(hay[i + ndl.length - 1])]) {
             \\    for (let j = 0; j < ndl.length; j++) if (fold(hay[i + j]) !== fold(ndl[j])) continue outer;
             \\    return i;
@@ -438,8 +438,8 @@ pub fn emitShim(writer: anytype, name: []const u8) !bool {
             \\  if (ndl.length === 0) return Math.min(start, hay.length);
             \\  if (ndl.length > hay.length) return -1;
             \\  if (ndl.length === 1) { for (let i = Math.min(start, hay.length - 1); ; i--) { if (hay[i] === ndl[0]) return i; if (i === 0) return -1; } }
-            \\  let skip = sa_string_last_index_of._skip; const key = sa_string_last_index_of._ndl;
-            \\  if (!skip || !key || key.length !== ndl.length || !key.every((b, j) => b === ndl[j])) { skip = new Array(256).fill(ndl.length); for (let j = ndl.length - 1; j > 0; j--) skip[ndl[j]] = j; sa_string_last_index_of._skip = skip; sa_string_last_index_of._ndl = Array.from(ndl); }
+            \\  const slots = sa_string_last_index_of._slots || (sa_string_last_index_of._slots = []); let slot = slots.find((s) => s.ndl.length === ndl.length && s.ndl.every((b, j) => b === ndl[j]));
+            \\  if (!slot) { const skip = new Array(256).fill(ndl.length); for (let j = ndl.length - 1; j > 0; j--) skip[ndl[j]] = j; slot = { ndl: Array.from(ndl), skip }; slots.unshift(slot); if (slots.length > 2) slots.pop(); } else if (slots[0] !== slot) { slots.splice(slots.indexOf(slot), 1); slots.unshift(slot); } const skip = slot.skip;
             \\  outer: for (let i = Math.min(start, hay.length - ndl.length); ; i -= skip[hay[i]]) {
             \\    for (let j = 0; j < ndl.length; j++) if (hay[i + j] !== ndl[j]) { if (skip[hay[i]] > i) return -1; continue outer; }
             \\    return i;

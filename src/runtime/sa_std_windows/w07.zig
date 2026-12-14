@@ -18,19 +18,30 @@ const utf8ScalarAt = @import("w02.zig").utf8ScalarAt;
 // Horspool skip-table cache (Muse 52861): building the [256]usize
 // table per call cost ~0.92us even on an immediate hit (2KB stack
 // splat), dominating dense-hit scans (625k needle Index calls in
-// sagrep high). Cache the last needle's table per thread; needle
-// bytes are copied and compared, so a reused pointer carrying
-// different content cannot false-hit. Needles over 64 bytes keep
-// the local-table path below.
+// sagrep high). Cache needle tables per thread; needle bytes are
+// copied and compared, so a reused pointer carrying different
+// content cannot false-hit (identity keying measured ~0 in
+// 53398: content compare is below noise in the needle-length
+// sweep, so the compare stays). Two MRU slots per kind (53398):
+// alternating two needles rebuilt the single-entry table every
+// call (~27ns/call); the second slot absorbs the alternation.
+// Cache cap is 255, the u8 skip-table limit (53398): needles of
+// 65..255 bytes previously paid the local-table path
+// (~108ns/call). Longer needles keep the local-table path below.
 const SkipCache = struct {
-    ndl: [64]u8 = undefined,
-    len: usize = 0,
     skip: [256]u8 = undefined,
+    len: usize = 0,
+    ndl: [255]u8 = undefined,
 };
 
-threadlocal var index_skip_cache: SkipCache = .{};
-threadlocal var fold_skip_cache: SkipCache = .{};
-threadlocal var last_skip_cache: SkipCache = .{};
+const SkipCaches = struct {
+    slots: [2]SkipCache = .{ .{}, .{} },
+    mru: usize = 0,
+};
+
+threadlocal var index_skip_caches: SkipCaches = .{};
+threadlocal var fold_skip_caches: SkipCaches = .{};
+threadlocal var last_skip_caches: SkipCaches = .{};
 
 // Hot-path counters (Muse 52999/53006): prove the scan hot path
 // takes the fast implementation (Horspool + skip cache / len-1
@@ -122,6 +133,29 @@ pub export fn sa_string_last_byte(hay_ptr: ?[*]const u8, hay_len: u64, from: u64
     return @as(i32, @intCast(hit));
 }
 
+inline fn skipCacheLookup(caches: *SkipCaches, ndl: []const u8) ?*SkipCache {
+    if (skipCacheHit(&caches.slots[caches.mru], ndl)) {
+        return &caches.slots[caches.mru];
+    }
+    const other = 1 - caches.mru;
+    if (skipCacheHit(&caches.slots[other], ndl)) {
+        caches.mru = other;
+        return &caches.slots[other];
+    }
+    return null;
+}
+
+inline fn skipCacheVictim(caches: *SkipCaches) *SkipCache {
+    // First needle lands in slot 0 (mru start), matching the
+    // single-entry layout for the common one-needle workload.
+    if (caches.slots[caches.mru].len == 0) {
+        return &caches.slots[caches.mru];
+    }
+    const other = 1 - caches.mru;
+    caches.mru = other;
+    return &caches.slots[other];
+}
+
 pub export fn sa_string_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?[*]const u8, ndl_len: u64, from: u64) i32 {
     index_stats[0] += 1;
     const hay = constBytes(hay_ptr, hay_len) catch return -1;
@@ -137,18 +171,18 @@ pub export fn sa_string_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?
     // Boyer-Moore-Horspool: skip table keyed on the hay byte aligned
     // with the needle's last byte. Unlike std.mem.findPos this runs
     // for short needles too (sagrep needles are often <= 4 bytes).
-    if (ndl.len <= 64) {
-        const cache = &index_skip_cache;
-        if (skipCacheHit(cache, ndl)) {
+    if (ndl.len <= 255) {
+        if (skipCacheLookup(&index_skip_caches, ndl)) |cache| {
             index_stats[1] += 1;
-        } else {
-            index_stats[2] += 1;
-            cache.skip = @splat(@as(u8, @intCast(ndl.len)));
-            for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
-                cache.skip[byte] = @as(u8, @intCast(ndl.len - 1 - j));
-            }
-            skipCacheStore(cache, ndl);
+            return horspoolIndex(hay, ndl, start, &cache.skip);
         }
+        index_stats[2] += 1;
+        const cache = skipCacheVictim(&index_skip_caches);
+        cache.skip = @splat(@as(u8, @intCast(ndl.len)));
+        for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
+            cache.skip[byte] = @as(u8, @intCast(ndl.len - 1 - j));
+        }
+        skipCacheStore(cache, ndl);
         return horspoolIndex(hay, ndl, start, &cache.skip);
     }
     var skip: [256]usize = @splat(ndl.len);
@@ -183,18 +217,18 @@ pub export fn sa_string_index_of_fold(hay_ptr: ?[*]const u8, hay_len: u64, ndl_p
         }
         return -1;
     }
-    if (ndl.len <= 64) {
-        const cache = &fold_skip_cache;
-        if (skipCacheHit(cache, ndl)) {
+    if (ndl.len <= 255) {
+        if (skipCacheLookup(&fold_skip_caches, ndl)) |cache| {
             index_stats[1] += 1;
-        } else {
-            index_stats[2] += 1;
-            cache.skip = @splat(@as(u8, @intCast(ndl.len)));
-            for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
-                cache.skip[foldAscii(byte)] = @as(u8, @intCast(ndl.len - 1 - j));
-            }
-            skipCacheStore(cache, ndl);
+            return horspoolIndexFold(hay, ndl, start, &cache.skip);
         }
+        index_stats[2] += 1;
+        const cache = skipCacheVictim(&fold_skip_caches);
+        cache.skip = @splat(@as(u8, @intCast(ndl.len)));
+        for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
+            cache.skip[foldAscii(byte)] = @as(u8, @intCast(ndl.len - 1 - j));
+        }
+        skipCacheStore(cache, ndl);
         return horspoolIndexFold(hay, ndl, start, &cache.skip);
     }
     var skip: [256]usize = @splat(ndl.len);
@@ -221,19 +255,19 @@ pub export fn sa_string_last_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_p
     }
     // Reverse Boyer-Moore-Horspool: skip table keyed on the hay byte
     // aligned with the needle's first byte.
-    if (ndl.len <= 64) {
-        const cache = &last_skip_cache;
-        if (skipCacheHit(cache, ndl)) {
+    if (ndl.len <= 255) {
+        if (skipCacheLookup(&last_skip_caches, ndl)) |cache| {
             index_stats[1] += 1;
-        } else {
-            index_stats[2] += 1;
-            cache.skip = @splat(@as(u8, @intCast(ndl.len)));
-            var j: usize = ndl.len - 1;
-            while (j > 0) : (j -= 1) {
-                cache.skip[ndl[j]] = @as(u8, @intCast(j));
-            }
-            skipCacheStore(cache, ndl);
+            return horspoolLastIndex(hay, ndl, start, &cache.skip);
         }
+        index_stats[2] += 1;
+        const cache = skipCacheVictim(&last_skip_caches);
+        cache.skip = @splat(@as(u8, @intCast(ndl.len)));
+        var j: usize = ndl.len - 1;
+        while (j > 0) : (j -= 1) {
+            cache.skip[ndl[j]] = @as(u8, @intCast(j));
+        }
+        skipCacheStore(cache, ndl);
         return horspoolLastIndex(hay, ndl, start, &cache.skip);
     }
     var skip: [256]usize = @splat(ndl.len);
