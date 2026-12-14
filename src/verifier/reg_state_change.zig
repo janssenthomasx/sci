@@ -246,6 +246,8 @@ pub const CollectResult = struct {
     function_starts: std.array_list.Managed(usize),
     // Const global ids, built once per verify call (OPTIMIZE-IMPL-1 step 2).
     const_ids: std.AutoHashMap(u32, void),
+    // Attached only to an explicitly sampled test batch after preflight.
+    observed_call: if (builtin.is_test) ?*@import("text_effects.zig").TestValueEdge else void = if (builtin.is_test) null else {},
 };
 
 pub var test_classify_line_count: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};

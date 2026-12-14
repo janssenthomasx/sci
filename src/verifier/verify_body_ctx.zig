@@ -67,6 +67,7 @@ pub const VerifyBodyCtx = struct {
     package_grants: []const pkg_manifest.RequireEntry,
     sax_context: ?SaxValidationContext,
     default_immutable: bool,
+    observed_frame: if (@import("builtin").is_test) ?@import("text_effects.zig").TestValueEdge.Frame else void = if (@import("builtin").is_test) null else {},
 
     pub fn isOrdinaryTextBody(self: *const VerifyBodyCtx) bool {
         const decl = if (self.current_sig) |*d| d else return false;

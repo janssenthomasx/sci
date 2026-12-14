@@ -673,6 +673,9 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             seedConstSymbols(vb.state, vb.flags, &scope, &vb.metadata.const_ids);
         }
         try joins.begin(vb, vb.instructions[inst_idx + 1 ..]);
+        if (@import("builtin").is_test) {
+            vb.observed_frame = if (vb.metadata.observed_call) |batch| text_effects.TestValueEdge.Frame.begin(batch, vb) else null;
+        }
         if (vb.isOrdinaryTextBody()) event.* = if (vb.local_owners.incomplete) .needs else .enter;
 
         try vb.annotated.append(.{
@@ -951,6 +954,9 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             };
         };
         if (joins.exits) |*gate| try gate.committedEndpoint(vb, &vb.instructions[inst_idx], step, snapshot_before, delta.changes);
+        if (@import("builtin").is_test) if (vb.observed_frame) |*frame| {
+            frame.committed(vb.metadata.observed_call.?, vb, &vb.instructions[inst_idx], step, delta.changes, if (operand == .binding) operand.binding.id else null);
+        };
         event.* = try joins.step(vb, &vb.instructions[inst_idx], &item, step, previous_field);
     }
     try vb.annotated.append(.{

@@ -699,6 +699,248 @@ const IntegerBinding = struct {
     }
 };
 
+/// Compile-only experiment for exactly two declarations and two by-value
+/// inputs. One frame per worker body, one write per declaration, no global
+/// sampler. An observed value is never an exit receipt or a call authority.
+pub const TestValueEdge = if (!is_test) void else struct {
+    const Self = @This();
+    const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
+    const Projection = ExitPlan.LocalDeclaration.Projection;
+    const Argument = struct { actual: u32, symbol: u32, ty: sig.PrimType, formal: u32 };
+    const Call = struct {
+        target: u32,
+        args: [2]Argument,
+        created: regs.RegStateChange,
+    };
+    const End = struct {
+        issuer: *const anyopaque,
+        signature: sig.FunctionSig,
+        input: []const isa.Instruction,
+        terminal: *const isa.Instruction,
+        returned: regs.RegStateChange,
+        evidence: union(enum) { caller: Call, leaf: Projection },
+
+        fn matches(self: End, scope: ExitPlan.Scope, out: []const regs.AnnotatedInstruction) bool {
+            if (!ExitPlan.CallProof.matchesScope(&self, scope) or out.len != self.input.len or
+                out[0].delta.changes.len != 0 or self.terminal.kind != .return_) return false;
+            const last = out[out.len - 1];
+            if (last.base.kind != .return_ or last.delta.changes.len != 1 or
+                !std.meta.eql(self.returned, last.delta.changes[0])) return false;
+            switch (self.evidence) {
+                .leaf => |leaf| return out.len == 2 and self.returned.reg == leaf.result_slot,
+                .caller => |call| return out.len == 3 and self.input[1].kind == .call and
+                    out[1].base.kind == .call and out[1].delta.changes.len == 1 and
+                    std.meta.eql(call.created, out[1].delta.changes[0]) and call.created.reg == self.returned.reg,
+            }
+        }
+    };
+
+    // The mapping is observed at the actual argument loop, not inferred
+    // from equal types or a caller/leaf slot number coincidence.
+    fn source(call: Call, leaf: Projection, caller: *const sig.FunctionSig, target: *const sig.FunctionSig) ?u32 {
+        if (target.id == caller.id or call.target != target.id or leaf.declaration != target.id or
+            leaf.formal >= 2 or leaf.copied_at != null or leaf.result_slot != leaf.formal or
+            leaf.symbol != leaf.result_symbol or leaf.ty != target.return_ty or leaf.ty != caller.return_ty or
+            target.params.len != 2 or caller.params.len != 2 or call.args[0].actual == call.args[1].actual) return null;
+        for (call.args, 0..) |arg, i| {
+            if (arg.actual >= 2 or arg.symbol != (IntegerBinding.formalSymbol(caller, arg.actual) orelse return null) or
+                arg.formal != (IntegerBinding.formalSymbol(target, @intCast(i)) orelse return null) or
+                arg.ty != caller.params[arg.actual].ty or arg.ty != target.params[i].ty or IntegerBinding.width(arg.ty) == null)
+                return null;
+        }
+        const picked = call.args[leaf.formal];
+        if (picked.formal != leaf.symbol or picked.ty != leaf.ty) return null;
+        return picked.actual;
+    }
+
+    const Slot = union(enum) {
+        empty,
+        observed: End,
+        duplicate,
+
+        fn put(self: *Slot, end: End) void {
+            self.* = if (self.* == .empty) .{ .observed = end } else .duplicate;
+        }
+
+        fn get(self: *const Slot) ?*const End {
+            return if (self.* == .observed) &self.observed else null;
+        }
+    };
+
+    issuer: *const regs.CollectResult,
+    input: []const isa.Instruction,
+    caller: u32,
+    ends: [2]Slot = @splat(.empty),
+
+    pub fn read(self: *const Self, metadata: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) ?u32 {
+        const starts = metadata.function_starts.items;
+        if (metadata != self.issuer or metadata.exit_plans.len != 0 or !std.meta.eql(self.input, input) or
+            self.caller >= 2 or starts.len != 2 or starts[0] != 0 or starts[1] >= input.len or
+            result.function_sigs.len != 2 or result.annotated.len != input.len) return null;
+        for (&self.ends, starts, 0..) |*entry, start, i| {
+            const limit = if (i == 0) starts[1] else input.len;
+            const decl = &result.function_sigs[i];
+            if (start >= limit or decl.id != i or !(entry.get() orelse return null).matches(.{
+                .issuer = metadata,
+                .input = input[start..limit],
+                .decl = decl,
+            }, result.annotated[start..limit])) return null;
+        }
+        const other = 1 - self.caller;
+        const a = self.ends[self.caller].observed.evidence;
+        const b = self.ends[other].observed.evidence;
+        if (a != .caller or b != .leaf) return null;
+        return source(a.caller, b.leaf, &result.function_sigs[self.caller], &result.function_sigs[other]);
+    }
+
+    pub const Frame = struct {
+        scope: ExitPlan.Scope,
+        initial: [2]IntegerBinding,
+        args: [2]Argument = undefined,
+        seen: usize = 0,
+        target_id: ?u32 = null,
+        call: ?Call = null,
+
+        pub fn begin(batch: *const Self, vb: *const Context) ?Frame {
+            const decl = if (vb.current_sig) |*d| d else return null;
+            if (vb.metadata != batch.issuer or !vb.isOrdinaryTextBody() or !vb.check_exit_leaks or
+                vb.metadata.exit_plans.len != 0 or vb.metadata.sigs.items.len != 2 or decl.id >= 2 or
+                decl.params.len != 2 or decl.is_variadic or decl.ignored or decl.should_panic or
+                decl.return_fallible or decl.return_nominal != null or (decl.return_cap orelse .by_value) != .by_value or
+                IntegerBinding.width(decl.return_ty) == null) return null;
+            const caller = decl.id == batch.caller;
+            const n: usize = if (caller) 3 else 2;
+            const parent = &vb.metadata.sigs.items[decl.id];
+            const rest = vb.instructions[vb.current_function_start..];
+            if (!std.meta.eql(parent.*, decl.*) or rest.len < n or decl.reg_ids.len != n or
+                (!caller and decl.kind != .normal)) return null;
+            const facts = IntegerFacts{};
+            return .{
+                .scope = .{ .issuer = vb.metadata, .decl = parent, .input = rest[0..n] },
+                .initial = .{ facts.source(vb, 0) orelse return null, facts.source(vb, 1) orelse return null },
+            };
+        }
+
+        pub fn argument(self: *Frame, vb: *const Context, target: ?*const sig.FunctionSig, position: usize, actual: u32, dest: ?u32) void {
+            const index = self.seen;
+            self.seen = 3; // any dropped, repeated or reordered observation stays unproved
+            const callee = target orelse return;
+            if (self.scope.input.len != 3 or position != index or index >= 2 or actual >= 2 or dest != 2 or callee.params.len != 2 or
+                callee.id != 1 - self.scope.decl.id or callee != &vb.metadata.sigs.items[callee.id] or
+                !IntegerFacts.typed(vb, 2, .fresh)) return;
+            const facts = IntegerFacts{};
+            const current = facts.source(vb, actual) orelse return;
+            if (!std.meta.eql(current, self.initial[actual]) or current.ty != callee.params[index].ty) return;
+            self.target_id = callee.id;
+            self.args[index] = .{
+                .actual = actual,
+                .symbol = current.symbol,
+                .ty = current.ty,
+                .formal = IntegerBinding.formalSymbol(callee, @intCast(index)) orelse return,
+            };
+            self.seen = index + 1;
+        }
+
+        pub fn committed(self: *Frame, batch: *Self, vb: *const Context, raw: *const isa.Instruction, plan: LocalPlan, changes: []const regs.RegStateChange, returned: ?u32) void {
+            const decl = self.scope.decl;
+            const body = self.scope.input;
+            if (changes.len != 1 or self.scope.issuer != @as(*const anyopaque, vb.metadata) or
+                !std.meta.eql(decl.*, vb.current_sig.?)) return;
+            const change = changes[0];
+            if (raw == &body[1] and raw.kind == .call and body.len == 3 and plan == .boundary and
+                plan.boundary == .call and self.seen == 2 and change.reg == 2 and change.before == 0 and
+                change.after == maskOf(.active) and IntegerFacts.typed(vb, 2, .active))
+            {
+                self.call = .{ .args = self.args, .target = self.target_id orelse return, .created = change };
+                return;
+            }
+            if (raw != &body[body.len - 1] or raw.kind != .return_ or !vb.terminated or returned != change.reg or
+                change.before != maskOf(.active) or change.after != maskOf(.consumed) or
+                !IntegerFacts.typed(vb, change.reg, .returned)) return;
+            var end = End{
+                .issuer = vb.metadata,
+                .signature = decl.*,
+                .input = body,
+                .terminal = raw,
+                .returned = change,
+                .evidence = undefined,
+            };
+            if (decl.id == batch.caller) {
+                // Observe only the typed return. Never turn the ordinary
+                // call boundary back into a locally settled projection.
+                if (!vb.local_owners.incomplete or plan != .needs or plan.needs != .normal_exit or change.reg != 2) return;
+                end.evidence = .{ .caller = self.call orelse return };
+            } else {
+                if (plan != .scalar_result or change.reg >= 2) return;
+                const facts = IntegerFacts{ .initial = self.initial[0], .remaining = self.initial[1..] };
+                const named = self.initial[change.reg].symbol;
+                const result = plan.scalar_result;
+                if (!facts.localExit(vb, result, null, named)) return;
+                end.evidence = .{ .leaf = Projection.freeze(self.scope, &vb.local_owners, &facts, named, result, null) orelse return };
+            }
+            batch.ends[decl.id].put(end);
+        }
+    };
+};
+
+test "text dispatch: candidate value edge requires both ordered arguments and the actual leaf" {
+    const expect = std.testing.expect;
+    const params = [_]sig.ParamSpec{
+        .{ .name = "base", .ty = .i32, .cap = .by_value },
+        .{ .name = "fee", .ty = .i32, .cap = .by_value },
+    };
+    const a = [_]u32{ 7, 8 };
+    const b = [_]u32{ 9, 10 };
+    const caller = sig.FunctionSig{ .id = 0, .name = "bill", .kind = .exported, .params = &params, .reg_ids = &a, .param_ids = &a, .return_ty = .i32, .return_cap = null, .entry_inst_idx = 0, .is_ffi_wrapper = false };
+    var target = caller;
+    target.id = 1;
+    target.kind = .normal;
+    target.reg_ids = &b;
+    target.param_ids = &b;
+    const leaf = ExitPlan.LocalDeclaration.Projection{ .declaration = 1, .formal = 0, .symbol = 9, .result_slot = 0, .result_symbol = 9, .ty = .i32, .copied_at = null };
+    var call = TestValueEdge.Call{ .target = 1, .created = .{ .reg = 2, .before = 0, .after = maskOf(.active) }, .args = .{
+        .{ .actual = 1, .symbol = 8, .ty = .i32, .formal = 9 },
+        .{ .actual = 0, .symbol = 7, .ty = .i32, .formal = 10 },
+    } };
+    try expect(TestValueEdge.source(call, leaf, &caller, &target) == 1);
+    std.mem.swap(TestValueEdge.Argument, &call.args[0], &call.args[1]);
+    try expect(TestValueEdge.source(call, leaf, &caller, &target) == null);
+    std.mem.swap(TestValueEdge.Argument, &call.args[0], &call.args[1]);
+    call.args[1].ty = .u32;
+    try expect(TestValueEdge.source(call, leaf, &caller, &target) == null);
+
+    const issuers = [_]u8{ 0, 0 };
+    const body = [_]isa.Instruction{
+        isa.makeInstruction(.func_decl, 1, 1, null, ""),
+        isa.makeInstruction(.return_, 2, 2, null, ""),
+    };
+    var delta = [_]regs.RegStateChange{.{ .reg = 0, .before = maskOf(.active), .after = maskOf(.consumed) }};
+    const out = [_]regs.AnnotatedInstruction{
+        .{ .base = body[0], .delta = regs.emptyRegStateDelta(), .gas_step_cost = 0 },
+        .{ .base = body[1], .delta = .{ .changes = &delta }, .gas_step_cost = 1 },
+    };
+    const actual = TestValueEdge.End{
+        .issuer = &issuers[0],
+        .signature = target,
+        .input = &body,
+        .terminal = &body[1],
+        .returned = delta[0],
+        .evidence = .{ .leaf = leaf },
+    };
+    var scope = ExitPlan.Scope{ .issuer = actual.issuer, .decl = &target, .input = &body };
+    var slot: TestValueEdge.Slot = .empty;
+    try expect(slot.get() == null);
+    slot.put(actual);
+    try expect(slot.get().?.matches(scope, &out));
+    scope.issuer = &issuers[1];
+    try expect(!slot.get().?.matches(scope, &out));
+    scope.issuer = actual.issuer;
+    delta[0].reg = 1;
+    try expect(!slot.get().?.matches(scope, &out));
+    slot.put(actual);
+    try expect(slot.get() == null);
+}
+
 const AccessPhase = enum { before, after };
 
 /// Only exact, normalized i64 operands. The declaration of the consumer

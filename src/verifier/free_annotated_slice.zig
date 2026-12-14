@@ -684,6 +684,7 @@ fn verifyPlanned(
     if (builtin.is_test) for (samples) |*sample| {
         sample.expected = null;
         sample.projection = null;
+        sample.observed_input = null;
     };
     if (!options.check_exit_leaks or options.sax_context != null or
         options.predecoded_symbol_names.len != 0 or options.predecoded_function_sigs.len != 0)
@@ -781,6 +782,20 @@ fn verifyCore(
         try pass.compatibility(&receivers);
         if (receivers.entries.count() != 0) metadata.checked_receivers = &receivers;
     }
+    // Never attach a sample during receiver preflight or strict signing.
+    // Only a test may ask for coordinates within this one compatible call.
+    if (comptime builtin.is_test and planned) {
+        if (selection == .compatibility and samples.len == 1 and
+            samples[0].observe_call and samples[0].offset == 1 and samples[0].declaration < 2 and
+            const_decls.len == 0 and metadata.sigs.items.len == 2 and metadata.exit_plans.len == 0)
+        {
+            samples[0].batch = .{ .issuer = &metadata, .input = instructions, .caller = samples[0].declaration };
+            metadata.observed_call = &samples[0].batch.?;
+        }
+    }
+    defer if (comptime builtin.is_test and planned) {
+        for (samples) |*sample| sample.batch = null;
+    };
     const chunks = try buildVerifyChunks(allocator, instructions);
     defer allocator.free(chunks);
     if (options.stage_reporter) |reporter| reporter.report("after_chunks", chunks.len, instructions.len);
@@ -820,6 +835,10 @@ fn verifyCore(
             if (builtin.is_test and planned) for (samples) |*sample| {
                 sample.expected = sample.read(&selection, &admission);
                 sample.projection = sample.readInput(&selection, &admission);
+                if (metadata.observed_call) |batch| {
+                    if (admission == .compatibility)
+                        sample.observed_input = batch.read(&metadata, instructions, &checked);
+                }
             };
             symbols_moved = true;
             finalized = true;
@@ -882,6 +901,9 @@ const DispositionSample = struct {
     offset: usize, // relative to the declaration, including its header
     expected: ?Expected = null,
     projection: ?Projection = null,
+    observe_call: bool = false,
+    batch: ?@import("text_effects.zig").TestValueEdge = null,
+    observed_input: ?u32 = null,
 
     // An independent numeric observation, not a disposition. Borrow the
     // current transferred signature, never the worker's old header.
@@ -1000,6 +1022,41 @@ const DispositionSample = struct {
         }
     }
 };
+
+test "text dispatch: test-only direct numeric calls keep compatibility and observe the selected input" {
+    const a = std.testing.allocator;
+    const expect = std.testing.expect;
+    const leaf =
+        \\@base_price(base: i32, tax: i32) -> i32:
+        \\    return base
+    ;
+    const caller =
+        \\@export invoice(fee: i32, price: i32) -> i32:
+        \\    amount = call @base_price(price, fee)
+        \\    return amount
+    ;
+    for ([_][]const u8{ caller ++ "\n\n" ++ leaf, leaf ++ "\n\n" ++ caller }, 0..) |source, id| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var samples = [_]DispositionSample{
+                .{ .declaration = @intCast(id), .offset = 1, .observe_call = true },
+            };
+            var out = switch (try verifyPlanned(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, &samples)) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try out.admission.require(flat.instructions, &out.checked);
+            try expect(out.admission == .compatibility);
+            var strict = schedule.StrictRequest{};
+            try std.testing.expectError(error.MissingStrictTextPermit, out.admission.requireFor(flat.instructions, &out.checked, &strict));
+            try std.testing.expectEqualStrings("direct_call", strict.missing.?.reason);
+            try expect(samples[0].batch == null and samples[0].expected == null and samples[0].projection == null);
+            try std.testing.expectEqual(@as(?u32, 1), samples[0].observed_input);
+        }
+    }
+}
 
 test "text dispatch: signed leaf samples distinguish the original formal from a copy" {
     const a = std.testing.allocator;

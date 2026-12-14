@@ -167,7 +167,13 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
                             if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
                             read_argument = arg_id;
                         },
-                        .by_value => if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr,
+                        .by_value => {
+                            if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
+                            if (is_test) if (vb.observed_frame) |*frame| {
+                                if (item.kind == .call and !parsed.is_indirect and builtin_spec == null and parsed.args.len == 2)
+                                    frame.argument(vb, sig_match, arg_idx, arg_id, destination);
+                            };
+                        },
                         .raw => if (panicMsgAllowsRawArg(parsed.callee, parsed.args.len, arg_idx)) {
                             if (readCheckAllowRaw(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
                         } else {
