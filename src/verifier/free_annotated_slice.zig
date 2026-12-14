@@ -835,10 +835,16 @@ fn verifyCore(
             if (builtin.is_test and planned) for (samples) |*sample| {
                 sample.expected = sample.read(&selection, &admission);
                 sample.projection = sample.readInput(&selection, &admission);
-                if (admission == .strict and sample.declaration < selection.strict.plans.len and sample.offset == 1) {
-                    if (selection.strict.plans[sample.declaration].plain) |site| {
-                        const signed = site.proof.?.final;
-                        if (signed == .value) sample.signed_input = signed.value.formal;
+                if (admission == .strict and sample.declaration < selection.strict.plans.len and sample.offset != 0) {
+                    if (selection.strict.plans[sample.declaration].plain) |group| {
+                        if (sample.offset <= group.slots.len) {
+                            const slot = &group.slots[sample.offset - 1];
+                            const signed = slot.final;
+                            if (signed == .value) {
+                                sample.signed_input = signed.value.formal;
+                                sample.retained = slot.finished.?.value.use == .retained;
+                            }
+                        }
                     }
                 }
                 if (metadata.observed_call) |batch| {
@@ -917,6 +923,7 @@ const DispositionSample = struct {
     batch: ?@import("text_effects.zig").TestValueEdge = null,
     observed_input: ?u32 = null,
     signed_input: ?u32 = null,
+    retained: ?bool = null,
 
     // An independent numeric observation, not a disposition. Borrow the
     // current transferred signature, never the worker's old header.
@@ -1108,6 +1115,12 @@ test "text dispatch: direct numeric calls bind the actual input without a compat
         \\    amount = call @base_price(price, fee)
         \\    return amount
     ;
+    const ordered =
+        \\@export invoice(fee: i32, price: i32) -> i32:
+        \\    quoted = call @base_price(price, fee)
+        \\    amount = call @base_price(fee, price)
+        \\    return amount
+    ;
     const units =
         \\@export quantity(units: u32) -> u32:
         \\    count = call @shipped(units)
@@ -1162,6 +1175,30 @@ test "text dispatch: direct numeric calls bind the actual input without a compat
             for (actual, 0..) |sample, i| {
                 try expect(sample.observed_input == null);
                 try std.testing.expectEqual(@as(?u32, @intFromBool(i == 0)), sample.signed_input);
+            }
+        }
+    }
+
+    // At the sole terminal the first receipt has been signed, but only
+    // the second result is consumed. Inspect both after graph settlement.
+    for ([_][]const u8{ ordered ++ "\n\n" ++ leaf, copied ++ "\n\n" ++ ordered ++ "\n\n" ++ quote }, 0..) |source, id| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var samples = [_]DispositionSample{
+                .{ .declaration = @intCast(id), .offset = 1 },
+                .{ .declaration = @intCast(id), .offset = 2 },
+            };
+            var out = switch (try verifyPlanned(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, &samples)) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try out.admission.requireStrict(flat.instructions, &out.checked);
+            for (samples, 0..) |sample, i| {
+                try expect(sample.observed_input == null);
+                try std.testing.expectEqual(@as(?u32, @intFromBool(i == 0)), sample.signed_input);
+                try std.testing.expectEqual(@as(?bool, i == 0), sample.retained);
             }
         }
     }

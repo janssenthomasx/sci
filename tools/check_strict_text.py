@@ -97,6 +97,14 @@ INTEGER_CALLS = {
     amount = call @base_price(price, fee)
     return amount
 """, None),
+    "plain-ordered": ("""@export invoice(fee: i32, price: i32) -> i32:
+    quoted = call @base_price(price, fee)
+    amount = call @base_price(fee, price)
+    return amount
+
+@base_price(base: i32, tax: i32) -> i32:
+    return base
+""", None),
     "plain-caller-copy": ("""@export invoice(fee: i32, price: i32) -> i32:
     amount = call @base_price(price, fee)
     billed = amount
