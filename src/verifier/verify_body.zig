@@ -770,9 +770,9 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         null;
     var evidence = text_effects.LocalEvidence{
         .frozen = frozen,
-        // Trial-local names may be rebound on a backedge. Keep the
-        // established induction contract separate from fresh local slots.
-        .strict_owner = if (joins.exits != null and joins.exits.?.plan.loop == null)
+        // Trial-local names may be rebound. Only their enclosing
+        // acquisition and terminal release are stable direct sites.
+        .strict_owner = if (joins.exits != null and joins.exits.?.plan.stableDispositionSite(&vb.instructions[inst_idx]))
             .{
                 .item = &item,
                 .before = snapshot_before,

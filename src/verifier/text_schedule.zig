@@ -282,6 +282,7 @@ pub const Selection = union(enum) {
         calls: effects.ExitPlan.CallProof.Plan,
         dispositions: []effects.ExitPlan.DirectDisposition,
         traces: []effects.ExitPlan.SharedTrace,
+        loops: []effects.ExitPlan.LoopTrace,
     },
 
     pub fn deinit(self: Selection, allocator: std.mem.Allocator) void {
@@ -289,6 +290,7 @@ pub const Selection = union(enum) {
             allocator.free(self.strict.calls.slots);
             allocator.free(self.strict.dispositions);
             allocator.free(self.strict.traces);
+            allocator.free(self.strict.loops);
             allocator.free(self.strict.plans);
         }
     }
@@ -314,7 +316,7 @@ pub const Selection = union(enum) {
         const allocator = metadata.sigs.allocator;
         var plans: []effects.ExitPlan = &.{};
         var moved = false;
-        var has_loop = false;
+        var loop_count: usize = 0;
         var receipts: usize = 0;
         var changes: usize = 0;
         var joins: usize = 0;
@@ -337,7 +339,7 @@ pub const Selection = union(enum) {
             };
             if (i == 0) plans = try allocator.alloc(effects.ExitPlan, decls.len);
             plans[i] = goal;
-            has_loop = has_loop or goal.loop != null;
+            if (goal.loop != null) loop_count += 1;
             receipts += goal.receiptCount();
             if (goal.direct) |direct| changes += direct.count;
             if (goal.joinedExit()) joins += 1;
@@ -345,21 +347,29 @@ pub const Selection = union(enum) {
         if (receipts != 0) if (effects.ExitPlan.linkCallsOrGap(plans)) |i| {
             return origin.outside(.{ .call_link = .{ .ordinal = i, .start = starts[i] } });
         };
-        if (has_loop and starts.len > 1) if (try labelGap(allocator, input)) |gap| return origin.outside(gap);
+        if (loop_count != 0 and starts.len > 1) if (try labelGap(allocator, input)) |gap| return origin.outside(gap);
         const dispositions = try allocator.alloc(effects.ExitPlan.DirectDisposition, changes);
         errdefer allocator.free(dispositions);
         @memset(dispositions, .{});
         const traces = try allocator.alloc(effects.ExitPlan.SharedTrace, joins);
         errdefer allocator.free(traces);
         @memset(traces, .{});
+        const loops = try allocator.alloc(effects.ExitPlan.LoopTrace, loop_count);
+        errdefer allocator.free(loops);
+        @memset(loops, .{});
         var rest = dispositions;
         var next_trace: usize = 0;
+        var next_loop: usize = 0;
         for (plans) |*plan| if (plan.direct) |*direct| {
             direct.slots = rest[0..direct.count];
             rest = rest[direct.count..];
             if (plan.joinedExit()) {
                 plan.shared_trace = &traces[next_trace];
                 next_trace += 1;
+            }
+            if (plan.loop != null) {
+                plan.loop_trace = &loops[next_loop];
+                next_loop += 1;
             }
         };
         // A leaf and every occurrence in each independent caller have
@@ -373,6 +383,7 @@ pub const Selection = union(enum) {
             .calls = calls,
             .dispositions = dispositions,
             .traces = traces,
+            .loops = loops,
         } };
     }
 
@@ -448,6 +459,10 @@ pub const Selection = union(enum) {
                             }
                         }
                         if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
+                        if (j != 0 and !plan.plans[i].stableDispositionSite(item)) {
+                            try plan.plans[i].requireLoopDelta(j, annotation.delta.changes);
+                            continue;
+                        }
                         if (j != 0 and plan.plans[i].separateExits()) {
                             try plan.plans[i].consumeSeparate(&pending, item, annotation);
                             continue;
@@ -463,6 +478,7 @@ pub const Selection = union(enum) {
                     }
                     if (pending.len != 0 or joined.count() != 0) return error.WrongTextDisposition;
                     try plan.plans[i].requireSharedTrace();
+                    try plan.plans[i].requireLoopTrace();
                 }
                 // Only after the complete source and all typed bodies
                 // match. Follow the pre-bound dependencies, not declaration

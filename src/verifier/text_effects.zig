@@ -1126,6 +1126,7 @@ pub const ExitPlan = struct {
     shared_trace: ?*SharedTrace = null,
     fork: ?Fork = null,
     loop: ?Linear = null,
+    loop_trace: ?*LoopTrace = null,
     leaf: ?struct { target: ledger.Formal, requested: bool = false } = null,
     adjacent: ?Adjacent = null,
     scalar_proof: ?*CallProof = null,
@@ -1555,6 +1556,109 @@ pub const ExitPlan = struct {
             const trace = self.shared_trace orelse return error.MissingTextDisposition;
             try trace.require(self);
         } else if (self.shared_trace != null) return error.WrongTextDisposition;
+    }
+
+    // A trial may reacquire its short-lived locals on each iteration.
+    // Only the preheader acquisition and post-loop release participate
+    // in the stable owner's direct disposition chain.
+    pub fn stableDispositionSite(self: *const ExitPlan, raw: *const isa.Instruction) bool {
+        const input = self.scope.input;
+        return self.loop == null or raw == &input[1] or raw == &input[input.len - 2];
+    }
+
+    /// Save value copies only after the exact successor has committed.
+    /// Trial serials are meaningful solely inside this declaration: the
+    /// worker checks the live session before recording either proof.
+    pub const LoopTrace = struct {
+        const Id = @TypeOf(@as(ledger.Trial, undefined).id);
+        const Stamp = union(enum) { ordinary, opened: Id, closed: Id };
+        const Point = struct { event: Event, key: DirectDisposition.Owner, mask: u16, stamp: Stamp };
+        points: [5]?Point = @splat(null),
+        end: ?struct {
+            trial: Id,
+            key: DirectDisposition.Owner,
+            label: u32,
+            release: *const isa.Instruction,
+            terminal: *const isa.Instruction,
+            result: u32,
+        } = null,
+
+        fn observe(self: *LoopTrace, at: usize, event: Event, drop: ExitCoverage.Drop, mask: u16, witness: ExitCoverage.Witness) !void {
+            if (at >= self.points.len or self.points[at] != null or self.end != null)
+                return error.WrongTextSuccessor;
+            const stamp: Stamp = switch (witness) {
+                .ordinary => .ordinary,
+                .opened => |trial| if (trial.session == drop.ref.domain) .{ .opened = trial.id } else return error.WrongTextSuccessor,
+                .closed => |trial| if (trial.hypothesis.session == drop.ref.domain) .{ .closed = trial.hypothesis.id } else return error.WrongTextSuccessor,
+                else => return error.WrongTextSuccessor,
+            };
+            self.points[at] = .{
+                .event = event,
+                .key = DirectDisposition.Owner.capture(drop.ref, drop.root),
+                .mask = mask,
+                .stamp = stamp,
+            };
+        }
+
+        fn finish(self: *LoopTrace, trial: ledger.Trial, row: ExitCoverage.Receipt) !void {
+            const discharge = row.discharge orelse return error.MissingTextDisposition;
+            if (self.end != null or discharge.origin.duties != .single or row.result.source != .binding or
+                trial.session != row.result.domain) return error.WrongTextTerminal;
+            const owner = discharge.origin.duties.single;
+            if (owner.ref.domain != trial.session) return error.WrongTextTerminal;
+            self.end = .{
+                .trial = trial.id,
+                .key = DirectDisposition.Owner.capture(owner.ref, owner.root),
+                .label = discharge.label,
+                .release = discharge.release,
+                .terminal = row.terminal,
+                .result = row.result.source.binding.at,
+            };
+        }
+
+        fn require(self: *const LoopTrace, plan: *const ExitPlan) !void {
+            const shape = plan.loop orelse return error.WrongTextSuccessor;
+            const slots = (plan.direct orelse return error.MissingTextDisposition).slots;
+            const end = self.end orelse return error.MissingTextDisposition;
+            const body = plan.scope.input;
+            if (slots.len != 2 or slots[0].source != &body[1] or slots[1].source != end.release or
+                end.label != shape.done or end.release != &body[body.len - 2] or end.terminal != &body[body.len - 1] or
+                slots[0].len != 1 or slots[1].len != 1 or slots[0].role != .acquire or slots[1].role != .release or
+                !std.meta.eql(slots[0].role.acquire, end.key) or !std.meta.eql(slots[1].role.release, end.key))
+                return error.WrongTextDisposition;
+            const live = slots[0].edits[0].after;
+            if (live != slots[1].edits[0].before) return error.WrongTextDisposition;
+            for (self.points, 0..) |saved, i| {
+                const point = saved orelse return error.MissingTextDisposition;
+                const due = plan.obligation(i) orelse return error.WrongTextSuccessor;
+                const stamp: Stamp = switch (due) {
+                    .restored => |arm| if (arm.label == shape.head) .{ .opened = end.trial } else .ordinary,
+                    .edge => |arm| if (arm.predecessor != null) .{ .closed = end.trial } else .ordinary,
+                    else => return error.WrongTextSuccessor,
+                };
+                if (!std.meta.eql(due, point.event) or !std.meta.eql(stamp, point.stamp) or
+                    !std.meta.eql(end.key, point.key) or live != point.mask) return error.WrongTextSuccessor;
+            }
+        }
+    };
+
+    // The body itself belongs to Incoming.confirmTrial, not to the
+    // enclosing direct chain. Labels and branches must not edit it.
+    pub fn requireLoopDelta(self: *const ExitPlan, offset: usize, changes: []const regs.RegStateChange) !void {
+        const shape = self.loop orelse return error.WrongTextSuccessor;
+        const trace = self.loop_trace orelse return error.MissingTextDisposition;
+        if (offset > shape.header + 1 and offset < shape.branch + 1) return;
+        if (offset == self.scope.input.len - 1) {
+            const end = trace.end orelse return error.MissingTextDisposition;
+            if (!onlyChange(changes, end.result, maskOf(.active), maskOf(.consumed))) return error.WrongTextTerminal;
+        } else if (changes.len != 0) return error.WrongTextDisposition;
+    }
+
+    pub fn requireLoopTrace(self: *const ExitPlan) !void {
+        if (self.loop != null) {
+            const trace = self.loop_trace orelse return error.MissingTextDisposition;
+            try trace.require(self);
+        } else if (self.loop_trace != null) return error.WrongTextDisposition;
     }
 
     // Index into this declaration's immutable input, including its header.
@@ -2523,7 +2627,7 @@ pub const ExitPlan = struct {
 
         if (last.kind == .jmp) {
             const loop = loopDomain(metadata, decl, input[1..]) orelse return outside(.loop_invariant, entry.len);
-            return .{ .selected = .{ .scope = scope, .loop = loop } };
+            return .{ .selected = .{ .scope = scope, .loop = loop, .direct = .{ .count = 2 } } };
         }
 
         // Normalize successor order independently of lexical block order.
@@ -3211,6 +3315,12 @@ pub const ExitCoverage = struct {
         } else if (proof) |closed| .{ .closed = closed } else .ordinary;
         const live = self.origin(vb, alternatives);
         if (!self.advance(scope, event, live, witness)) return error.WrongTextSuccessor;
+        if (self.plan.loop_trace) |trace| {
+            const checked = live orelse return error.WrongTextSuccessor;
+            if (checked.duties != .single) return error.WrongTextSuccessor;
+            const drop = checked.duties.single;
+            try trace.observe(self.cursor - 1, event, drop, vb.state[drop.ref.place], witness);
+        }
         if (self.plan.shared_trace) |trace| {
             const checked = live orelse return error.WrongTextSuccessor;
             if (self.plan.alternativeJoin() != null) switch (checked.duties) {
@@ -3372,6 +3482,7 @@ pub const ExitCoverage = struct {
         } else if (!integers.localExit(vb, result, self.number, self.plan.named_result)) return error.MissingLocalDischarge;
         const row = Receipt{ .discharge = drop, .terminal = raw, .result = result };
         if (!self.record(scope, row)) return error.WrongTextTerminal;
+        if (self.plan.loop_trace) |trace| try trace.finish(self.hypothesis orelse return error.MissingTextDisposition, row);
         if (self.plan.separateExits()) {
             const slots = (self.plan.direct orelse return error.MissingTextDisposition).slots;
             if (self.recorded < 2 or self.recorded > slots.len) return error.MissingTextDisposition;
@@ -6225,6 +6336,67 @@ test "text dispatch: both successor obligations require the header's actual clos
         missing = credit;
         try expect(!missing.record(scope, different) and missing.seal() == null);
         try expect(credit.record(scope, row) and credit.seal() != null);
+
+        // Reconcile only the carried value. The fresh page was discharged
+        // within the trial and must never supply a stable boundary key.
+        const D = ExitPlan.DirectDisposition;
+        const drop = origin.duties.single;
+        const key = D.Owner.capture(drop.ref, drop.root);
+        const masks = maskOf(.active);
+        const spent = maskOf(.consumed);
+        var trace = ExitPlan.LoopTrace{};
+        var tracked = plan;
+        var actions = [_]D{ .{}, .{} };
+        tracked.loop_trace = &trace;
+        tracked.direct = .{ .count = actions.len, .slots = &actions };
+        try actions[0].record(&sites[1], .{ .acquire = key }, &.{.{ .reg = key.at, .before = 0, .after = masks }});
+        try actions[1].record(&sites[8], .{ .release = key }, &.{.{ .reg = key.at, .before = masks, .after = spent }});
+        const expectError = std.testing.expectError;
+        for ([_]T.Witness{ .ordinary, .{ .opened = opened }, .{ .closed = closed }, .{ .closed = closed }, .ordinary }, 0..) |witness, at| {
+            const event = tracked.obligation(at).?;
+            try trace.observe(at, event, drop, masks, witness);
+            try expectError(error.WrongTextSuccessor, trace.observe(at, event, drop, masks, witness));
+        }
+        try expectError(error.MissingTextDisposition, tracked.requireLoopTrace());
+        try trace.finish(opened, credit.receipts[0].?);
+        try expectError(error.WrongTextTerminal, trace.finish(opened, row));
+        try tracked.requireLoopTrace();
+        try tracked.requireLoopDelta(6, &.{});
+        const returned = [_]regs.RegStateChange{.{ .reg = 2, .before = masks, .after = spent }};
+        try tracked.requireLoopDelta(9, &returned);
+        try expectError(error.WrongTextTerminal, tracked.requireLoopDelta(9, &.{}));
+        try expectError(error.WrongTextDisposition, tracked.requireLoopDelta(6, &returned));
+        const exact = trace;
+        for (0..trace.points.len) |at| {
+            trace.points[at] = null;
+            try expectError(error.MissingTextDisposition, tracked.requireLoopTrace());
+            trace = exact;
+            trace.points[at].?.key.root = id;
+            try expectError(error.WrongTextSuccessor, tracked.requireLoopTrace());
+            trace = exact;
+            trace.points[at].?.key.generation = page.generation;
+            try expectError(error.WrongTextSuccessor, tracked.requireLoopTrace());
+            trace = exact;
+            trace.points[at].?.mask = spent;
+            try expectError(error.WrongTextSuccessor, tracked.requireLoopTrace());
+            trace = exact;
+        }
+        for ([_]usize{ 2, 3 }) |at| {
+            trace.points[at].?.stamp = .{ .opened = opened.id };
+            try expectError(error.WrongTextSuccessor, tracked.requireLoopTrace());
+            trace = exact;
+            trace.points[at].?.stamp = .{ .closed = @fromBackingInt(0) };
+            try expectError(error.WrongTextSuccessor, tracked.requireLoopTrace());
+            trace = exact;
+            trace.points[at] = trace.points[5 - at];
+            try expectError(error.WrongTextSuccessor, tracked.requireLoopTrace());
+            trace = exact;
+        }
+        trace.end.?.release = &sites[5];
+        try expectError(error.WrongTextDisposition, tracked.requireLoopTrace());
+        trace = exact;
+        actions[1].role.release.root = id;
+        try expectError(error.WrongTextDisposition, tracked.requireLoopTrace());
     }
 }
 
