@@ -95,3 +95,24 @@ python3 tools/check_strict_text.py --sa "$SA_OFF" --baseline "$PARENT_OFF" --wor
 - 先前仅直线分区在这里单独检查声明增量。现在全直线和含分支的严格模块都核对以上条件；[最终附加值核对](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/text_schedule.zig#L607-L616)仍限全直线。含双出口的严格混合模块仍为 `other_plans`，必须有每条路径的原证明。兼容输入没有新增凭证。
 
 **仅编译和纯状态。** 沿用第 4 节工具链重建两版，LLVM 开、关各 3/3；本版 Debug 和 ReleaseSafe 定向单测各 61/61，含[位置与增量的抽象对照](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/text_schedule.zig#L1134-L1149)。显式运行 `tools/check_strict_text.py` 对比直接前版，LLVM 开 24/24，关时仅 check 4/4。另以直线程序做 64 次 check、32 次 obj 构建，48 对文件逐字相同；沿用第 5 节的 [混合双出口正控](https://github.com/layola13/sci/blob/eb6c43ecd86ad15059c425b0e4775bb4caafeac1/src/verifier/text_schedule.zig#L1397-L1439) 做普通 obj、static 各两种配置，54 对文件逐字相同。文件对不等于程序数；这些结果不证明交付后实际消费、清理策略、运行时行为或平台 CI。
+
+## 7. 一次复跑本机准入矩阵（第二阶段，非运行时验收）
+
+编译器基线 [fd2f1f1d](https://github.com/layola13/sci/commit/fd2f1f1dc02d667d05060727492b9a3f721d08e2)，树 `466a3b5e6a0723e1ba55ede51109baef5039e4a6`。本节只增补[随仓验收脚本](../tools/check_strict_text.py)与说明，编译器源码不变。按第 4 节准备同一工具链的可信编译器及空闲工作目录，显式运行：
+
+```sh
+python3 tools/check_strict_text.py --stage2 --sa "$SA_ON" --baseline "$PARENT_ON" --work-dir "$WORK"
+python3 tools/check_strict_text.py --stage2 --sa "$SA_OFF" --baseline "$PARENT_OFF" --work-dir "$WORK" --check-only
+```
+
+|编译入口|已签正控（复用普通[直线和分支](https://github.com/layola13/sci/blob/fd2f1f1dc02d667d05060727492b9a3f721d08e2/src/verifier/text_schedule.zig#L1280-L1444)、[单回边、相邻问号和直接调用](https://github.com/layola13/sci/blob/fd2f1f1dc02d667d05060727492b9a3f721d08e2/src/verifier/text_schedule.zig#L1564-L1672)）|新增 jobs=1/2 配对数|
+|---|---|---:|
+|`check`|direct（同模块直接借用和定宽存取）、move（局部所有者移动）、mixed（标量与独立双出口）、loop（单回边）、transfer（内部接手释放）、read（内部只读）、question（标量叶与相邻 `?`）|7|
+|`build-obj`|同上七组|7|
+|`build-exe`、静态 `build-lib`、增量 obj/exe|每入口一组 mixed；exe 含普通 main，静态库按实际导出生成合同|4|
+
+原冒烟矩阵保留默认/严格、严格拒绝与输出目录不变检查。原生冒烟的 jobs=2 同时启用 ReleaseFast，**不**拿它与 jobs=1 比字节。新矩阵每对用相同路径、相同源码、相同优化、独立新建的项目目录，先比较每边严格首编、默认、严格复编、前版默认，再比较两边。check 核对严格标记、verdict 冷暖及 token/指令数；构建核对完整输出文件相对名与 SHA-256，不比较缓存目录或宣称构建命中。任一处不符即停止。
+
+本机显式回归：LLVM 开 18 对、合计 60 组（原 24 + 36），关时仅 check 7 对、合计 18 组（原 4 + 14）。一组是一份源码、一个入口和一档 jobs 的多次调用，不是缺陷数、程序数或 CI 状态。未执行产物，未触发运行时失败。
+
+**清理处置核对的先后顺序（尚未完成）：** 先区分同根实际释放、仅结束视图和交接给另一持有者，在汇合或调用处保留各路径的真实处置；再看第 5 节所列领取后至首次发射的实际视图能否逐单元对应。该边界现在没有统一消费凭据，不能由产物相等代证。之后才可另核对后端实际记录和退出次序。本文不为第 3 节七类、其它入口、运行时或平台 CI 补签。

@@ -4,6 +4,7 @@
     python3 tools/check_strict_text.py --sa ./zig-out/bin/sa
     # Optionally add --baseline /path/to/prior/sa (same toolchain and flags),
     # or --check-only to exercise check without an LLVM backend.
+    # Add --stage2 for the signed-body matrix with matched --jobs 1 and 2.
 
 Run from a writable work disk with the usual host linker and SA stdlib.
 Each case has its own project and flatten cache. Only the supplied compilers
@@ -42,6 +43,106 @@ ENTRY = """
 PRODUCTS = {"build-obj": "orders.o", "build-exe": "orders", "build-lib": "liborders.a"}
 
 
+# Ordinary positive controls from src/verifier/text_schedule.zig. The CLI
+# proves admission, not which internal edge fired or what a target would do.
+FORK = """@export service_fee(priority: u8) -> u16:
+    parcel = alloc 8
+    br priority -> L_EXPRESS, L_BASIC
+"""
+BASIC = """L_BASIC:
+    !parcel
+    return 3
+"""
+EXPRESS = """L_EXPRESS:
+    !parcel
+    return 7
+"""
+MIXED = BODIES["signed"] + "\n" + FORK + BASIC + EXPRESS
+STAGE2 = {
+    "direct": """@export route_by_basic(weight: u64) -> u64:
+    parcel = alloc 8
+    ticket = &parcel
+    !ticket
+    !parcel
+    return weight
+
+@export route_by_copy(weight: u64) -> u64:
+    copy = weight
+    parcel = alloc 8
+    store parcel+0, copy as u64
+    quote = load parcel+0 as u64
+    total = quote
+    !parcel
+    return total
+""",
+    "move": """@export pack() -> u32:
+    carton = alloc 8
+    parcel = carton
+    !parcel
+    return 3
+
+@export weigh(weight: u64) -> u64:
+    grams = weight
+    small = alloc 8
+    large = alloc 8
+    envelope = small
+    package = large
+    !package
+    !envelope
+    return grams
+""",
+    "mixed": MIXED,
+    "loop": BODIES["signed"] + """
+@export route_by_rounds(again: u8, next_flag: u8, weight: u64) -> u64:
+    parcel = alloc 8
+    jmp L_ROUND
+L_ROUND:
+    ticket = &parcel
+    !ticket
+    page = alloc 8
+    !page
+    again = next_flag
+    next_flag = 0
+    br again -> L_ROUND, L_DONE
+L_DONE:
+    !parcel
+    return weight
+""",
+    "transfer": """@credit(^voucher: ptr) -> u32:
+    !voucher
+    return 3
+
+@export deposit() -> u32:
+    parcel = alloc 8
+    balance = call @credit(^parcel)
+    return balance
+""",
+    "read": """@inspect_fee(&tag: ptr) -> u64:
+    fee = load tag+0 as u64
+    return fee
+
+@export price_fee(value: u64) -> u64:
+    parcel = alloc 8
+    store parcel+0, value as u64
+    quoted = call @inspect_fee(&parcel)
+    !parcel
+    return quoted
+""",
+    "question": """@subtotal(cents: u64) -> u64!:
+    return cents
+
+@export route_by_due(cents: u64) -> u64!:
+    parcel = alloc 8
+    !parcel
+    price = call @subtotal(cents)
+    amount = ?price
+    stamp = alloc 8
+    !stamp
+    return amount
+""",
+}
+
+
 def require(ok, detail):
     if not ok:
         raise RuntimeError(detail)
@@ -60,14 +161,16 @@ def outputs(folder, *, metadata=False):
     return result
 
 
-def exercise(folder, args, verb, case, jobs, incremental):
+def exercise(folder, args, verb, case, jobs, incremental, *, paired_source=None):
     folder.mkdir()
     (folder / "scratch").mkdir()
     out = folder / "out"
     out.mkdir()
     native = verb != "check"
     permitted = case == "signed"
-    source = CHARGE + BODIES[case] + (ENTRY if verb == "build-exe" else "")
+    source = paired_source
+    if source is None:
+        source = CHARGE + BODIES[case] + (ENTRY if verb == "build-exe" else "")
     (folder / "orders.sa").write_text(source, encoding="utf-8")
     flags = [verb, "orders.sa", "--json", "--jobs", str(jobs)]
     if verb == "build-lib":
@@ -76,14 +179,16 @@ def exercise(folder, args, verb, case, jobs, incremental):
         flags += ["--kind", "static", "--contract", "orders.sai"]
     if native:
         flags += ["-o", "out/" + PRODUCTS[verb]]
-        if jobs == 2:
+        # Keep the original smoke test's two optimization levels. Matched
+        # job-count comparisons must change only the job count.
+        if jobs == 2 and paired_source is None:
             flags.append("--release-fast")
         if incremental:
             flags.append("--incremental")
     env = dict(os.environ, TMPDIR=str(folder / "scratch"), SA_STD_FLATTEN_CACHE_DIR=str(folder / "flat"))
 
     def run(compiler, step, strict, *, verdict_hit=None):
-        context = f"{folder.name} / {step}"
+        context = f"{folder.name} / jobs={jobs} / {step}"
         refuse = strict and not permitted
         before = outputs(out, metadata=True) if refuse else None
         cmd = [compiler, *flags] + (["--strict-text"] if strict else [])
@@ -142,8 +247,34 @@ def exercise(folder, args, verb, case, jobs, incremental):
     if args.baseline:
         baseline = run(args.baseline, "baseline default", False)
         require(default == baseline, f"{folder.name}: default changed relative to baseline")
-    print(f"ok {folder.name}: default accepted, strict cold/warm " +
+    print(f"ok {folder.name}: jobs={jobs}, default accepted, strict cold/warm " +
           ("matched" if permitted else "refused (result_binding)"), flush=True)
+    return default
+
+
+def acceptance(root, args, modes):
+    pairs = 0
+    for verb, incremental in modes:
+        if verb == "build-exe":
+            cases = {"mixed": FORK + EXPRESS + BASIC + ENTRY}
+        elif incremental or verb == "build-lib":
+            cases = {"mixed": MIXED}
+        else:
+            cases = STAGE2
+        for label, source in cases.items():
+            name = f"stage2-{verb}-{label}" + ("-incremental" if incremental else "")
+            folder = root / name
+            # Same absolute source/output paths for both runs; moving the
+            # complete project aside gives each a fresh local cache.
+            first = exercise(folder, args, verb, "signed", 1, incremental, paired_source=source)
+            folder.rename(root / (name + "-j1"))
+            second = exercise(folder, args, verb, "signed", 2, incremental, paired_source=source)
+            require(first == second, f"{name}: jobs=1/2 mismatch")
+            detail = "check metrics" if verb == "check" else f"{len(first)} output files"
+            print(f"paired {name}: {detail} matched", flush=True)
+            pairs += 1
+    print(f"stage2: {pairs} matched job pairs; compiler results only")
+    return pairs * 2
 
 
 def main():
@@ -152,6 +283,8 @@ def main():
     cli.add_argument("--baseline", type=Path, help="optional trusted same-toolchain reference compiler")
     cli.add_argument("--work-dir", type=Path, default=Path.cwd())
     cli.add_argument("--check-only", action="store_true")
+    cli.add_argument("--stage2", action="store_true",
+                     help="also compare signed modules at identical optimization across jobs=1/2")
     args = cli.parse_args()
     args.sa = args.sa.resolve(strict=True)
     if args.baseline:
@@ -166,7 +299,10 @@ def main():
                 for case in BODIES:
                     name = f"{verb}-j{jobs}-{case}" + ("-incremental" if incremental else "")
                     exercise(Path(temp) / name, args, verb, case, jobs, incremental)
-    print(f"passed {len(modes) * 2 * len(BODIES)} groups; no generated target executed")
+        groups = len(modes) * 2 * len(BODIES)
+        if args.stage2:
+            groups += acceptance(Path(temp), args, modes)
+    print(f"passed {groups} groups; no generated target executed")
 
 
 if __name__ == "__main__":
