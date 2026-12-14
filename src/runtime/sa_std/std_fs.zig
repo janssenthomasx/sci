@@ -60,13 +60,68 @@ pub export fn sa_std_fs_open_write(path_ptr: ?[*]const u8, path_len: u64, trunca
 
 pub export fn sa_std_fs_remove(path_ptr: ?[*]const u8, path_len: u64) i32 {
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    sio.cwd().deleteFile(path) catch |err| return finishErr(err);
+    removePath(path, .file) catch |err| return finishErr(err);
     return finish(SA_STD_OK);
+}
+
+pub const RemoveKind = enum { file, empty_dir, recursive };
+
+pub fn removePath(path: []const u8, kind: RemoveKind) !void {
+    const ctx = try fsPathContext(path, true);
+    switch (ctx.policy.fs.mode) {
+        .allow, .audit => switch (kind) {
+            .file => try sio.cwd().deleteFile(path),
+            .empty_dir => try sio.cwd().deleteDir(path),
+            .recursive => try sio.cwd().deleteTree(path),
+        },
+        else => {
+            // A cwd-based tree walker is not a directory capability. Refuse
+            // to broaden scoped grants until a descriptor-based walker exists.
+            if (kind == .recursive) return error.PolicyDenied;
+            try @import("fs_read_scope.zig").unlinkEntry(std.heap.page_allocator, ctx, path, kind == .empty_dir);
+        },
+    }
+}
+
+fn fsPathContext(path: []const u8, write: bool) !*@import("../sa_policy.zig").PolicyContext {
+    const p = @import("../sa_policy.zig");
+    if (comptime @import("builtin").cpu.arch.isWasm()) @import("policy.zig").policyBootstrap();
+    const ctx = p.active_context orelse return error.PolicyDenied;
+    const now: i64 = @intCast(std.Io.Clock.awake.now(sio.io()).toNanoseconds());
+    if (!p.gateInContext(ctx, std.heap.page_allocator, .{ .fs = .{ .path = path, .write = write } }, now))
+        return error.PolicyDenied;
+    return ctx;
+}
+
+pub fn readWholeFile(path: []const u8, cap: usize) ![]u8 {
+    const ctx = try fsPathContext(path, false);
+    // smp, not page: per-file buffers must not mmap a page each;
+    // callers record this allocator in the buffer resource.
+    const a = std.heap.smp_allocator;
+    switch (ctx.policy.fs.mode) {
+        .allow, .audit => {
+            const file = try sio.cwd().openFile(path, .{ .mode = .read_only });
+            defer file.close();
+            return file.readToEndAlloc(a, cap);
+        },
+        else => return @import("fs_read_scope.zig").readBoundBytes(a, ctx, path, cap),
+    }
+}
+
+// Returns metadata only for the authorized object. Global fs.allow/audit
+// deliberately remains an unconfined host grant, with its usual semantics.
+fn metadataSize(path: []const u8) !u64 {
+    const ctx = try fsPathContext(path, false);
+    const a = std.heap.page_allocator;
+    return switch (ctx.policy.fs.mode) {
+        .allow, .audit => (try sio.cwd().statFile(path)).size,
+        else => @import("fs_read_scope.zig").boundSize(a, ctx, path),
+    };
 }
 
 pub export fn sa_std_fs_exists(path_ptr: ?[*]const u8, path_len: u64) i32 {
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    sio.cwd().access(path, .{}) catch |err| return finishErr(err);
+    _ = metadataSize(path) catch |err| return finishErr(err);
     return finish(SA_STD_OK);
 }
 
@@ -74,7 +129,7 @@ pub export fn sa_std_fs_try_exists(path_ptr: ?[*]const u8, path_len: u64, out_ex
     const exists_ptr = out_exists orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
     exists_ptr.* = 0;
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    sio.cwd().access(path, .{}) catch |err| switch (err) {
+    _ = metadataSize(path) catch |err| switch (err) {
         error.FileNotFound => return finish(SA_STD_OK),
         else => return finishErr(err),
     };
@@ -86,8 +141,7 @@ pub export fn sa_std_fs_len(path_ptr: ?[*]const u8, path_len: u64, out_len: ?*u6
     const len_ptr = out_len orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
     len_ptr.* = 0;
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
-    const stat = sio.cwd().statFile(path) catch |err| return finishErr(err);
-    len_ptr.* = stat.size;
+    len_ptr.* = metadataSize(path) catch |err| return finishErr(err);
     return finish(SA_STD_OK);
 }
 
@@ -95,6 +149,11 @@ pub export fn sa_std_fs_open_options(path_ptr: ?[*]const u8, path_len: u64, flag
     const handle_ptr = out_handle orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
     handle_ptr.* = 0;
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
+    // Flags 2/4/8/16 (write/create/truncate/append) mutate the file;
+    // a read-only open (flags == 1) is a read. Same central gate as
+    // sa_std_fs_open_read / sa_std_fs_open_write.
+    const wants_write = (flags & (2 | 4 | 8 | 16)) != 0;
+    if (!policyAllows(.{ .fs = .{ .path = path, .write = wants_write } })) return finish(SA_STD_ERR_PERMISSION_DENIED);
     const file = saFsOpenFile(path, flags, create_mode, custom_flags) catch |err| return finishErr(err);
     const handle = registerResource(.{ .file = file }) catch |err| {
         file.close();
@@ -108,6 +167,7 @@ pub export fn sa_std_fs_open_create_excl(path_ptr: ?[*]const u8, path_len: u64, 
     const handle_ptr = out_handle orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
     handle_ptr.* = 0;
     const path = pathBytes(path_ptr, path_len) catch |err| return finishErr(err);
+    if (!policyAllows(.{ .fs = .{ .path = path, .write = true } })) return finish(SA_STD_ERR_PERMISSION_DENIED);
     const file = saFsOpenFile(path, 1 | 2 | 4, 0o666, 128) catch |err| return finishErr(err);
     const handle = registerResource(.{ .file = file }) catch |err| {
         file.close();
@@ -120,6 +180,7 @@ pub export fn sa_std_fs_open_create_excl(path_ptr: ?[*]const u8, path_len: u64, 
 pub export fn sa_std_fs_file_from_raw_fd(fd: i32, out_handle: ?*u64) i32 {
     const handle_ptr = out_handle orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
     handle_ptr.* = 0;
+    if (!sa_std.sa_policy.allowsUnconfinedHostInterop()) return finish(sa_std.SA_STD_ERR_PERMISSION_DENIED);
     if (fd < 0) return finish(SA_STD_ERR_INVALID_ARGUMENT);
 
     const file = sio.File{ .inner = .{ .handle = @as(std.posix.fd_t, @intCast(fd)), .flags = .{ .nonblocking = false } } };

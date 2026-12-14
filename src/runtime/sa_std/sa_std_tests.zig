@@ -283,6 +283,41 @@ test "policy gate intercepts fs open and process spawn at the std surface" {
     try std.testing.expectEqual(@as(u64, 0), handle);
 }
 
+test "policy gate intercepts fs.zig and std_fs.zig surfaces (restore-52865)" {
+    const allocator = std.testing.allocator;
+    const policy = try sa_policy.parsePolicyJson(allocator, "{}");
+    var ctx = sa_policy.PolicyContext.init(allocator, 43, policy);
+    defer ctx.deinit(allocator);
+    sa_policy.installContext(&ctx);
+    defer sa_policy.clearContext();
+
+    const path = "src/runtime/sa_policy.zig";
+    const denied = SA_STD_ERR_PERMISSION_DENIED;
+    try std.testing.expectEqual(denied, sa_std.sa_fs_file_open(path.ptr, path.len, 1));
+    try std.testing.expectEqual(denied, sa_std.sa_fs_write_file(path.ptr, path.len, "x".ptr, 1));
+    try std.testing.expectEqual(denied, sa_std.sa_fs_read_file(path.ptr, path.len, 1 << 20).status);
+    try std.testing.expectEqual(denied, sa_std.sa_fs_read_to_string(path.ptr, path.len, 1 << 20).status);
+    try std.testing.expectEqual(denied, sa_std.sa_fs_read_file_base64(path.ptr, path.len, 1 << 20).status);
+    try std.testing.expectEqual(denied, sa_std.sa_fs_rename(path.ptr, path.len, path.ptr, path.len));
+    try std.testing.expectEqual(denied, sa_std.sa_fs_mkdir_p(path.ptr, path.len));
+    try std.testing.expectEqual(denied, sa_std.sa_fs_hard_link(path.ptr, path.len, path.ptr, path.len));
+    try std.testing.expectEqual(denied, sa_std.sa_fs_mkfifo(path.ptr, path.len, 0o644));
+    try std.testing.expectEqual(denied, sa_std.sa_fs_chroot(path.ptr, path.len));
+    try std.testing.expectEqual(denied, sa_std.sa_fs_remove_dir(path.ptr, path.len));
+    try std.testing.expectEqual(denied, sa_std.sa_fs_remove_dir_all(path.ptr, path.len));
+    try std.testing.expectEqual(denied, sa_std.sa_fs_remove_path(path.ptr, path.len));
+    var handle: u64 = 0;
+    try std.testing.expectEqual(denied, sa_std.sa_std_fs_open_options(path.ptr, path.len, 1, 0o666, 0, &handle));
+    try std.testing.expectEqual(denied, sa_std.sa_std_fs_open_create_excl(path.ptr, path.len, &handle));
+    try std.testing.expectEqual(denied, sa_std.sa_std_fs_file_from_raw_fd(0, &handle));
+    try std.testing.expectEqual(denied, sa_std.sa_std_fs_remove(path.ptr, path.len));
+    try std.testing.expectEqual(denied, sa_std.sa_std_fs_exists(path.ptr, path.len));
+    var exists: u8 = 0;
+    try std.testing.expectEqual(denied, sa_std.sa_std_fs_try_exists(path.ptr, path.len, &exists));
+    var len: u64 = 0;
+    try std.testing.expectEqual(denied, sa_std.sa_std_fs_len(path.ptr, path.len, &len));
+}
+
 test "num checked arithmetic returns exact results incl. boundaries" {
     // Normal cases.
     try std.testing.expectEqual(@as(i64, 42), sa_num_add_checked(40, 2));
