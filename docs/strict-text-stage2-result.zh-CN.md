@@ -1,5 +1,7 @@
 # RESULT｜普通文本 SA：第二阶段安全门核对
 
+第 1–4 节留存原核对版 `8725c6d3`。第 5 节单列 `5ea766c2` 本机交付前复核与交付后的源码追踪。
+
 **阶段二仍未全面通过。** 这里记录的是一次编译之内，哪些动作有可核对的静态证明，哪些入口实际要求并消费该证明。默认模式继续接受原有合法兼容程序。明确请求 `--strict-text` 后，缺证必须拒绝，不允许尝试兼容模式。没有运行生成物，也没有把局部证据换算为缺陷关闭率。
 
 - 源码：[核对版本](https://github.com/layola13/sci/commit/8725c6d312082d2f4d9e476c10fd71a059ab39ce) `8725c6d312082d2f4d9e476c10fd71a059ab39ce`，树 `10751e69a32b91c13aa50afdb8056f13d6344906`。
@@ -58,3 +60,26 @@ python3 tools/check_strict_text.py --sa "$SA_OFF" --baseline "$PARENT_OFF" --wor
 ```
 
 **不得合并口径：** 本表没有执行生成物，没有验证运行时正确性、后端实际清理/分配失败、宿主权限与运行时原子性。没有为此固定提交作 Linux 或 Windows 平台 CI 通过声明。只要仍有要求中的入口或整类没有实证，就不把阶段二写成全面通过；更不能把它当成后续正式验收。
+
+## 5. 后续核对：通过准入后，谁拿着本轮证据？
+
+本节固定在 [5ea766c2](https://github.com/layola13/sci/commit/5ea766c24f36f4356efc069b023d3048e9dd0911)，树 `aee01f36ea3e83e6b53ac2527223a6a991e1a67b`；直接对照 [881f901b](https://github.com/layola13/sci/commit/881f901bbe14fa7e8f4edb0bf97d51051f93e8d6)。**三条入口共用一个交付前检查点；交付后没有单一的凭证消费点。** 这不是对生成器实际执行了哪些清理的判断。
+
+1. [领取模块](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/cli/compile_core.zig#L53-L101)时，`NativeInput.take` 内的 `NativeModule.borrow` 仍有原输入、声明、注解及 `Admission`。[同批身份](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/verifier/text_schedule.zig#L323-L336)是必要条件。仅当[每个声明都有直线分区](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/verifier/text_schedule.zig#L534-L547)且[合批与依赖完成](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/verifier/text_schedule.zig#L595-L604)，才附加[内容核对](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/verifier/text_schedule.zig#L232-L248)：原指令、签名与槽映射、按序符号名和完整注解（包括逐点增量）。不一致报 `WrongTextHandoff`。摘要只补充同批核对，不能替代任一声明的证明，也不是历史产物的证明。
+2. 已获严格准入的[双出口及混合正控](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/verifier/text_schedule.zig#L1368-L1408)仍需原有逐路径证明，但其**整模块**标为 `other_plans`，不作上面的附加值核对。这不是兼容路线。兼容输入仍领不到严格凭证。
+3. `take` 返回的是 `*const CompileOk`，不含 `Admission`。[实际 VerifyOk](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/verifier/reg_state_change.zig#L26-L69)保留注解、稀疏增量、函数签名和符号表。顶层只读指针不等于所有嵌套切片均为深只读。[编译单元生命周期](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/cli/types.zig#L174-L217)中，exe 在返回前释放原指令数组和包标识；obj/static 的原数组随单元销毁。不能在 exe 发射时再读原数组或重走依赖它的摘要。
+
+|入口|交付后首次发射的实参及去向|
+|---|---|
+|[普通 obj](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/cli/build_exe.zig#L479-L504) / [静态库](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/cli/build_lib.zig#L199-L219)|按值传 `owned.verified`，底层切片仍属同一单元。[emitLlvmcToArtifacts](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/emit_llvm_llvmc/emit_llvmc_internal.zig#L355-L390)独立读取签名、符号和注解。|
+|[普通 exe](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/cli/build_exe.zig#L388-L395)|同一单元的 `owned.verified` 经 [ToFile](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/emit_llvm_llvmc/emit_llvmc_internal.zig#L622-L627) → [emitLlvmc](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/emit_llvm_llvmc/emit_llvmc_internal.zig#L347-L353) → [emitLlvmcInternal](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/emit_llvm_llvmc/emit_llvmc_internal.zig#L45-L88)。不是上行的函数体。|
+|[增量 exe](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/cli/build_exe.zig#L124-L141) / 增量 obj|[按函数](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/cli/build_exe.zig#L805-L852)读取注解和签名，仍传整份 `compiled.verified` 和任务号；`ToObject` 进入 `Internal`。增量 obj 还另发整模块 bitcode。|
+|分片 exe（本次只读源码）|[工作项](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/cli/build_exe.zig#L207-L241)借用[相同 verified 地址](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/cli/build_exe.zig#L258-L264)，解引用后经 `ToObject` 传入分片号，[完成汇合](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/cli/build_exe.zig#L306-L335)后才释放单元。小例指定 jobs=2 不等于触发[模块分片](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/cli/build_exe.zig#L174-L190)。|
+
+**本机复核。** 与第 4 节相同工具链，重建直接前版和本版，LLVM 开/关各 3/3 步。本版定向单测 Debug、ReleaseSafe 各 60/60，含[纯状态错配](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/verifier/text_schedule.zig#L1122-L1170)；显式随仓脚本分别 24/24、4/4。以下两组复用该脚本的 `exercise`，只在本地调用时改用下列正控，不改脚本。jobs=1 用默认优化，jobs=2 加 `--release-fast`；每个配置分别比较严格冷、默认、严格暖、直接前版默认的输出集合与完整文件哈希。文件比较次数不是独立程序数。
+
+- 全直线：[route_by_basic 和 route_by_copy](https://github.com/layola13/sci/blob/5ea766c24f36f4356efc069b023d3048e9dd0911/src/verifier/text_schedule.zig#L798-L817)，exe 另带普通零返回 main。obj/exe/static 共 6 组，66 对文件相同。
+- 直线与分支混合：obj/static 用 `quote + service_fee`（基本分支先），exe 用 `service_fee + main`（加急分支先），均为上面的双出口正控。加测增量 obj/exe，共 10 组，90 对文件相同。
+- 仅计编译器进程墙钟时间：上述两份 obj 输入，`--strict-text --json --jobs 1`，同一目录，每版各预热一次，再交替先后做六对。前版 → 本版中位数（毫秒）：全直线 check 58.30 → 58.28，build-obj 91.24 → 87.51；混合 check 56.34 → 56.25，build-obj 85.31 → 83.63。各项本版更慢分别为 2、3、3、2 对。启动与调度噪声在内，**不能判定提速或零开销**。
+
+**最小后续接口（未实现）。** 在原单元交付时产生仅在本次任务存活的内部借用视图，绑定活的签名、符号与注解、任务和允许的分片范围；让两条发射路径共用同一只读核对，禁止用裸 `VerifyOk` 补发凭证。不得依赖已释放的原文或已销毁的计划。仅在验证器里重复计算摘要不能证明交付后的消费，更不能证明后端释放次序、失败路径或运行时效果。此节无运行或平台 CI 结论。
