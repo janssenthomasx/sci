@@ -20,6 +20,69 @@ pub export fn sa_string_from_char_code(code: i32) u64 {
     return openOwnedBufferAlloc(string_allocator, owned) catch return 0;
 }
 
+// Horspool skip-table cache (Muse 52861): building the [256]usize
+// table per call cost ~0.92us even on an immediate hit (2KB stack
+// splat), dominating dense-hit scans (625k needle Index calls in
+// sagrep high). Cache the last needle's table per thread; needle
+// bytes are copied and compared, so a reused pointer carrying
+// different content cannot false-hit. Needles over 64 bytes keep
+// the local-table path below.
+const SkipCache = struct {
+    ndl: [64]u8 = undefined,
+    len: usize = 0,
+    skip: [256]u8 = undefined,
+};
+
+threadlocal var index_skip_cache: SkipCache = .{};
+threadlocal var fold_skip_cache: SkipCache = .{};
+threadlocal var last_skip_cache: SkipCache = .{};
+
+fn skipCacheHit(cache: *SkipCache, ndl: []const u8) bool {
+    return cache.len == ndl.len and std.mem.eql(u8, cache.ndl[0..ndl.len], ndl);
+}
+
+fn skipCacheStore(cache: *SkipCache, ndl: []const u8) void {
+    @memcpy(cache.ndl[0..ndl.len], ndl);
+    cache.len = ndl.len;
+}
+
+fn horspoolIndex(hay: []const u8, ndl: []const u8, start: usize, skip: anytype) i32 {
+    var i: usize = start;
+    const last = hay.len - ndl.len;
+    while (i <= last) {
+        if (std.mem.eql(u8, hay[i..][0..ndl.len], ndl)) return @as(i32, @intCast(i));
+        i += skip[hay[i + ndl.len - 1]];
+    }
+    return -1;
+}
+
+fn horspoolIndexFold(hay: []const u8, ndl: []const u8, start: usize, skip: anytype) i32 {
+    var i: usize = start;
+    const last = hay.len - ndl.len;
+    while (i <= last) {
+        var ok = true;
+        for (ndl, 0..) |byte, j| {
+            if (foldAscii(hay[i + j]) != foldAscii(byte)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return @as(i32, @intCast(i));
+        i += skip[foldAscii(hay[i + ndl.len - 1])];
+    }
+    return -1;
+}
+
+fn horspoolLastIndex(hay: []const u8, ndl: []const u8, start: usize, skip: anytype) i32 {
+    var i: usize = @min(start, hay.len - ndl.len);
+    while (true) {
+        if (std.mem.eql(u8, hay[i..][0..ndl.len], ndl)) return @as(i32, @intCast(i));
+        const step: usize = skip[hay[i]];
+        if (step > i) return -1;
+        i -= step;
+    }
+}
+
 pub export fn sa_string_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?[*]const u8, ndl_len: u64, from: u64) i32 {
     const hay = constBytes(hay_ptr, hay_len) catch return -1;
     const ndl = constBytes(ndl_ptr, ndl_len) catch return -1;
@@ -33,17 +96,22 @@ pub export fn sa_string_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?
     // Boyer-Moore-Horspool: skip table keyed on the hay byte aligned
     // with the needle's last byte. Unlike std.mem.findPos this runs
     // for short needles too (sagrep needles are often <= 4 bytes).
+    if (ndl.len <= 64) {
+        const cache = &index_skip_cache;
+        if (!skipCacheHit(cache, ndl)) {
+            cache.skip = @splat(@as(u8, @intCast(ndl.len)));
+            for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
+                cache.skip[byte] = @as(u8, @intCast(ndl.len - 1 - j));
+            }
+            skipCacheStore(cache, ndl);
+        }
+        return horspoolIndex(hay, ndl, start, &cache.skip);
+    }
     var skip: [256]usize = @splat(ndl.len);
     for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
         skip[byte] = ndl.len - 1 - j;
     }
-    var i: usize = start;
-    const last = hay.len - ndl.len;
-    while (i <= last) {
-        if (std.mem.eql(u8, hay[i..][0..ndl.len], ndl)) return @as(i32, @intCast(i));
-        i += skip[hay[i + ndl.len - 1]];
-    }
-    return -1;
+    return horspoolIndex(hay, ndl, start, skip);
 }
 
 
@@ -69,24 +137,22 @@ pub export fn sa_string_index_of_fold(hay_ptr: ?[*]const u8, hay_len: u64, ndl_p
         }
         return -1;
     }
+    if (ndl.len <= 64) {
+        const cache = &fold_skip_cache;
+        if (!skipCacheHit(cache, ndl)) {
+            cache.skip = @splat(@as(u8, @intCast(ndl.len)));
+            for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
+                cache.skip[foldAscii(byte)] = @as(u8, @intCast(ndl.len - 1 - j));
+            }
+            skipCacheStore(cache, ndl);
+        }
+        return horspoolIndexFold(hay, ndl, start, &cache.skip);
+    }
     var skip: [256]usize = @splat(ndl.len);
     for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
         skip[foldAscii(byte)] = ndl.len - 1 - j;
     }
-    var i: usize = start;
-    const last = hay.len - ndl.len;
-    while (i <= last) {
-        var ok = true;
-        for (ndl, 0..) |byte, j| {
-            if (foldAscii(hay[i + j]) != foldAscii(byte)) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return @as(i32, @intCast(i));
-        i += skip[foldAscii(hay[i + ndl.len - 1])];
-    }
-    return -1;
+    return horspoolIndexFold(hay, ndl, start, skip);
 }
 
 pub export fn sa_string_last_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?[*]const u8, ndl_len: u64, from: u64) i32 {
@@ -105,18 +171,24 @@ pub export fn sa_string_last_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_p
     }
     // Reverse Boyer-Moore-Horspool: skip table keyed on the hay byte
     // aligned with the needle's first byte.
+    if (ndl.len <= 64) {
+        const cache = &last_skip_cache;
+        if (!skipCacheHit(cache, ndl)) {
+            cache.skip = @splat(@as(u8, @intCast(ndl.len)));
+            var j: usize = ndl.len - 1;
+            while (j > 0) : (j -= 1) {
+                cache.skip[ndl[j]] = @as(u8, @intCast(j));
+            }
+            skipCacheStore(cache, ndl);
+        }
+        return horspoolLastIndex(hay, ndl, start, &cache.skip);
+    }
     var skip: [256]usize = @splat(ndl.len);
     var j: usize = ndl.len - 1;
     while (j > 0) : (j -= 1) {
         skip[ndl[j]] = j;
     }
-    var i: usize = @min(start, hay.len - ndl.len);
-    while (true) {
-        if (std.mem.eql(u8, hay[i..][0..ndl.len], ndl)) return @as(i32, @intCast(i));
-        const step = skip[hay[i]];
-        if (step > i) return -1;
-        i -= step;
-    }
+    return horspoolLastIndex(hay, ndl, start, skip);
 }
 
 pub export fn sa_string_starts_with(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?[*]const u8, ndl_len: u64) i32 {
