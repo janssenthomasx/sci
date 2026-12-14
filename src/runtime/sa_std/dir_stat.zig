@@ -355,7 +355,7 @@ pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHand
         const fd = try std.posix.openat(std.posix.AT.FDCWD, path, flags, 0);
         defer lxClose(fd);
 
-        var buf: [4096]u8 = undefined;
+        var buf: [32768]u8 = undefined;
         while (out.items.len < max_entries) {
             const rc = std.os.linux.getdents64(fd, &buf, buf.len);
             switch (std.os.linux.errno(rc)) {
@@ -420,6 +420,16 @@ pub fn readDirEntriesLinux(path: []const u8, max_entries: usize) !DirEntriesHand
             });
         }
     }
+
+    // Sorted by name (muse 53545): consumers (gosla os.ReadDir)
+    // need Go's sorted order; sorting snapshots natively here
+    // replaces an emitted SLA quicksort with a per-byte helper
+    // compare (~1.0-1.6ms of the 7.7ms sci/src --files cell).
+    std.sort.pdq(DirEntrySnapshot, out.items, {}, struct {
+        fn lessThan(_: void, a: DirEntrySnapshot, b: DirEntrySnapshot) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lessThan);
 
     const dir_path: []u8 = if (comptime is_linux)
         try std.heap.smp_allocator.dupe(u8, path)

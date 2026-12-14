@@ -546,6 +546,13 @@ pub fn readDirSnapshots(path_ptr: ?[*]const u8, path_len: u64, max_entries: u64)
         errdefer std.heap.page_allocator.free(name);
         try list.append(.{ .name = name, .kind = dirEntryKind(entry.kind) });
     }
+    // Sorted by name (muse 53545), mirroring dir_stat.zig: gosla
+    // os.ReadDir needs Go's sorted order without an emitted sort.
+    std.sort.pdq(DirEntrySnapshot, list.items, {}, struct {
+        fn lessThan(_: void, a: DirEntrySnapshot, b: DirEntrySnapshot) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lessThan);
     return .{ .entries = try list.toOwnedSlice() };
 }
 
