@@ -181,6 +181,73 @@ pub const StrictRequest = struct {
     }
 };
 
+/// Additional value check for modules where every worker supplied the
+/// straight-line partition. Identity of the three live slices is still
+/// required: equal bytes from another verification are not admission.
+/// The value does not borrow an ExitPlan, authorize a cache product or
+/// travel into codegen. In particular the executable can release the flat
+/// storage immediately after take(), just as before.
+const Handoff = union(enum) {
+    other_plans,
+    straight: [32]u8,
+
+    const Hash = std.crypto.hash.sha2.Sha256;
+
+    // In-process only. Include lengths, option presence, active payloads
+    // and ordered record fields; never hash pointers, padding or inactive
+    // union storage. A new pointer-bearing type needs explicit review.
+    fn feed(h: *Hash, value: anytype) void {
+        switch (@typeInfo(@TypeOf(value))) {
+            .void => {},
+            .bool => h.update(&.{@intFromBool(value)}),
+            .int => |int| {
+                // Inferred union tags need not occupy a whole byte.
+                const bits: @Int(.unsigned, int.bits) = @bitCast(value);
+                const whole: @Int(.unsigned, 8 * @sizeOf(@TypeOf(bits))) = bits;
+                h.update(std.mem.asBytes(&whole));
+            },
+            .float => h.update(std.mem.asBytes(&value)),
+            .@"enum" => feed(h, @backingInt(value)),
+            .optional => {
+                feed(h, value != null);
+                if (value) |item| feed(h, item);
+            },
+            .pointer => |p| {
+                if (p.size != .slice) @compileError("expected a borrowed slice");
+                feed(h, value.len);
+                if (p.child == u8) h.update(value) else for (value) |item| feed(h, item);
+            },
+            .array => for (value) |item| feed(h, item),
+            .@"struct" => |info| inline for (info.field_names) |name| feed(h, @field(value, name)),
+            .@"union" => {
+                feed(h, std.meta.activeTag(value));
+                switch (value) {
+                    inline else => |item| feed(h, item),
+                }
+            },
+            else => @compileError("unsupported verification field"),
+        }
+    }
+
+    fn stamp(input: []const isa.Instruction, result: *const regs.VerifyOk) [32]u8 {
+        var h = Hash.init(.{});
+        h.update("SA/verified-straight-handoff");
+        feed(&h, input);
+        feed(&h, result.function_sigs);
+        feed(&h, result.symbols.names.items);
+        feed(&h, result.annotated);
+        return h.finalResult();
+    }
+
+    fn require(self: Handoff, input: []const isa.Instruction, result: *const regs.VerifyOk) !void {
+        switch (self) {
+            .other_plans => {},
+            .straight => |expected| if (!std.mem.eql(u8, &expected, &stamp(input, result)))
+                return error.WrongTextHandoff,
+        }
+    }
+};
+
 /// Private, borrowed only through check or the native job's take().
 /// The compatibility record identifies a batch, not a permit. In
 /// particular there is no path from its reason to a strict proof.
@@ -257,6 +324,7 @@ pub const Admission = union(enum) {
         input: []const isa.Instruction,
         annotated: []const regs.AnnotatedInstruction,
         signatures: []const sig.FunctionSig,
+        handoff: Handoff,
 
         pub fn require(self: Permit, input: []const isa.Instruction, result: *const regs.VerifyOk) !void {
             if (!std.meta.eql(self.input, input) or
@@ -264,6 +332,7 @@ pub const Admission = union(enum) {
                 !std.meta.eql(self.signatures, @as([]const sig.FunctionSig, result.function_sigs)) or
                 result.const_decls.len != 0)
                 return error.WrongTextAdmission;
+            try self.handoff.require(input, result);
         }
     };
 };
@@ -465,6 +534,7 @@ pub const Selection = union(enum) {
                 const starts = plan.issuer.function_starts.items;
                 if (result.annotated.len != plan.input.len or starts.len == 0 or plan.plans.len != starts.len or
                     result.function_sigs.len != starts.len or result.const_decls.len != 0) return error.WrongTextAdmission;
+                var all_straight = true;
                 for (result.function_sigs, starts, 0..) |*decl, start, i| {
                     if (decl.id != i or plan.issuer.sig_index_by_name.get(decl.name) != i)
                         return error.WrongTextDeclaration;
@@ -473,6 +543,7 @@ pub const Selection = union(enum) {
                     const direct = plan.plans[i].direct;
                     var pending: []const effects.ExitPlan.DirectDisposition = if (direct) |d| d.slots else &.{};
                     const values = if (direct) |d| d.values else null;
+                    if (values == null) all_straight = false;
                     var edits: []const effects.ExitPlan.ValueDelta = if (values) |v| v.slots else &.{};
                     var trial_cursor: usize = 0;
                     var joined = effects.ExitPlan.DirectDisposition.Joined.init(plan.issuer.sigs.allocator);
@@ -529,6 +600,7 @@ pub const Selection = union(enum) {
                     .input = plan.input,
                     .annotated = result.annotated,
                     .signatures = result.function_sigs,
+                    .handoff = if (all_straight) .{ .straight = Handoff.stamp(plan.input, result) } else .other_plans,
                 } };
             },
         }
@@ -1047,6 +1119,56 @@ test "text dispatch: compatibility confines offsets and predecessor evidence to 
     try std.testing.expect(!need.belongs(&tags));
 }
 
+test "text dispatch: a straight handoff checks ordered values in addition to live slice identity" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    var flat = try @import("../flattener.zig").flatten(a, plainSibling ++ sumSibling);
+    defer flat.deinit(a);
+    var unit = switch (try verify(a, flat.instructions, flat.const_decls, .{})) {
+        .ok => |out| out,
+        .trap => return error.TestUnexpectedResult,
+    };
+    defer unit.checked.deinit(a);
+    const input = flat.instructions;
+    const actual = &unit.checked;
+    const admission = unit.admission;
+    try std.testing.expect(admission == .strict and admission.strict.handoff == .straight);
+    try admission.requireStrict(input, actual);
+
+    // Compare independent read-only projections, never change a verified
+    // input or feed such views to the compiler. Same register transitions
+    // grouped at different sites are not the same stream.
+    const Delta = []const regs.RegStateChange;
+    const edits = [_]regs.RegStateChange{
+        .{ .reg = 0, .before = 0, .after = regs.maskOf(.active) },
+        .{ .reg = 1, .before = 0, .after = regs.maskOf(.active) },
+    };
+    var one = Handoff.Hash.init(.{});
+    var two = Handoff.Hash.init(.{});
+    Handoff.feed(&one, [_]Delta{ &edits, &.{} });
+    Handoff.feed(&two, [_]Delta{ edits[0..1], edits[1..] });
+    try std.testing.expect(!std.mem.eql(u8, &one.finalResult(), &two.finalResult()));
+
+    // Supply a different valid declaration order's value stamp to the
+    // abstract pairing check. The three live slices still match exactly.
+    var reversed = try @import("../flattener.zig").flatten(a, sumSibling ++ plainSibling);
+    defer reversed.deinit(a);
+    var other = switch (try verify(a, reversed.instructions, reversed.const_decls, .{})) {
+        .ok => |out| out,
+        .trap => return error.TestUnexpectedResult,
+    };
+    defer other.checked.deinit(a);
+    try other.admission.requireStrict(reversed.instructions, &other.checked);
+    try std.testing.expect(other.admission.strict.handoff == .straight);
+    var different = admission;
+    different.strict.handoff = other.admission.strict.handoff;
+    var request = StrictRequest{};
+    try std.testing.expectError(error.WrongTextHandoff, different.requireFor(input, actual, &request));
+    try std.testing.expect(request.missing == null);
+    try std.testing.expectError(error.WrongTextHandoff, different.require(input, actual));
+    try admission.requireFor(input, actual, &request);
+}
+
 test "text dispatch: a native strict permit belongs to three live slices of one verification" {
     const a = std.testing.allocator;
     const verify = @import("free_annotated_slice.zig").verifyForEmission;
@@ -1280,7 +1402,10 @@ test "text dispatch: independently released forward exits in either source order
             };
             defer out.checked.deinit(a);
             try std.testing.expectEqual(strict, out.admission == .strict);
-            if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
+            if (strict) {
+                try std.testing.expect(out.admission.strict.handoff == .other_plans);
+                try out.admission.strict.require(flat.instructions, &out.checked);
+            }
         }
     }
 }
