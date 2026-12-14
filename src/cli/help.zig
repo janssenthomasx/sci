@@ -359,10 +359,12 @@ pub fn printCommandHelp(writer: anytype, cmd: Command, args: []const []const u8)
         .check => {
             try writer.writeAll("usage: sa check <file> [options]\n\n");
             try writer.writeAll("Flatten and verify a .sa/.sab file, or expand and check a .sa2 source, without codegen or linking.\n");
-            try writer.writeAll("Uses the process/daemon-scoped verdict cache so unchanged streams skip re-verify.\n\n");
+            try writer.writeAll("Ordinary text is verified on every request, even on a verdict cache hit.\n\n");
             try writer.writeAll("Options:\n");
             try writer.writeAll("  --json                         Emit JSON report\n");
             try writer.writeAll("  --emit-sab <path>              Write the verified program as a .sab binary\n");
+            try writer.writeAll("  --strict-text                  Require a fresh strict permit for the whole .sa input\n");
+            try writer.writeAll("                                 (local only; no frontend, binary or --emit-sab)\n");
             try writeCompileOptionsHelp(writer);
             try writer.writeAll("  -h, --help                     Show this help message\n");
         },

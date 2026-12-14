@@ -5,6 +5,7 @@ const referee = @import("../referee.zig");
 const flattener = @import("../flattener.zig");
 const fn_size_guard = @import("../fn_size_guard.zig");
 const std = @import("std");
+const StrictRequest = @import("../verifier/text_schedule.zig").StrictRequest;
 const DceMode = @import("../emit_options.zig").DceMode;
 const AsmOptMode = @import("../emit_options.zig").AsmOptMode;
 const AsmSecurityFlag = @import("../emit_options.zig").AsmSecurityFlag;
@@ -76,6 +77,7 @@ pub const PackageTrapInfo = struct {
 };
 
 pub const CompileOptions = struct {
+    strict_text: ?*StrictRequest = null,
     jobs: ?usize = null,
     jobs_explicit: bool = false,
     dce: DceMode = .std,
@@ -427,6 +429,7 @@ pub const TestCommandOptions = struct {
 };
 
 pub const ExecuteOptions = struct {
+    strict_text: ?*StrictRequest = null,
     stdin_reader: ?*std.Io.Reader = null,
     stdin_is_tty: ?bool = null,
 };
@@ -437,6 +440,7 @@ pub const LanguageRoute = union(enum) {
 };
 
 pub fn applyExecuteOptions(options: *CompileOptions, exec_options: ExecuteOptions, diagnostic_writer: *std.Io.Writer) void {
+    options.strict_text = exec_options.strict_text;
     options.stdin_reader = exec_options.stdin_reader;
     options.stdin_is_tty = exec_options.stdin_is_tty;
     options.diagnostic_writer = diagnostic_writer;

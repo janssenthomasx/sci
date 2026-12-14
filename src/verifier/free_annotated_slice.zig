@@ -620,12 +620,22 @@ pub fn verifyForCheck(
     const_decls: []const const_decl.ConstDecl,
     options: VerifyOptions,
 ) !VerifyResult {
+    return verifyForCheckRequest(allocator, instructions, const_decls, options, null);
+}
+
+pub fn verifyForCheckRequest(
+    allocator: std.mem.Allocator,
+    instructions: []const inst.Instruction,
+    const_decls: []const const_decl.ConstDecl,
+    options: VerifyOptions,
+    request: ?*schedule.StrictRequest,
+) !VerifyResult {
     switch (try verifyPlanned(allocator, instructions, const_decls, options)) {
         .trap => |report| return .{ .trap = report },
         .ok => |current| {
             var checked = current.checked;
             errdefer checked.deinit(allocator);
-            try current.admission.require(instructions, &checked);
+            try current.admission.requireFor(instructions, &checked, request);
             return .{ .ok = checked };
         },
     }

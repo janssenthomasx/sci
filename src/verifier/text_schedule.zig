@@ -157,6 +157,30 @@ const Gap = union(enum) {
     }
 };
 
+/// An explicit strict request outlives one synchronous check or build. A
+/// negative diagnosis owns no input slices and can never serve as a permit.
+pub const StrictRequest = struct {
+    pub const Missing = struct {
+        reason: []const u8, // static tag name
+        instruction: ?usize, // zero-based flattened instruction, not a source line
+    };
+    missing: ?Missing = null,
+
+    fn describe(gap: Gap) Missing {
+        const at: ?usize = switch (gap) {
+            .empty, .constants => null,
+            .declaration => |i| i,
+            .call_link => |site| site.start,
+            .label_owner => |pair| pair.again,
+            .exit_plan => |plan| return .{
+                .reason = @tagName(plan.requirement.kind),
+                .instruction = plan.site.start + plan.requirement.at,
+            },
+        };
+        return .{ .reason = @tagName(gap), .instruction = at };
+    }
+};
+
 /// Private, borrowed only through check or the native job's take().
 /// The compatibility record identifies a batch, not a permit. In
 /// particular there is no path from its reason to a strict proof.
@@ -169,14 +193,21 @@ pub const Admission = union(enum) {
     pub fn require(self: Admission, input: []const isa.Instruction, checked: *const regs.VerifyOk) !void {
         switch (self) {
             .strict => try self.requireStrict(input, checked),
-            .compatibility => |record| {
-                if (!std.meta.eql(record.input, input) or
-                    !std.meta.eql(record.annotated, @as([]const regs.AnnotatedInstruction, checked.annotated)) or
-                    !std.meta.eql(record.signatures, @as([]const sig.FunctionSig, checked.function_sigs)) or
-                    !std.meta.eql(record.constants, checked.const_decls) or
-                    !record.reason.anchored(input, checked)) return error.WrongTextCompatibility;
-            },
+            .compatibility => |record| try record.checkOrigin(input, checked),
         }
+    }
+
+    pub fn requireFor(self: Admission, input: []const isa.Instruction, checked: *const regs.VerifyOk, request: ?*StrictRequest) !void {
+        const strict = request orelse return self.require(input, checked);
+        // Never retry compatibility after asking for strict admission.
+        // A matching origin permits explaining a refusal, nothing more.
+        self.requireStrict(input, checked) catch |err| {
+            if (err == error.MissingStrictTextPermit and self == .compatibility) {
+                try self.compatibility.checkOrigin(input, checked);
+                strict.missing = StrictRequest.describe(self.compatibility.reason);
+            }
+            return err;
+        };
     }
 
     pub fn requireStrict(self: Admission, input: []const isa.Instruction, checked: *const regs.VerifyOk) !void {
@@ -202,6 +233,14 @@ pub const Admission = union(enum) {
         annotated: []const regs.AnnotatedInstruction,
         signatures: []const sig.FunctionSig,
         constants: []const ConstDecl,
+
+        fn checkOrigin(self: Compatibility, input: []const isa.Instruction, checked: *const regs.VerifyOk) !void {
+            if (!std.meta.eql(self.input, input) or
+                !std.meta.eql(self.annotated, @as([]const regs.AnnotatedInstruction, checked.annotated)) or
+                !std.meta.eql(self.signatures, @as([]const sig.FunctionSig, checked.function_sigs)) or
+                !std.meta.eql(self.constants, checked.const_decls) or
+                !self.reason.anchored(input, checked)) return error.WrongTextCompatibility;
+        }
 
         fn bind(reason: Gap, input: []const isa.Instruction, checked: *const regs.VerifyOk) Compatibility {
             return .{
@@ -704,10 +743,19 @@ test "text dispatch: check consumes the same plan without issuing a native unit"
             defer native.checked.deinit(a);
             try std.testing.expect((native.admission == .strict) == strict);
             try native.admission.require(flat.instructions, &native.checked);
+            var request = StrictRequest{};
             if (strict) {
+                try native.admission.requireFor(flat.instructions, &native.checked, &request);
+                try std.testing.expect(request.missing == null);
+                try std.testing.expectError(error.WrongTextAdmission, native.admission.requireFor(flat.instructions, &checked, &request));
                 try native.admission.requireStrict(flat.instructions, &native.checked);
                 try std.testing.expectError(error.WrongTextAdmission, native.admission.require(flat.instructions, &checked));
             } else {
+                try std.testing.expectError(error.WrongTextCompatibility, native.admission.requireFor(flat.instructions, &checked, &request));
+                try std.testing.expect(request.missing == null);
+                try std.testing.expectError(error.MissingStrictTextPermit, native.admission.requireFor(flat.instructions, &native.checked, &request));
+                try std.testing.expectEqualStrings("result_binding", request.missing.?.reason);
+                try std.testing.expectEqual(@as(?usize, 1), request.missing.?.instruction);
                 try std.testing.expectError(error.MissingStrictTextPermit, native.admission.requireStrict(flat.instructions, &native.checked));
                 try std.testing.expectError(error.WrongTextCompatibility, native.admission.require(flat.instructions, &checked));
             }

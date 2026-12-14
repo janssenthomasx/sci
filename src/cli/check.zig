@@ -40,6 +40,8 @@ pub fn compileSourceForCheck(allocator: std.mem.Allocator, source_path: []const 
 }
 
 fn checkWithVerifier(allocator: std.mem.Allocator, source_path: []const u8, options: CompileOptions, verifier: SourceVerifier) !CompileResult {
+    if (options.strict_text != null and
+        (verifier != .text or !std.mem.endsWith(u8, source_path, ".sa"))) return error.UnsupportedStrictTextMode;
     var memory_metrics: ?CompileMemoryMetrics = if (options.mem_report) .{} else null;
     if (memory_metrics) |*memory| memory.recordStart();
     const total_start = if (options.profile) std.Io.Clock.awake.now(sio.io()) else null;
@@ -119,7 +121,7 @@ fn checkWithVerifier(allocator: std.mem.Allocator, source_path: []const u8, opti
         .default_immutable = options.default_immutable,
     };
     const verified = switch (verifier) {
-        .text => try @import("../verifier/free_annotated_slice.zig").verifyForCheck(allocator, flat.instructions, flat.const_decls, verify_options),
+        .text => try @import("../verifier/free_annotated_slice.zig").verifyForCheckRequest(allocator, flat.instructions, flat.const_decls, verify_options, options.strict_text),
         .pristine => try verifier.verify(allocator, &flat, verify_options),
     };
     const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
@@ -220,14 +222,16 @@ pub fn executeCheck(
             if (json_mode) {
                 try stdout.writeAll("{\"status\":\"ok\",\"metrics\":");
                 try writeMetricsJson(stdout, owned.metrics);
+                if (compile_options.strict_text != null) try stdout.writeAll(",\"strict_text\":true");
                 try stdout.print(",\"wall_ms\":{d}", .{wall_ns / 1_000_000});
                 try stdout.writeAll("}\n");
             } else {
                 const cache_hit = if (owned.metrics.cache) |c| c.hit else false;
-                try stdout.print("check ok: instructions={d} compile_tokens={d} verdict_cache={s}\n", .{
+                try stdout.print("check ok: instructions={d} compile_tokens={d} verdict_cache={s}{s}\n", .{
                     owned.metrics.instruction_count,
                     owned.metrics.compile_tokens,
                     if (cache_hit) "hit" else "miss",
+                    if (compile_options.strict_text != null) " strict_text=true" else "",
                 });
             }
             return 0;
