@@ -1,0 +1,60 @@
+# RESULT｜普通文本 SA：第二阶段安全门核对
+
+**阶段二仍未全面通过。** 这里记录的是一次编译之内，哪些动作有可核对的静态证明，哪些入口实际要求并消费该证明。默认模式继续接受原有合法兼容程序。明确请求 `--strict-text` 后，缺证必须拒绝，不允许尝试兼容模式。没有运行生成物，也没有把局部证据换算为缺陷关闭率。
+
+- 源码：[核对版本](https://github.com/layola13/sci/commit/8725c6d312082d2f4d9e476c10fd71a059ab39ce) `8725c6d312082d2f4d9e476c10fd71a059ab39ce`，树 `10751e69a32b91c13aa50afdb8056f13d6344906`。
+- 对照：[直接前版](https://github.com/layola13/sci/commit/8e048205281b4bc16145e9ce6bcb7b2ce1089941) `8e048205281b4bc16145e9ce6bcb7b2ce1089941`。相同 Linux x86-64 主机、Zig 0.17.0、LLVM 14 开/关、相同版本参数；编译与产物对照均固定在这两份源码，不以本文的后续文档提交充当已测编译器。
+- **已观察严格**：本范围有合法正控，取得或消费本轮严格凭证。**已观察兼容**：有合法正控经默认校验接受，但没有该凭证。**无证据**：没有相应入口或整类的实测，不推断通过、拒绝或存在缺陷。下表“完整”只指所列子域的静态责任，不指任意 SA 程序。
+
+## 1. 谁取得证明，谁消费
+
+|实际入口与消费端|本版证据|必须停止或不能据以签证的情形|
+|---|---|---|
+|普通文本 [check](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/cli/check.zig#L124) → [verifyForCheckRequest](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/free_annotated_slice.zig#L626-L643) → [Admission.requireFor](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L200-L220)|已观察严格；已观察兼容。冷、暖均重新走验证。这里只消费校验凭证，不产出机器码。|显式严格缺证应诊断 `MissingStrictTextPermit`；不能拿默认 verdict 命中当本轮凭证。|
+|主机 `build-obj` / `build-exe`，含各自的 `--incremental`；`NativeJob` 消费模块，见[逐单元发射准入](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/free_annotated_slice.zig#L645-L658)和[真实 CLI 产物对照](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/tools/check_strict_text.py#L64-L145)|已观察严格；已观察兼容。测的是各次输出及拒绝时的输出目录，不是缓存安全或指令执行。|任一声明缺证就不能签整模块；拒绝时不得出现新产物，也不得改写已在输出目录里的产物。|
+|主机 `build-lib --kind static`：[NativeJob 与 unit.take](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/cli/build_lib.zig#L183-L217) → 原生发射，匹配同次导出合同|已观察严格；已观察兼容。核对静态库、头文件和输出集合。|不允许用其它单元的凭证代替该库。共享库、跨平台链接不在此证据内。|
+|[选择与合批](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L435-L530) → [Permit.require](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L256-L268)，由上述入口使用|已观察严格；[兼容原因](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L910-L996)有单独的来源证据。输入、注解和签名是同一次验证的活切片。|旧的成功标志、计数、其它模块、缺失的正文、预检通过或单独的 `text_schedule_complete` 都不是凭证。|
+|既有兼容路线：合法但不在绑定合同内的常量返回、非所选计算、未配对的声明等|已观察兼容，见[样例](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/tools/check_strict_text.py#L21-L41)与[选择规则](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L312-L361)。|未取得严格凭证不等于程序非法。兼容记录只能解释该次结果，不能在严格检查失败后补发证明。|
+|部分迁移：缓存与旧产物|上面列出的 CLI 观察到默认缓存冷热行为及严格拒绝；对象与可执行文件还测了增量编译。|旧文件存在、缓存键相同或源码重新验证都不能独立证明某份历史输出。没有给旧产物补签凭证。|
+|未接本严格模式：解释运行、ASM、C/JS、Wasm、共享库、测试执行和受影响测试选择|无上述严格消费实证。|不能根据相同源码已能通过普通文本检查，推断另一条生成或执行路径已消费凭证。|
+|本次范围外：非普通文本、外部及未知预制品、跨平台链接|无本轮证据。|需要自己的输入来源、平台合同与消费证据；不得继承本次的主机文本结论。|
+
+## 2. 已签子域的责任如何对账
+
+[正文预检与最终验证](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/free_annotated_slice.zig#L734-L788)分开。已签普通正文依次进行 [typed 动作与本轮账本提交](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/verify_body.zig#L937-L960)、[逐声明封账](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_effects.zig#L4140-L4153)、[按原输入顺序合批](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L576-L614)，再核对实际注解和调用依赖。任一步缺证都不能因另一条路径成功而领证。
+
+|实际义务|已经完整静态核对的有界子域|可核的失败条件；不可外推的部分|
+|---|---|---|
+|直线数值与资源：[逐动作分区](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_effects.zig#L1147-L1189)、[提交点](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_effects.zig#L3565-L3586)、[普通对照](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L1102-L1244)|已观察严格。申请、直接借用/结束、移动、释放，以及已选定宽值的复制、字段存取、计算和终值，每处有且只有一份本轮记录。零增量也是一份，移动不释放根，结束视图不结清根。|[抽象核对](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_effects.zig#L5434-L5483)要求缺失、重复、错源或错增量不能消费。不是赋值拼写或状态位看起来相似就能判作复制。没有通用指针、动态字段、再借用或任意数值运算的证明。|
+|显式前向分叉：[独立出口](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_effects.zig#L1380-L1410)与[共同出口](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_effects.zig#L1488-L1553)|已观察严格。两出口各自核对；共享出口保留同根及可证明的同一直接借用，或按路径分别保留互斥异根。|缺任一前驱或拿最后一次返回代两次即不能签。不把两个不同对象合成一个；[普通双臂正控](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L1246-L1381)不覆盖复杂控制流。|
+|单回边：[原试算](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/ownership_ledger.zig#L695-L723) → [本轮合批](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_effects.zig#L1767-L1791)|已观察严格。只在单显式、无嵌套回边下检查原根、试算内短期取得/释放、直接视图的建立/结束和实际两个后继。|错试算、缺边、遗留临时义务不能用原根替代。[具体正控](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L1383-L1426)不等于任意循环或运行时跨轮复用。|
+|相邻 `?`：[独立早退及成功路径](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_effects.zig#L1834-L1857)|已观察严格。限已签的单按值标量叶及相邻拆包，[本轮两端](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L1427-L1463)分别结算。|成功路径不能补早退证明。未触发运行时失败；不推及异常、取消或拥有型返回。|
+|同模块直接调用：[依赖计划](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_effects.zig#L2309-L2386)、[真实终结](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_effects.zig#L4018-L4074)|已观察严格。已选受领释放、只读不保留、两笔独立责任、一次透明转发；[同批正控](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L1465-L1650)。|不能以调用者代签被调用者、交接代释放、本地槽号相同代跨函数同一责任。外部、间接、递归、多层任意图及结果别名无通用证明。|
+
+## 3. 仍须单列的验收族
+
+下列七项**均没有整族严格实证**。这里只区分已有局部证据与没有覆盖的责任，不以样本名、成功次数或邻近指令代验。未执行这些原始审计输入。
+
+|类别|已有局部证据|尚无证据|
+|---|---|---|
+|minims|无整套对照|每个原始条目与真实生产入口、期望、组合及结果的对应|
+|pair_move|同函数局部移动有严格正控|多成员、别名和路径交错的一致性|
+|容器|[调度分类](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L18-L50)明确区分转移与完整证明|容器接收、嵌套持有和深层清理的完整责任|
+|闭包|无整族实证|捕获、逃逸、调用与销毁|
+|async|无整族实证|挂起、恢复、取消和资源归属|
+|select|无整族实证|选中与未选中分支的责任结算|
+|MPSC|无整族实证|发送、接收、关闭与并发释放|
+
+## 4. 可复核结果与停止线
+
+- 本地编译器构建：LLVM 开、关各 3/3 步。定向 Zig 单测 Debug、ReleaseSafe 各 59/59（含测试装载项，非 59 个缺陷）。[抽象收据测试](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_effects.zig#L5434-L5483)独立于目标程序。
+- 直线合规对照：`route_by_basic + route_by_copy`、`route_by_fee + route_by_flat`、`pack + weigh`、`quote + pack`，均为已有[普通值](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L726-L760)和[移动正控](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/src/verifier/text_schedule.zig#L1157-L1192)。每组按 jobs=1/2、直接前版/本版、默认/严格检查，LLVM 开关合计 64 次 check；有 LLVM 时 32 次 build-obj。每组每种 jobs 下，四份输出中的三份分别对第一份的对象和 bitcode 做完整字节哈希比较，共 48 对一致。
+- [随仓脚本](https://github.com/layola13/sci/blob/8725c6d312082d2f4d9e476c10fd71a059ab39ce/tools/check_strict_text.py#L125-L169)另计：LLVM 开 24/24 组，关 4/4 组（仅 check）。显式运行，不是平台 CI。兼容对照默认合法，显式严格冷暖均拒绝，错误原因为 `result_binding`，指令索引为 4（不是行号）。脚本检查指定输出目录，不声称编译器没有写缓存。
+- 复核条件：同工具链、版本参数、主机链接器和标准库，使用独立可写工作目录。下列环境变量分别指向两个版本的可信编译器和工作目录，命令只调用编译器：
+
+```sh
+python3 tools/check_strict_text.py --sa "$SA_ON" --baseline "$PARENT_ON" --work-dir "$WORK"
+python3 tools/check_strict_text.py --sa "$SA_OFF" --baseline "$PARENT_OFF" --work-dir "$WORK" --check-only
+```
+
+**不得合并口径：** 本表没有执行生成物，没有验证运行时正确性、后端实际清理/分配失败、宿主权限与运行时原子性。没有为此固定提交作 Linux 或 Windows 平台 CI 通过声明。只要仍有要求中的入口或整类没有实证，就不把阶段二写成全面通过；更不能把它当成后续正式验收。
