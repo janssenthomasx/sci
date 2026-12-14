@@ -407,6 +407,10 @@ pub const ScalarPair = struct {
     target: ledger.Formal,
     source: u32,
     payload: u32,
+    // Local slot numbers are not symbols. Preserve the concrete bindings
+    // and type checked when this call and its two exits were planned.
+    symbols: struct { input: u32, source: u32, payload: u32 },
+    ty: sig.PrimType,
 
     pub fn direct(parsed: *const @import("../referee/call.zig").ParsedCall) bool {
         return !parsed.is_indirect and parsed.args.len == 1 and parsed.args[0].prefix == .by_value and
@@ -421,7 +425,15 @@ pub const ScalarPair = struct {
         if (input >= caller.params.len or input >= caller.param_ids.len or input >= caller.reg_ids.len) return null;
         if (caller.param_ids[input] != caller.reg_ids[input] or parameter(caller.params[input]) != .scalar or caller.params[input].ty != callee.return_ty) return null;
         for ([_]u32{ source, payload }) |id| if (id < caller.params.len or id >= caller.reg_ids.len) return null;
-        return .{ .scope = caller.id, .input = input, .target = Receivers.scalar(callee) orelse return null, .source = source, .payload = payload };
+        return .{
+            .scope = caller.id,
+            .input = input,
+            .target = Receivers.scalar(callee) orelse return null,
+            .source = source,
+            .payload = payload,
+            .symbols = .{ .input = caller.param_ids[input], .source = caller.reg_ids[source], .payload = caller.reg_ids[payload] },
+            .ty = caller.return_ty,
+        };
     }
 
     pub fn capture(caller: *const sig.FunctionSig, input: u32, checked: *const Receivers, callee: *const sig.FunctionSig, source: u32, payload: u32) ?ScalarPair {
@@ -1445,7 +1457,7 @@ pub const ExitPlan = struct {
         prior: ?struct { name: []const u8, proof: Receivers.Proof } = null,
         finished: ?union(enum) { resource: End, scalar: ScalarEnd } = null,
         trace: Trace = .{},
-        final: union(enum) { pending, signed: Authority, claimed: Claim, scalar_leaf: ledger.Formal, question: *const CallProof } = .pending,
+        final: union(enum) { pending, signed: Authority, claimed: Claim, scalar_leaf: *const ScalarEnd, question: *const CallProof } = .pending,
 
         const Node = struct {
             index: ?usize = null,
@@ -1754,6 +1766,20 @@ pub const ExitPlan = struct {
             terminal: *const isa.Instruction,
             window: ?Adjacent,
 
+            // Only the leaf's own final receipt can satisfy this edge.
+            // Reuse the contract on the two declarations actually bound
+            // after the workers joined. Never follow an old scope pointer.
+            fn accepts(self: *const ScalarEnd, target: *const CallProof) bool {
+                const pair = (self.window orelse return false).pair;
+                if (target.final != .scalar_leaf or target.node.definition != pair.target.declaration) return false;
+                const signed = target.final.scalar_leaf;
+                const end = if (target.finished) |*receipt| receipt else return false;
+                if (end.* != .scalar or signed != &end.scalar or signed.window != null or
+                    signed.issuer != self.issuer) return false;
+                const current = ScalarPair.contract(&self.signature, pair.input, &signed.signature, pair.source, pair.payload) orelse return false;
+                return std.meta.eql(current, pair);
+            }
+
             fn resolve(self: *const ScalarEnd, slot: *CallProof, issuer: *const regs.CollectResult, bound: Bound) bool {
                 const plan = bound.plan;
                 if (self.issuer != @as(*const anyopaque, issuer) or slot.node.edge != null or slot.node.earlier != null or plan.scalar_proof != slot or
@@ -1762,9 +1788,8 @@ pub const ExitPlan = struct {
                     const target = slot.node.recipient orelse return false;
                     const pair = call_site.pair;
                     const id = pair.target.declaration;
-                    if (pair.scope != self.signature.id or id >= issuer.exit_plans.len or
-                        issuer.exit_plans[id].scalar_proof != target or target.final != .scalar_leaf or
-                        !std.meta.eql(target.final.scalar_leaf, pair.target)) return false;
+                    if (slot.node.definition != null or id >= issuer.exit_plans.len or
+                        issuer.exit_plans[id].scalar_proof != target or !self.accepts(target)) return false;
                     const body = bound.body;
                     if (call_site.at >= body.len or body.len - call_site.at < 3 or
                         !ReadVisit.change(body[call_site.at], pair.source, 0, maskOf(.fallible)) or
@@ -1775,11 +1800,11 @@ pub const ExitPlan = struct {
                     const leaf = plan.leaf orelse return false;
                     const table = issuer.checked_receivers orelse return false;
                     const proof = table.find(&self.signature) orelse return false;
-                    if (slot.node.recipient != null or !leaf.requested or proof != .scalar or
+                    if (slot.node.recipient != null or slot.node.definition != self.signature.id or !leaf.requested or proof != .scalar or
                         !std.meta.eql(leaf.target, proof.scalar) or
                         !std.meta.eql(proof.scalar, Receivers.scalar(&self.signature) orelse return false) or
                         !Receivers.scalarResult(bound.body)) return false;
-                    slot.final = .{ .scalar_leaf = proof.scalar };
+                    slot.final = .{ .scalar_leaf = self };
                 }
                 return true;
             }
@@ -5415,6 +5440,33 @@ test "text dispatch: scalar question evidence is bound to its phase and one veri
     batch_owner.checked_receivers = &receivers;
     try expect(!checked.resolve(receiver, &batch_owner, absent));
     try expect(!sender.finished.?.scalar.resolve(sender, &batch_owner, .{ .plan = &plans[1], .body = &.{} }));
+    try expect(receiver.final == .pending and sender.final == .pending);
+
+    // Isolate the edge predicate on abstract receipts. Leave both real
+    // slots pending; the positive CLI control supplies the typed body.
+    const request = &sender.finished.?.scalar;
+    try expect(!request.accepts(receiver));
+    var model = receiver.*;
+    model.final = .{ .scalar_leaf = &model.finished.?.scalar };
+    try expect(request.accepts(&model));
+    const copied = model;
+    try expect(!request.accepts(&copied));
+    var changed = request.*;
+    changed.issuer = &other;
+    try expect(!changed.accepts(&model));
+    // Keep local slots and declaration numbers identical while varying a
+    // single binding. A scalar declaration number alone cannot attest it.
+    for ([_]usize{ pair.input, pair.source, pair.payload }) |index| {
+        var ids = caller.reg_ids[0..5].*;
+        ids[index] += 100;
+        changed = request.*;
+        changed.signature.param_ids = ids[0..1];
+        changed.signature.reg_ids = &ids;
+        try expect(!changed.accepts(&model));
+    }
+    changed = request.*;
+    changed.window.?.pair.ty = .i64;
+    try expect(!changed.accepts(&model));
     try expect(receiver.final == .pending and sender.final == .pending);
 }
 
