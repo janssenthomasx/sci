@@ -116,3 +116,30 @@ python3 tools/check_strict_text.py --stage2 --sa "$SA_OFF" --baseline "$PARENT_O
 本机显式回归：LLVM 开 18 对、合计 60 组（原 24 + 36），关时仅 check 7 对、合计 18 组（原 4 + 14）。一组是一份源码、一个入口和一档 jobs 的多次调用，不是缺陷数、程序数或 CI 状态。未执行产物，未触发运行时失败。
 
 **清理处置核对的先后顺序（尚未完成）：** 先区分同根实际释放、仅结束视图和交接给另一持有者，在汇合或调用处保留各路径的真实处置；再看第 5 节所列领取后至首次发射的实际视图能否逐单元对应。该边界现在没有统一消费凭据，不能由产物相等代证。之后才可另核对后端实际记录和退出次序。本文不为第 3 节七类、其它入口、运行时或平台 CI 补签。
+
+## 8. 处置证明在哪里结束？
+
+只读核对 [2388244a](https://github.com/layola13/sci/commit/2388244ab8a6c4d840edb34ca02b3db01f98f46c)（树 `a383bb3800916fa8f7ef007bbf220ecb4591a26e`）的既有严格域。**SA 能核对一条路径该由谁结清；本机编译器领取的注解不是一张已经执行的释放清单。** 下文的“释放”仅指已证的语义动作。
+
+### 8.1 从责任到终结
+
+[正文](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/verify_body.zig#L937-L960)先取得本次类型状态差分，再提交动作、记录端点和后继，最后写注解。[账本](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/ownership_ledger.zig#L40-L58)里的 `pending` 指接收证据不足、责任未结，**不是**“验证通过但目标尚未执行”。同一验证会话内，持有槽及其代次标识一份绑定，资源根只在本次声明的作用域内比对。区分三种去向：
+
+- **释放根**：[Post.confirm](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L4672-L4716)要求当前持有者确实在本地结清；[合批配对](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L1274-L1316)核对对应根和持有代、没有活视图，才移除该责任。局部移动只更换持有槽和代次，根仍有责任。
+- **结束视图**：必须匹配建立时的父根、持有代和视图代；[结束借用](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/ownership_ledger.zig#L353-L366)只退该视图。尚有兄弟视图时，根的掩码可以不变。不能只认 `!` 的拼写、增量条数或一个 consumed 位。
+- **移交**：[handed 与 released 分列](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/ownership_ledger.zig#L311-L330)。调用者交给形参不是本地释放，接收方须有单独的处置依据；只读访问不接管。下表不把一般指针返回或容器深清理列为已签。
+
+|已签路径|本次所见的静态证据|不能由它推出|
+|---|---|---|
+|普通返回、显式分支|[逐动作核对](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L1352-L1396)按本地角色比对实际稀疏增量；[分开返回](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L1400-L1427)分别绑定释放、标签、终结与结果；[共同出口](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L1531-L1619)分别核前驱。同根可带已证明的同一视图；异根按互斥路径处理。|不能用最后一个出口代替另一个，也不能把两条互斥路径当作顺序释放两次。|
+|单标量叶及相邻 `?`|[早退](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L3831-L3865)在成功值引入前核前缀；[合批切点](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L1835-L1869)要求该前缀无挂账；[两端收据](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L2823-L2852)另核成功值和末返回。|成功后才有的处置不能补早退。未触发失败、异常或取消。|
+|单显式回边|[回边](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/ownership_ledger.zig#L709-L722)确认本次试算与头状态一致。[短期动作](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L1661-L1718)携带试算号；[合批](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L1788-L1829)逐对核短期取得与释放、建立与结束视图，再核稳定根和出口。|一次试算不是实际迭代；同一分配指令不代表下一轮仍是同一对象。|
+|本模块普通调用|[接收正文](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L2893-L2933)分别证明交付者与释放叶，或出借者与观察叶；[只读路径](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L2670-L2702)由原持有者结清。[依赖签收](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L2372-L2409)按实际调用边检查，[转发与连续调用](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_effects.zig#L2720-L2750)分别核内层接手、前一笔实例。|跨函数不能按相同的本地编号配对，更没有外部、递归或任意别名的证明。|
+
+### 8.2 最后共同证据点与下一步
+
+1. **可核的最后一处。** [签名移交后](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/free_annotated_slice.zig#L788-L806)，[Selection.finish](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_schedule.zig#L557-L644)能同时看见真实声明、原指令、合并后的注解、各路径收据和调用依赖。第 7 节的编译正控覆盖代表性路径，不能替代内部每条收据的检查。
+2. **退出验证时，临时角色凭据不随结果返回。** [作用域退出](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/free_annotated_slice.zig#L752-L754)会[释放临时计划](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_schedule.zig#L372-L383)。[VerifyOk](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/reg_state_change.zig#L20-L57)带签名、符号等；每条注解只有基础指令、寄存器变化（槽、前后掩码）和步数，不带根令牌、视图代、前驱选择或调用签收链。[Permit](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_schedule.zig#L323-L336)核对同批活切片；全直线另有[内容对照](https://github.com/layola13/sci/blob/2388244ab8a6c4d840edb34ca02b3db01f98f46c/src/verifier/text_schedule.zig#L232-L247)，不能回推出已经销毁的角色收据。
+3. **后续优先级，未实现。** 先在第 1 点尚有完整证据时，评估能否只读导出“声明内根与持有代、具体路径或调用边、处置角色、对应注解”的最小对照；不要从裸注解反推。再解决第 5 节 `take` 后至首次发射间缺少统一消费证据的问题，不能跨生命期持有旧计划。最后才有依据独立核对后端实际清理记录及出口次序。若只能重复比较同一掩码、摘要或文件字节，应停止，不能把它记成新增清理证明。
+
+本节没有改验证器、发射入口或清理策略，没有执行产物、故障试验或平台 CI；不作阶段完成结论。
