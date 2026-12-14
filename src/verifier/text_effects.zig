@@ -1743,12 +1743,12 @@ pub const ExitPlan = struct {
         return if (self.following != null) 2 else @intFromBool(self.link() != null);
     }
 
-    // One existing local-to-leaf transfer, not a relay, a read or
+    // One existing local-to-leaf call, not a relay or
     // either occurrence in a pair. Called only on linked plans.
-    fn singleTransfer(self: *const ExitPlan) bool {
+    fn singleCall(self: *const ExitPlan) bool {
         const edge = self.send orelse return false;
         const target = edge.leaf orelse return false;
-        return self.following == null and edge.relay == null and edge.read_offset == null and target.caller == null;
+        return self.following == null and edge.relay == null and target.caller == null;
     }
 
     pub fn receiptCount(self: *const ExitPlan) usize {
@@ -2011,7 +2011,7 @@ pub const ExitPlan = struct {
         prior: ?struct { name: []const u8, proof: Receivers.Proof } = null,
         finished: ?union(enum) { resource: End, scalar: ScalarEnd } = null,
         trace: Trace = .{},
-        transfer: ?Projection = null,
+        single: union(enum) { other, transfer: Projection, visit: Observation } = .other,
         final: union(enum) { pending, signed: Authority, claimed: Claim, scalar_leaf: *const ScalarEnd, question: *const CallProof } = .pending,
 
         const Node = struct {
@@ -2072,11 +2072,11 @@ pub const ExitPlan = struct {
                             const target = edge.leaf orelse return error.MissingTextReceiver;
                             slot.node.recipient = target.proof orelse return error.MissingTextReceiver;
                             slot.node.earlier = prior;
-                            if (p.singleTransfer()) {
+                            if (p.singleCall()) {
                                 // One independent projection per sending
                                 // edge; just one per actual leaf body.
-                                slot.transfer = .{};
-                                slot.node.recipient.?.transfer = .{};
+                                slot.single = if (edge.read_offset == null) .{ .transfer = .{} } else .{ .visit = .{} };
+                                slot.node.recipient.?.single = slot.single;
                             }
                         } else slot.node.definition = @intCast(id);
                         prior = slot;
@@ -2189,21 +2189,26 @@ pub const ExitPlan = struct {
                     const edge = bound.plan.endpointAt(issuer.exit_plans, end.signature.id, end.edge.ordinal) orelse return false;
                     if (node.edge != edge or edge != end.edge or edge.proof != slot or edge.ty != end.signature.return_ty) return false;
                     const body = bound.body;
-                    if (slot.transfer) |*projection| if (!projection.matches(end, body)) return false;
+                    switch (slot.single) {
+                        .other => {},
+                        inline else => |*projection| if (!projection.matches(end, body)) return false,
+                    }
                     if (node.recipient) |target| {
                         const claim = target.accept(end) orelse return false;
-                        if (bound.plan.singleTransfer()) {
-                            if (slot.transfer == null or target.transfer == null or target.final != .signed or
-                                claim.source != &target.final.signed or claim.via != null or claim.source.effect != .consumes)
-                                return false;
-                        } else if (slot.transfer != null) return false;
+                        if (bound.plan.singleCall()) {
+                            if (target.final != .signed or claim.source != &target.final.signed or claim.via != null) return false;
+                            switch (claim.source.effect) {
+                                .consumes => if (slot.single != .transfer or target.single != .transfer) return false,
+                                .observes => if (slot.single != .visit or target.single != .visit) return false,
+                            }
+                        } else if (slot.single != .other) return false;
                         if (!slot.trace.matches(end.edge, body)) return false;
                         if (node.earlier) |prior| {
                             if (prior.final != .claimed or !claim.follows(prior.final.claimed)) return false;
                         } else if (end.edge.ordinal != 0) return false;
                         slot.final = .{ .claimed = claim };
                     } else {
-                        if (slot.transfer != null and !slot.trace.matches(end.edge, body)) return false;
+                        if (slot.single != .other and !slot.trace.matches(end.edge, body)) return false;
                         slot.final = .{ .signed = slot.certify(issuer, body) orelse return false };
                     }
                 }
@@ -2225,7 +2230,7 @@ pub const ExitPlan = struct {
 
             fn window(edge: *const Link, len: usize) ?Window {
                 if (edge.caller == null) {
-                    if (edge.point != null or edge.read_offset != null or len != 3) return null;
+                    if (edge.point != null or len != 3) return null;
                     return .{ .begin = 1, .limit = len };
                 }
                 const point = edge.point orelse return null;
@@ -2333,6 +2338,91 @@ pub const ExitPlan = struct {
                             std.meta.eql(drop.holder, self.opened) and self.opened.at == 0 and
                             self.before == maskOf(.active) and onlyChange(body[1].delta.changes, 0, self.before, maskOf(.consumed)) and
                             last.delta.changes.len == 0 and ScalarResult.decimal(end.signature.return_ty, last.base.operands[0]) == drop.amount;
+                    },
+                }
+            }
+        };
+
+        // Unlike a transfer, the synchronous read never introduces an
+        // owner in the leaf. Observe the caller's outstanding duty AFTER
+        // the checked call (ReadVisit.confirm matched both sides), then
+        // require its own local release at the sealed scalar terminal.
+        const Observation = struct {
+            const Owner = DirectDisposition.Owner;
+            const Field = struct { holder: Owner, extent: u64 };
+            entry: ?struct {
+                edge: *const Link,
+                contract: Receivers.Read,
+                result: u32,
+                symbol: u32,
+                field: ?Field,
+            } = null,
+            terminal: ?union(enum) { observer, released: Owner } = null,
+
+            fn observe(self: *Observation, seen: ReadVisit, state: *const ledger.Ledger) !void {
+                if (self.entry != null or !seen.live(state, seen.result.scope)) return error.WrongTextReceiver;
+                const contract = seen.edge.reader() orelse return error.WrongTextReceiver;
+                const field: ?Field = if (seen.field) |read| blk: {
+                    const pending = state.exit();
+                    if (pending != .owed or !pending.owed.same(read.owner)) return error.WrongTextSender;
+                    break :blk .{ .holder = Owner.capture(read.owner, read.token), .extent = read.extent };
+                } else null;
+                self.entry = .{ .edge = seen.edge, .contract = contract, .result = seen.result.at, .symbol = seen.result.symbol, .field = field };
+            }
+
+            fn finish(self: *Observation, seen: ReadVisit, state: *const ledger.Ledger, row: ExitCoverage.Receipt) !void {
+                const entry = self.entry orelse return error.MissingTextReceiver;
+                if (self.terminal != null or seen.edge != entry.edge or row.result.domain != state.session or
+                    !seen.result.current(state, row.result.scope) or seen.result.symbol != entry.symbol or
+                    seen.result.at != entry.result or row.result.ty != entry.contract.ty or seen.result.ty != row.result.ty or
+                    row.result.source != .binding or row.result.source.binding.at != entry.result or
+                    row.result.source.binding.calculated != null) return error.WrongTextReceiver;
+                if (seen.field) |read| {
+                    if (entry.field == null or read.scope != row.result.scope or read.extent != entry.field.?.extent or
+                        read.offset != entry.contract.offset or read.ty != entry.contract.ty or
+                        !ExitCoverage.releasedDrop(state, .{ .ref = read.owner, .root = read.token }, entry.field.?.holder.at))
+                        return error.MissingLocalDischarge;
+                    self.terminal = .{ .released = Owner.capture(read.owner, read.token) };
+                } else {
+                    // The existing completedPrefix also rechecked the
+                    // original read-only parameter at this very exit.
+                    if (entry.field != null or !seen.live(state, row.result.scope)) return error.WrongTextReceiver;
+                    self.terminal = .observer;
+                }
+            }
+
+            // The merged call may only create the returned integer. Its
+            // caller's separate drop is the sole retirement of this root.
+            fn matches(self: *const Observation, end: *const End, body: []const regs.AnnotatedInstruction) bool {
+                const entry = self.entry orelse return false;
+                const at = entry.result;
+                const decl = &end.signature;
+                if (entry.edge != end.edge or !std.meta.eql(entry.contract, end.edge.reader() orelse return false) or
+                    decl.return_ty != entry.contract.ty or at >= decl.reg_ids.len or decl.reg_ids[at] != entry.symbol or
+                    body.len != end.input.len or body.len < 3 or body[body.len - 1].base.kind != .return_ or
+                    !ReadVisit.change(body[body.len - 1], at, maskOf(.active), maskOf(.consumed))) return false;
+                switch (self.terminal orelse return false) {
+                    // certify() additionally checks the merged load and
+                    // its result against this formal's own preflight.
+                    .observer => return end.role == .read and entry.field == null and end.actual == null and
+                        body.len == 3 and at == 1 and std.meta.eql(entry.contract.formal, Receivers.pointerFormal(decl, .borrow) orelse return false),
+                    .released => |released| {
+                        const field = entry.field orelse return false;
+                        const actual = end.actual orelse return false;
+                        const point = end.edge.point orelse return false;
+                        if (end.role != .lent or actual.edge != end.edge or !std.meta.eql(field.holder, released) or
+                            released.root != actual.root or released.generation != actual.generation or
+                            point.root != released.at or point.result != at or point.begin >= point.call or
+                            point.call >= point.end or point.end >= body.len) return false;
+                        const size = body[point.begin].base.operands[1];
+                        const store = &body[point.call - 1];
+                        const shape = FieldShape.decode(&store.base) orelse return false;
+                        return size == .imm_u64 and size.imm_u64 == field.extent and
+                            shape.root == released.at and shape.offset == entry.contract.offset and shape.ty == entry.contract.ty and
+                            store.base.kind == .store and store.delta.changes.len == 0 and
+                            ReadVisit.change(body[point.begin], released.at, 0, maskOf(.active)) and
+                            ReadVisit.change(body[point.call], at, 0, maskOf(.active)) and
+                            ReadVisit.change(body[point.end - 1], released.at, maskOf(.active), maskOf(.consumed));
                     },
                 }
             }
@@ -3187,7 +3277,7 @@ pub const ExitCoverage = struct {
     pub fn committedEndpoint(self: *const ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan, before: []const u16, changes: []const regs.RegStateChange) !void {
         if (self.plan.receive) |*leaf| {
             const slot = leaf.proof orelse return error.MissingTextReceiver;
-            if (slot.transfer == null) return;
+            if (slot.single == .other) return;
             const scope = self.current(vb) orelse return error.WrongTextDeclaration;
             if (!std.meta.eql(scope, self.plan.scope) or slot.finished != null or slot.final != .pending or
                 !slot.trace.append(leaf, scope.input, raw, changes)) return error.WrongTextReceiver;
@@ -3275,7 +3365,12 @@ pub const ExitCoverage = struct {
         } else if (action == .inspect) action.inspect else return error.MissingTextReceiver;
         const event = ExitPlan.Event{ .reading = .{ .release = release_root, .source = raw } };
         if (!self.advance(scope, event, null, .{ .observed = proof })) return error.WrongTextReceiver;
-        if (release_root) try self.completedPrefix(vb, false);
+        if (release_root) {
+            try self.completedPrefix(vb, false);
+        } else {
+            const slot = proof.edge.proof orelse return error.MissingTextReceiver;
+            if (slot.single == .visit) try slot.single.visit.observe(proof, &vb.local_owners);
+        }
     }
 
     /// Both workers use the same sealed-in-advance edge. The sender
@@ -3307,7 +3402,7 @@ pub const ExitCoverage = struct {
         const proof = Handoff{ .edge = connection, .token = token, .before = vb.state[at] };
         if (!self.advance(scope, step, null, .{ .endpoint = proof })) return error.WrongTextReceiver;
         const slot = connection.proof orelse return error.MissingTextReceiver;
-        if (slot.transfer) |*projection| try projection.open(proof);
+        if (slot.single == .transfer) try slot.single.transfer.open(proof);
     }
 
     pub fn closeOwner(self: *ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan) !void {
@@ -3636,8 +3731,11 @@ pub const ExitCoverage = struct {
                     return error.WrongTextSender,
             };
             if (self.seal() == null or !slot.record(scope, connection, role, raw, actual)) return error.WrongTextReceiver;
-            if (slot.transfer) |*projection|
-                try projection.finish(self.completed[i] orelse return error.MissingTextReceiver, &vb.local_owners, row);
+            switch (slot.single) {
+                .other => {},
+                .transfer => |*projection| try projection.finish(self.completed[i] orelse return error.MissingTextReceiver, &vb.local_owners, row),
+                .visit => |*projection| try projection.finish(self.read[i] orelse return error.MissingTextReceiver, &vb.local_owners, row),
+            }
         }
     }
 
@@ -7133,7 +7231,7 @@ test "text dispatch: a one-way handoff and a formal release need distinct bound 
         }
         try expect(gate.record(scope, row) and gate.seal() != null);
         const slot = proof.edge.proof.?;
-        const life = &slot.transfer.?;
+        const life = &slot.single.transfer;
         const state = if (i == 0) &receiver else &sender;
         const hold = if (i == 0) null else Pair.Actual.capture(connection, state, owned.ref, owned.root);
         try expect(slot.record(scope, proof.edge, if (i == 0) .disposed else .delivered, row.terminal, hold));
@@ -7252,9 +7350,13 @@ test "text dispatch: a single read keeps the actual generation owed until its ow
     try expect(!ExitPlan.linkCalls(&plans));
     plans[1].send.?.read_offset = 0;
     try expect(ExitPlan.linkCalls(&plans));
+    const Pair = ExitPlan.CallProof;
+    const graph = try Pair.Plan.prepare(testing.allocator, &plans, 2);
+    defer testing.allocator.free(graph.slots);
     const leaf_link = plans[0].endpoint(&plans, leaf.id).?;
     const edge = plans[1].endpoint(&plans, caller.id).?;
     try expect(edge != leaf_link and edge.leaf == leaf_link);
+    try expect(leaf_link.proof.?.single == .visit and edge.proof.?.single == .visit);
     var checked: Receivers = .{};
     defer checked.deinit(testing.allocator);
     try checked.request(testing.allocator, leaf.name);
@@ -7294,6 +7396,9 @@ test "text dispatch: a single read keeps the actual generation owed until its ow
         .result = .{ .scope = caller.id, .domain = &domain, .ty = .u64, .source = .{ .binding = .{ .at = 2, .name = "quoted" } } },
     };
     try expect(gate.advance(scope, read, null, seen));
+    const visit_slot = &edge.proof.?.single.visit;
+    try visit_slot.observe(visit, &sender);
+    try testing.expectError(error.MissingLocalDischarge, visit_slot.finish(visit, &sender, receipt));
     var missing = gate;
     try expect(!missing.record(scope, receipt) and missing.seal() == null);
     missing = gate;
@@ -7303,6 +7408,75 @@ test "text dispatch: a single read keeps the actual generation owed until its ow
     try expect(gate.advance(scope, release, null, seen));
     try expect(gate.record(scope, receipt) and gate.seal() != null);
     try expect(!visit.live(&sender, caller.id));
+    try visit_slot.finish(visit, &sender, receipt);
+    try testing.expectError(error.WrongTextReceiver, visit_slot.finish(visit, &sender, receipt));
+
+    // Abstract merged edits only. The field never changes owners.
+    const holder = Pair.Actual.capture(edge, &sender, actual, field.token).?;
+    const slot = edge.proof.?;
+    try expect(slot.record(scope, edge, .lent, receipt.terminal, holder));
+    const bound = slot.resource().?;
+    var edits = [_]regs.RegStateChange{
+        .{ .reg = 1, .before = 0, .after = maskOf(.active) },
+        delta[0],
+        .{ .reg = 1, .before = maskOf(.active), .after = maskOf(.consumed) },
+        .{ .reg = 2, .before = maskOf(.active), .after = maskOf(.consumed) },
+    };
+    var body: [6]regs.AnnotatedInstruction = undefined;
+    body[1].base = isa.makeInstruction(.alloc, 1, 1, null, "");
+    body[1].base.operands[1] = .{ .imm_u64 = field.extent };
+    body[1].delta = .{ .changes = edits[0..1] };
+    body[2].base = isa.makeInstruction(.store, 1, 1, null, "");
+    body[2].base.operands = .{ .{ .reg = actual.place }, .{ .imm_u64 = field.offset }, .none, .{ .ty = @backingInt(field.ty) } };
+    body[2].delta = regs.emptyRegStateDelta();
+    for (3..6) |i| body[i].delta = .{ .changes = edits[i - 2 .. i - 1] };
+    body[5].base = isa.makeInstruction(.return_, 1, 1, null, "");
+    try expect(visit_slot.matches(bound, &body));
+    var different = visit_slot.*;
+    different.entry.?.field.?.holder.generation = @fromBackingInt(0);
+    try expect(!different.matches(bound, &body));
+    different = visit_slot.*;
+    different.entry.?.field.?.extent += 8;
+    try expect(!different.matches(bound, &body));
+    different = visit_slot.*;
+    different.entry.?.contract.offset += 8;
+    try expect(!different.matches(bound, &body));
+    different = visit_slot.*;
+    different.terminal = .observer;
+    try expect(!different.matches(bound, &body));
+    var changed = bound.*;
+    changed.role = .delivered;
+    try expect(!visit_slot.matches(&changed, &body));
+    std.mem.swap(regs.RegStateDelta, &body[3].delta, &body[4].delta);
+    try expect(!visit_slot.matches(bound, &body));
+
+    // A read-only formal's own receipt never imports the heap token.
+    var observer = elsewhere.start(testing.allocator);
+    defer observer.deinit();
+    const use = ReadVisit{ .edge = leaf_link, .field = null, .result = IntegerBinding.named(&observer, &leaf, 1, .u64).? };
+    const leaf_receipt = T.Receipt{
+        .discharge = null,
+        .terminal = &sites[2],
+        .result = .{ .scope = leaf.id, .domain = &elsewhere, .ty = .u64, .source = .{ .binding = .{ .at = 1, .name = "fee" } } },
+    };
+    const recipient = leaf_link.proof.?;
+    const witness = &recipient.single.visit;
+    try witness.observe(use, &observer);
+    try testing.expectError(error.WrongTextReceiver, witness.finish(use, &sender, receipt));
+    try witness.finish(use, &observer, leaf_receipt);
+    try expect(recipient.record(plans[0].scope, leaf_link, .read, &sites[2], null));
+    var result: [3]regs.AnnotatedInstruction = undefined;
+    result[1].delta = .{ .changes = edits[0..1] };
+    result[2].base = body[5].base;
+    result[2].delta = .{ .changes = edits[2..3] };
+    try expect(witness.matches(recipient.resource().?, &result));
+    try expect(!visit_slot.matches(recipient.resource().?, &result));
+    different = witness.*;
+    different.entry.?.symbol += 1;
+    try expect(!different.matches(recipient.resource().?, &result));
+    different = witness.*;
+    different.terminal = visit_slot.terminal;
+    try expect(!different.matches(recipient.resource().?, &result));
 }
 
 test "text dispatch: terminal computation needs the same committed producer and result" {
