@@ -584,7 +584,10 @@ pub const Selection = union(enum) {
                     var pending: []const effects.ExitPlan.DirectDisposition = if (direct) |d| d.slots else &.{};
                     const values = if (direct) |d| d.values else null;
                     if (values == null) all_straight = false;
-                    var edits: []const effects.ExitPlan.ValueDelta = if (values) |v| v.slots else &.{};
+                    var edits = effects.ExitPlan.ValueDelta.Cursor{
+                        .declaration = decl.id,
+                        .remaining = if (values) |v| v.slots else &.{},
+                    };
                     var trial_cursor: usize = 0;
                     var joined = effects.ExitPlan.DirectDisposition.Joined.init(plan.issuer.sigs.allocator);
                     defer joined.deinit();
@@ -628,7 +631,7 @@ pub const Selection = union(enum) {
                         }
                     }
                     if (pending.len != 0 or joined.count() != 0) return error.WrongTextDisposition;
-                    if (edits.len != 0) return error.WrongTextValueDelta;
+                    if (!edits.complete()) return error.WrongTextValueDelta;
                     try plan.plans[i].requireSharedTrace();
                     try plan.plans[i].requireLoopTrace();
                 }

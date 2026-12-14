@@ -1552,21 +1552,66 @@ pub const ExitPlan = struct {
     pub const ValueDelta = struct {
         source: ?*const isa.Instruction = null,
         edit: ?regs.RegStateChange = null,
+        field: ?Field = null,
 
-        fn record(self: *ValueDelta, raw: *const isa.Instruction, changes: []const regs.RegStateChange) !void {
+        // Only the committed worker can supply this identity. A zero-edit
+        // store is still rooted in a particular live, unborrowed binding.
+        // Drop the Session pointer before the worker is released.
+        const Field = struct {
+            declaration: u32,
+            holder: DirectDisposition.Owner,
+            extent: u64,
+            offset: u64,
+            ty: sig.PrimType,
+
+            fn capture(state: *const ledger.Ledger, declaration: u32, checked: IntegerField) !Field {
+                if (declaration != checked.scope or !checked.current(state)) return error.WrongTextValueDelta;
+                return .{
+                    .declaration = declaration,
+                    .holder = DirectDisposition.Owner.capture(checked.owner, checked.token),
+                    .extent = checked.extent,
+                    .offset = checked.offset,
+                    .ty = checked.ty,
+                };
+            }
+
+            fn require(self: Field, declaration: u32, item: *const isa.Instruction, joined: *DirectDisposition.Joined) !void {
+                const shape = FieldShape.decode(item) orelse return error.WrongTextValueDelta;
+                const held = self.holder.match(joined) catch return error.WrongTextValueDelta;
+                if (self.declaration != declaration or held.views != 0 or shape.root != self.holder.at or
+                    shape.offset != self.offset or shape.ty != self.ty or !shape.fits(self.extent))
+                    return error.WrongTextValueDelta;
+            }
+        };
+
+        // One cursor over the existing per-declaration receipt slice.
+        // A field is paired once, and only across confirmed scalar copies.
+        pub const Cursor = struct {
+            declaration: u32,
+            remaining: []const ValueDelta,
+            written: ?*const ValueDelta = null,
+
+            pub fn complete(self: Cursor) bool {
+                return self.remaining.len == 0 and self.written == null;
+            }
+        };
+
+        fn record(self: *ValueDelta, raw: *const isa.Instruction, changes: []const regs.RegStateChange, field: ?Field) !void {
             if (self.source != null or changes.len > 1) return error.WrongTextValueDelta;
-            self.* = .{ .source = raw, .edit = if (changes.len == 1) changes[0] else null };
+            if ((raw.kind == .load or raw.kind == .store) != (field != null)) return error.WrongTextValueDelta;
+            self.* = .{ .source = raw, .edit = if (changes.len == 1) changes[0] else null, .field = field };
         }
 
         // Each site must own exactly ONE worker receipt. In particular
         // an assignment's spelling or a fresh-looking mask is not enough
         // to decide whether its caller copied a value or moved a duty.
-        pub fn consume(values: *[]const ValueDelta, duties: *[]const DirectDisposition, raw: *const isa.Instruction, actual: *const regs.AnnotatedInstruction, joined: *DirectDisposition.Joined) !void {
-            const value = values.len != 0 and values.*[0].source == raw;
+        pub fn consume(values: *Cursor, duties: *[]const DirectDisposition, raw: *const isa.Instruction, actual: *const regs.AnnotatedInstruction, joined: *DirectDisposition.Joined) !void {
+            const value = values.remaining.len != 0 and values.remaining[0].source == raw;
             const duty = duties.len != 0 and duties.*[0].source == raw;
             if (!value and !duty) return error.MissingTextValueDelta;
             if (value and duty) return error.WrongTextValueDelta;
             if (duty) {
+                if (values.written != null) return error.WrongTextValueDelta;
                 if (!DirectDisposition.unconditional(raw.kind) and raw.kind != .assign) return error.WrongTextDisposition;
                 return DirectDisposition.consume(duties, raw, actual, joined);
             }
@@ -1581,10 +1626,26 @@ pub const ExitPlan = struct {
                 if (from != .reg or to != .reg or joined.contains(from.reg) or joined.contains(to.reg) or
                     !onlyChange(changes, to.reg, 0, maskOf(.active))) return error.WrongTextValueDelta;
             }
-            if (values.*[0].edit) |expected| {
+            const row = &values.remaining[0];
+            if (row.edit) |expected| {
                 if (changes.len != 1 or !std.meta.eql(expected, changes[0])) return error.WrongTextValueDelta;
             } else if (changes.len != 0) return error.WrongTextValueDelta;
-            values.* = values.*[1..];
+            if (row.field) |field| {
+                try field.require(values.declaration, &actual.base, joined);
+                if (raw.kind == .store) {
+                    if (values.written != null or row.edit != null) return error.WrongTextValueDelta;
+                    values.written = row;
+                } else {
+                    const written = values.written orelse return error.MissingTextValueDelta;
+                    const dest = actual.base.operands[0];
+                    if (!std.meta.eql(field, written.field orelse return error.MissingTextValueDelta) or
+                        dest != .reg or joined.contains(dest.reg) or !onlyChange(changes, dest.reg, 0, maskOf(.active)))
+                        return error.WrongTextValueDelta;
+                    values.written = null;
+                }
+            } else if (raw.kind == .load or raw.kind == .store or
+                (values.written != null and !fieldTransparent(&actual.base))) return error.WrongTextValueDelta;
+            values.remaining = values.remaining[1..];
         }
     };
 
@@ -4052,7 +4113,11 @@ pub const ExitCoverage = struct {
             switch (action) {
                 .scalar_access, .scalar_result => {
                     if (self.values_recorded >= values.slots.len) return error.WrongTextValueDelta;
-                    try values.slots[self.values_recorded].record(raw, changes);
+                    const field = if (action == .scalar_access) switch (action.scalar_access.op) {
+                        .write, .read => |checked| try ExitPlan.ValueDelta.Field.capture(&vb.local_owners, scope.decl.id, checked),
+                        .copy, .calculation => null,
+                    } else null;
+                    try values.slots[self.values_recorded].record(raw, changes, field);
                     self.values_recorded += 1;
                 },
                 .action => {
@@ -6490,12 +6555,23 @@ test "text dispatch: straight scalar and owner receipts partition every committe
     const expectError = testing.expectError;
     // Abstract instruction positions and mask edits only. A zero edit
     // is a positive receipt, and cannot stand for a different zero edit.
-    const sites = [_]isa.Instruction{
+    var sites = [_]isa.Instruction{
         isa.makeInstruction(.store, 1, 1, null, ""),
         isa.makeInstruction(.store, 1, 1, null, ""),
         isa.makeInstruction(.load, 2, 1, null, ""),
         isa.makeInstruction(.return_, 3, 1, null, ""),
     };
+    const ty = isa.Operand{ .ty = @backingInt(sig.PrimType.i32) };
+    sites[0].operands = .{ .{ .reg = 1 }, .{ .imm_u64 = 4 }, .{ .text = "amount" }, ty };
+    sites[1].operands = sites[0].operands;
+    sites[2].operands = .{ .{ .reg = 4 }, .{ .reg = 1 }, .{ .imm_u64 = 4 }, ty };
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const ref = (try state.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
+    const checked = IntegerField{ .scope = 11, .owner = ref, .token = state.localHeap(1).?, .offset = 4, .extent = 8, .ty = .i32 };
+    const field = try V.Field.capture(&state, 11, checked);
+    try expectError(error.WrongTextValueDelta, V.Field.capture(&state, 12, checked));
     const active = maskOf(.active);
     var edits = [_]regs.RegStateChange{
         .{ .reg = 4, .before = 0, .after = active },
@@ -6505,14 +6581,15 @@ test "text dispatch: straight scalar and owner receipts partition every committe
     var joined = D.Joined.init(testing.allocator);
     defer joined.deinit();
     var duties: []const D = &.{};
-    var rest: []const V = &bank;
+    var rest = V.Cursor{ .declaration = 11, .remaining = &bank };
     var actual = regs.AnnotatedInstruction{ .base = sites[0], .delta = regs.emptyRegStateDelta(), .gas_step_cost = 1 };
     try expectError(error.MissingTextValueDelta, V.consume(&rest, &duties, &sites[0], &actual, &joined));
-    try bank[0].record(&sites[0], &.{});
-    try expectError(error.WrongTextValueDelta, bank[0].record(&sites[1], &.{}));
-    try expectError(error.WrongTextValueDelta, bank[1].record(&sites[2], &edits));
-    try bank[1].record(&sites[2], edits[0..1]);
-    try bank[2].record(&sites[3], edits[1..]);
+    try expectError(error.WrongTextValueDelta, bank[0].record(&sites[0], &.{}, null));
+    try bank[0].record(&sites[0], &.{}, field);
+    try expectError(error.WrongTextValueDelta, bank[0].record(&sites[1], &.{}, field));
+    try expectError(error.WrongTextValueDelta, bank[1].record(&sites[2], &edits, field));
+    try bank[1].record(&sites[2], edits[0..1], field);
+    try bank[2].record(&sites[3], edits[1..], null);
     try expectError(error.MissingTextValueDelta, V.consume(&rest, &duties, &sites[1], &actual, &joined));
     const duplicate = [_]D{.{ .source = &sites[0] }};
     var overlap: []const D = &duplicate;
@@ -6520,7 +6597,48 @@ test "text dispatch: straight scalar and owner receipts partition every committe
     actual.delta.changes = edits[0..1];
     try expectError(error.WrongTextValueDelta, V.consume(&rest, &duties, &sites[0], &actual, &joined));
     actual.delta = regs.emptyRegStateDelta();
+    // A zero edit alone does not certify its owner. Neither do the same
+    // slot and shape if the declaration, root or binding has changed.
+    try expectError(error.WrongTextValueDelta, V.consume(&rest, &duties, &sites[0], &actual, &joined));
+    const birth = D.Confirmed{ .acquire = D.Owner.capture(ref, checked.token) };
+    try birth.pair(&joined);
+    const Difference = enum { root, slot, generation, declaration, offset, ty, absent };
+    for (std.enums.values(Difference)) |part| {
+        var wrong = field;
+        switch (part) {
+            .root => wrong.holder.root = @fromBackingInt(99),
+            .slot => wrong.holder.at = 2,
+            .generation => wrong.holder.generation = @fromBackingInt(78),
+            .declaration => wrong.declaration += 1,
+            .offset => wrong.offset = 0,
+            .ty => wrong.ty = .u32,
+            .absent => {},
+        }
+        bank[0].field = if (part == .absent) null else wrong;
+        try expectError(error.WrongTextValueDelta, V.consume(&rest, &duties, &sites[0], &actual, &joined));
+        try testing.expect(rest.written == null and rest.remaining.len == 3);
+    }
+    bank[0].field = field;
+    const view = (try state.apply(.{ .lend = .{ .from = ref, .to = 2, .scope = 11, .access = .shared } })).?;
+    const loan = try D.Loan.capture(ref, checked.token, view);
+    try (D.Confirmed{ .open_view = loan }).pair(&joined);
+    try expectError(error.WrongTextValueDelta, V.Field.capture(&state, 11, checked));
+    try expectError(error.WrongTextValueDelta, V.consume(&rest, &duties, &sites[0], &actual, &joined));
+    _ = try state.apply(.{ .end = view });
+    try (D.Confirmed{ .end_view = loan }).pair(&joined);
     try V.consume(&rest, &duties, &sites[0], &actual, &joined);
+    var unpaired = V.Cursor{ .declaration = 11, .remaining = &.{}, .written = rest.written };
+    try testing.expect(!unpaired.complete());
+    unpaired.remaining = rest.remaining;
+    unpaired.written = null;
+    actual.base = sites[2];
+    actual.delta.changes = edits[0..1];
+    try expectError(error.MissingTextValueDelta, V.consume(&unpaired, &duties, &sites[2], &actual, &joined));
+    // Both extents cover this field, yet the read must match THIS write.
+    bank[1].field.?.extent = 16;
+    try expectError(error.WrongTextValueDelta, V.consume(&rest, &duties, &sites[2], &actual, &joined));
+    try testing.expect(rest.written == &bank[0] and rest.remaining.len == 2);
+    bank[1].field = field;
     for (sites[2..], 0..) |*position, i| {
         actual.base = position.*;
         actual.delta = regs.emptyRegStateDelta();
@@ -6532,7 +6650,11 @@ test "text dispatch: straight scalar and owner receipts partition every committe
         try V.consume(&rest, &duties, position, &actual, &joined);
         try expectError(error.MissingTextValueDelta, V.consume(&rest, &duties, position, &actual, &joined));
     }
-    try testing.expect(rest.len == 0 and joined.count() == 0);
+    try testing.expect(rest.complete() and joined.count() == 1);
+    _ = try state.apply(.{ .release = ref });
+    try (D.Confirmed{ .release = birth.acquire }).pair(&joined);
+    try testing.expect(joined.count() == 0);
+    try state.checkExit();
 }
 
 test "text dispatch: direct dispositions match each merged sparse edit at exactly one source site" {
