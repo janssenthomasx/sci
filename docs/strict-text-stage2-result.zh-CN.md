@@ -351,3 +351,30 @@ python3 tools/check_strict_text.py --sa "$SA" --baseline "$PREV" --work-dir "$WO
 [换序原值与副本](https://github.com/layola13/sci/blob/34201ac74f0fe8729697e409304b5169bce150ec/src/verifier/free_annotated_slice.zig#L1089-L1128)两种声明顺序、两种 jobs 均由正式凭证定位调用者的 `price`；测试采样未参与。[随仓对照](https://github.com/layola13/sci/blob/34201ac74f0fe8729697e409304b5169bce150ec/tools/check_strict_text.py#L82-L102)沿用 §10.4 命令和同工具链直接前版：Debug / ReleaseSafe 定向各 32/32，两构建各 3/3；LLVM 开 124 组（50 对 jobs），关 34 组（15 对）。新脚本包含旧组，不累加。check、obj、static、exe 的普通原值和叶副本均经严格冷暖准入；调用者另复制结果时默认合法，严格仍报 `MissingStrictTextPermit / direct_call` 指令 1，未改写输出。
 
 只新增这一条既有按值合同中的来源证明。多条普通纯值调用、调用者复制结果、任意层转发、外部或间接调用均不据此获证。首次发射凭证消费仍按 §10.3 单列，未运行目标或核对平台 CI，不能由此判定整个阶段完成。
+
+### 10.6 多个调用者共用一个叶，与同一调用者连续调用是两件事
+
+[159954eb](https://github.com/layola13/sci/commit/159954ebc647b753141c29592fdaad9df6263bda) 放开的是**同一模块中多个相互独立的调用者，各自只做一次普通整数直调**。同一调用者连续两次直调仍未获证。以下前半是这次实现和实测，后半仅是源码核对，不增加准入范围。
+
+[准备依赖图](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/text_effects.zig#L2777-L2834)时按本批叶声明编号只留一份叶依赖。每个调用者有自己的节点、实参位置表和逆向表切片。[合批签收](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/text_effects.zig#L2968-L3039)时先认真实叶终结，再查本节点是否尚未消费、调用者编号和两张表的切片是否都与预定范围一致，最后核该调用自己的新结果及返回。[抽象对照](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/text_effects.zig#L6576-L6630)特意使两端局部编号和实参内容相同：换用另一调用者的切片仍不能完成整批，已消费的第一处也不能再签。
+
+**复跑增量。** 以 [340a8733](https://github.com/layola13/sci/commit/340a873359c1a8fffd9d71aa7a85fed7956e1a77) 为同工具链基线，沿用 §10.4 的命令。[共享叶订单](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/tools/check_strict_text.py#L91-L107)中，前版 `check --strict-text` 两种 jobs 都在第二个调用者的声明处拒证（`call_link`，零基位置 5）。本版[正式签收后读出的输入序号](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/free_annotated_slice.zig#L1141-L1167)分别为 1、0；另用不同参数数目的独立调用夹在两者之间，原对应关系保持。调用者复制结果的对照仍是默认合法、严格拒证（`direct_call`，位置 1）。
+
+|相同配置对照|前版矩阵|本版矩阵|本版多出的组|
+|---|---:|---:|---|
+|LLVM 开|124 组 / 50 对 jobs|132 组 / 54 对 jobs|check、obj、exe、静态 lib 各 2 组|
+|LLVM 关，`--check-only`|34 组 / 15 对 jobs|36 组 / 16 对 jobs|check 2 组|
+
+原组结果均保留，不能把两版组数相加。新增组只测非增量；jobs 1/2 同条件，检查指标及对应编译产物在严格冷暖、默认和前版默认间一致。Debug / ReleaseSafe 定向各 32/32，LLVM 开关构建各 3/3。没有执行生成物，不代表实际并行度或平台 CI。
+
+**同一调用者连续两笔普通整数直调：暂不放行。** 可以复用同一张图和终值核对，但缺少在同一正文内逐笔证明的中间状态。第一笔**调用收据已消费**与第一笔**整数结果仍有效**必须同时成立。
+
+|核对处|已有两笔资源调用|普通整数调用缺少什么|
+|---|---|---|
+|预选和定位|[调用游标](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/text_effects.zig#L2479-L2518)沿实际指令分割相邻窗口，查新槽和最后返回。|[当前纯值计划](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/text_effects.zig#L2586-L2628)只接受声明、一次调用、一次原值返回。切片能隔开不同调用者，却没有同一声明内的逐调用点身份。|
+|现场和出口|[前缀核账](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/text_effects.zig#L4842-L4902)在同一账本核前一笔结果仍有效，[合批投影](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/text_effects.zig#L3193-L3233)另查它之后没有改写，末笔才被返回。|[实参现场](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/text_effects.zig#L4129-L4168)要求尚无局部结果；[终结增量](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/text_effects.zig#L4422-L4436)只记录一次新建和同一槽的返回。[整数出口](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/text_effects.zig#L5273-L5350)能区分未返回的有效整数和已返回的槽，但仅凭终态不能证明首结果来自哪次调用，或它是否在第二次调用中被读取。|
+|前驱与结果来源|图中 `earlier` 要求同一接收者及已签的资源移交或只读收据，[连续声明核对](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/text_effects.zig#L3440-L3446)还要求不同资源根和持有代。|普通整数没有资源根或持有代。[当前来源反查](https://github.com/layola13/sci/blob/159954ebc647b753141c29592fdaad9df6263bda/src/verifier/text_effects.zig#L3525-L3571)要求结果槽由这一次调用建立并在紧邻返回中消费，不能作为首笔保留收据。|
+
+**下一次验收条件（设计，未执行）。** 先限同一私有叶，两个同型按值原参。两次分别按相反排列读这两个原参，叶只选第一项，各自建立新结果，只返回第二笔。应由同一计划将每笔绑定到真实调用位置、各自实参窗口、原形参来源和结果槽；第二笔须核首笔确实已签且结果仍有效，出口须证明首结果没有再被使用或改写、第二个结果恰好返回一次。不能只凭“没有改写”推断“没有读取”：两次实际参数都必须来自原形参。缺前驱、窗口互换、重复占用结果、拿首结果给下一笔、终值错配均应在抽象状态中拒证。没有这些事实就不复用资源角色或另开通道。
+
+首次发射仍只沿用 §10.3 的只读结论：两个发射入口均须核实本批实际交付视图；本次没有实施或验证该消费，产物一致不能替代它。阶段二仍未通过。
