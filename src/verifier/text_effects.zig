@@ -1779,12 +1779,12 @@ pub const ExitPlan = struct {
         return if (self.following != null) 2 else @intFromBool(self.link() != null);
     }
 
-    // One existing local-to-leaf call, not a relay or
-    // either occurrence in a pair. Called only on linked plans.
-    fn singleCall(self: *const ExitPlan) bool {
+    // Only after linking: one or two independent local calls to an
+    // actual receiving leaf, not a relay or a caller of a relay.
+    fn directLeaf(self: *const ExitPlan) bool {
         const edge = self.send orelse return false;
         const target = edge.leaf orelse return false;
-        return self.following == null and edge.relay == null and target.caller == null;
+        return edge.relay == null and target.caller == null;
     }
 
     pub fn receiptCount(self: *const ExitPlan) usize {
@@ -2047,7 +2047,7 @@ pub const ExitPlan = struct {
         prior: ?struct { name: []const u8, proof: Receivers.Proof } = null,
         finished: ?union(enum) { resource: End, scalar: ScalarEnd } = null,
         trace: Trace = .{},
-        single: union(enum) { other, transfer: Projection, visit: Observation } = .other,
+        projection: union(enum) { other, transfer: Projection, visit: Observation, ordered: Ordered } = .other,
         final: union(enum) { pending, signed: Authority, claimed: Claim, scalar_leaf: *const ScalarEnd, question: *const CallProof } = .pending,
 
         const Node = struct {
@@ -2108,11 +2108,12 @@ pub const ExitPlan = struct {
                             const target = edge.leaf orelse return error.MissingTextReceiver;
                             slot.node.recipient = target.proof orelse return error.MissingTextReceiver;
                             slot.node.earlier = prior;
-                            if (p.singleCall()) {
+                            if (p.directLeaf()) {
                                 // One independent projection per sending
                                 // edge; just one per actual leaf body.
-                                slot.single = if (edge.read_offset == null) .{ .transfer = .{} } else .{ .visit = .{} };
-                                slot.node.recipient.?.single = slot.single;
+                                const receiver = slot.node.recipient.?;
+                                receiver.projection = if (edge.read_offset == null) .{ .transfer = .{} } else .{ .visit = .{} };
+                                slot.projection = if (p.following == null) receiver.projection else .{ .ordered = .{} };
                             }
                         } else slot.node.definition = @intCast(id);
                         prior = slot;
@@ -2225,26 +2226,30 @@ pub const ExitPlan = struct {
                     const edge = bound.plan.endpointAt(issuer.exit_plans, end.signature.id, end.edge.ordinal) orelse return false;
                     if (node.edge != edge or edge != end.edge or edge.proof != slot or edge.ty != end.signature.return_ty) return false;
                     const body = bound.body;
-                    switch (slot.single) {
+                    switch (slot.projection) {
                         .other => {},
                         inline else => |*projection| if (!projection.matches(end, body)) return false,
                     }
                     if (node.recipient) |target| {
                         const claim = target.accept(end) orelse return false;
-                        if (bound.plan.singleCall()) {
+                        if (bound.plan.directLeaf()) {
                             if (target.final != .signed or claim.source != &target.final.signed or claim.via != null) return false;
+                            const paired = bound.plan.following != null;
+                            if (paired != (slot.projection == .ordered)) return false;
                             switch (claim.source.effect) {
-                                .consumes => if (slot.single != .transfer or target.single != .transfer) return false,
-                                .observes => if (slot.single != .visit or target.single != .visit) return false,
+                                .consumes => if (target.projection != .transfer or (!paired and slot.projection != .transfer)) return false,
+                                .observes => if (target.projection != .visit or (!paired and slot.projection != .visit)) return false,
                             }
-                        } else if (slot.single != .other) return false;
+                        } else if (slot.projection != .other) return false;
                         if (!slot.trace.matches(end.edge, body)) return false;
                         if (node.earlier) |prior| {
-                            if (prior.final != .claimed or !claim.follows(prior.final.claimed)) return false;
+                            if (prior.final != .claimed or !claim.follows(prior.final.claimed) or
+                                prior.projection != .ordered or slot.projection != .ordered or
+                                !slot.projection.ordered.follows(&prior.projection.ordered)) return false;
                         } else if (end.edge.ordinal != 0) return false;
                         slot.final = .{ .claimed = claim };
                     } else {
-                        if (slot.single != .other and !slot.trace.matches(end.edge, body)) return false;
+                        if (slot.projection != .other and !slot.trace.matches(end.edge, body)) return false;
                         slot.final = .{ .signed = slot.certify(issuer, body) orelse return false };
                     }
                 }
@@ -2303,6 +2308,81 @@ pub const ExitPlan = struct {
         };
 
         const Disposition = enum { delivered, disposed, lent, read };
+
+        // One receipt per occurrence, even when both invoke the same leaf.
+        // completedPrefix observes the first integer at all three points:
+        // after its call, after the next one, and still active at return.
+        // Only the second result has an active -> consumed terminal edit.
+        const Ordered = struct {
+            const Binding = struct { owner: Actual, role: Disposition, at: u32, symbol: u32 };
+            const Progress = enum { empty, first, both, retained, returned };
+            value: ?Binding = null,
+            phase: Progress = .empty,
+
+            fn observe(self: *Ordered, entry: Binding, mask: u16, count: usize, returned: bool) bool {
+                const edge = entry.owner.edge;
+                const point = edge.point orelse return false;
+                const earlier = edge.ordinal == 0;
+                if (entry.at != point.result or entry.at == point.root or
+                    entry.role != (if (edge.read_offset == null) Disposition.delivered else .lent) or
+                    mask != maskOf(if (returned and !earlier) .consumed else .active)) return false;
+                if (self.value) |prior| if (!std.meta.eql(prior, entry)) return false;
+                if (returned) {
+                    if (count != 2 or self.phase != .both or self.value == null) return false;
+                    self.phase = if (earlier) .retained else .returned;
+                } else if (count == 1) {
+                    if (!earlier or self.phase != .empty or self.value != null) return false;
+                    self.phase = .first;
+                } else {
+                    if (count != 2 or (self.value != null) != earlier or
+                        self.phase != (if (earlier) Progress.first else .empty)) return false;
+                    self.phase = .both;
+                }
+                self.value = entry;
+                return true;
+            }
+
+            fn matches(self: *const Ordered, end: *const End, body: []const regs.AnnotatedInstruction) bool {
+                const seen = self.value orelse return false;
+                const point = end.edge.point orelse return false;
+                const at = seen.at;
+                if (seen.owner.edge != end.edge or seen.role != end.role or
+                    !std.meta.eql(seen.owner, end.actual orelse return false) or
+                    point.result != at or at >= end.signature.reg_ids.len or end.signature.reg_ids[at] != seen.symbol or
+                    point.begin >= point.call or point.call >= point.end or point.end >= body.len or
+                    body.len != end.input.len or body[body.len - 1].base.kind != .return_) return false;
+                const call = body[point.call];
+                switch (seen.role) {
+                    .delivered => {
+                        const edits = call.delta.changes;
+                        if (end.edge.read_offset != null or edits.len != 2 or !Handoff.changed(point, edits[0].before, edits) or
+                            !ReadVisit.change(body[point.begin], point.root, 0, edits[0].before)) return false;
+                    },
+                    .lent => if (end.edge.read_offset == null or !ReadVisit.change(call, at, 0, maskOf(.active)) or
+                        !ReadVisit.change(body[point.end - 1], point.root, maskOf(.active), maskOf(.consumed))) return false,
+                    .disposed, .read => return false,
+                }
+                // Trace.matches binds each edit to its own real window.
+                // Across both windows the earlier result has no later edit.
+                if (end.edge.ordinal == 0) {
+                    if (self.phase != .retained or point.end == body.len - 1) return false;
+                    for (body[point.call + 1 ..]) |item| {
+                        for (item.delta.changes) |edit| if (edit.reg == at) return false;
+                    }
+                    return true;
+                }
+                return self.phase == .returned and point.end == body.len - 1 and
+                    ReadVisit.change(body[point.end], at, maskOf(.active), maskOf(.consumed));
+            }
+
+            fn follows(self: *const Ordered, prior: *const Ordered) bool {
+                const first = prior.value orelse return false;
+                const last = self.value orelse return false;
+                return prior.phase == .retained and self.phase == .returned and first.role == last.role and
+                    first.at != last.at and first.symbol != last.symbol and
+                    (first.owner.edge.point orelse return false).end == (last.owner.edge.point orelse return false).begin;
+            }
+        };
 
         // A sender and its checked leaf have DIFFERENT local namespaces.
         // Save each worker's actual opening and closing evidence separately;
@@ -3330,7 +3410,7 @@ pub const ExitCoverage = struct {
     pub fn committedEndpoint(self: *const ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan, before: []const u16, changes: []const regs.RegStateChange) !void {
         if (self.plan.receive) |*leaf| {
             const slot = leaf.proof orelse return error.MissingTextReceiver;
-            if (slot.single == .other) return;
+            if (slot.projection == .other) return;
             const scope = self.current(vb) orelse return error.WrongTextDeclaration;
             if (!std.meta.eql(scope, self.plan.scope) or slot.finished != null or slot.final != .pending or
                 !slot.trace.append(leaf, scope.input, raw, changes)) return error.WrongTextReceiver;
@@ -3422,7 +3502,7 @@ pub const ExitCoverage = struct {
             try self.completedPrefix(vb, false);
         } else {
             const slot = proof.edge.proof orelse return error.MissingTextReceiver;
-            if (slot.single == .visit) try slot.single.visit.observe(proof, &vb.local_owners);
+            if (slot.projection == .visit) try slot.projection.visit.observe(proof, &vb.local_owners);
         }
     }
 
@@ -3455,7 +3535,7 @@ pub const ExitCoverage = struct {
         const proof = Handoff{ .edge = connection, .token = token, .before = vb.state[at] };
         if (!self.advance(scope, step, null, .{ .endpoint = proof })) return error.WrongTextReceiver;
         const slot = connection.proof orelse return error.MissingTextReceiver;
-        if (slot.single == .transfer) try slot.single.transfer.open(proof);
+        if (slot.projection == .transfer) try slot.projection.transfer.open(proof);
     }
 
     pub fn closeOwner(self: *ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan) !void {
@@ -3736,6 +3816,18 @@ pub const ExitCoverage = struct {
             if (held.ref.place != point.root or held.ref.domain != state.session) return error.WrongTextSender;
             if (previous) |old| if (old.root == held.root or old.ref.generation == held.ref.generation)
                 return error.WrongTextSender;
+            if (self.plan.following != null) {
+                const slot = connection.proof orelse return error.MissingTextSender;
+                const value = IntegerBinding.named(state, &vb.current_sig.?, point.result, connection.ty) orelse return error.MissingTextSender;
+                const owner = ExitPlan.CallProof.Actual.capture(connection, state, held.ref, held.root) orelse return error.MissingTextSender;
+                if (slot.projection != .ordered or slot.trace.edge != connection or !value.current(state, connection.caller) or
+                    !slot.projection.ordered.observe(.{
+                        .owner = owner,
+                        .role = if (self.read[index] != null) .lent else .delivered,
+                        .at = value.at,
+                        .symbol = value.symbol,
+                    }, vb.state[value.at], count, returned)) return error.WrongTextSender;
+            }
             previous = held;
         }
     }
@@ -3788,8 +3880,8 @@ pub const ExitCoverage = struct {
                     return error.WrongTextSender,
             };
             if (self.seal() == null or !slot.record(scope, connection, role, raw, actual)) return error.WrongTextReceiver;
-            switch (slot.single) {
-                .other => {},
+            switch (slot.projection) {
+                .other, .ordered => {},
                 .transfer => |*projection| try projection.finish(self.completed[i] orelse return error.MissingTextReceiver, &vb.local_owners, row),
                 .visit => |*projection| try projection.finish(self.read[i] orelse return error.MissingTextReceiver, &vb.local_owners, row),
             }
@@ -7318,7 +7410,7 @@ test "text dispatch: a one-way handoff and a formal release need distinct bound 
         }
         try expect(gate.record(scope, row) and gate.seal() != null);
         const slot = proof.edge.proof.?;
-        const life = &slot.single.transfer;
+        const life = &slot.projection.transfer;
         const state = if (i == 0) &receiver else &sender;
         const hold = if (i == 0) null else Pair.Actual.capture(connection, state, owned.ref, owned.root);
         try expect(slot.record(scope, proof.edge, if (i == 0) .disposed else .delivered, row.terminal, hold));
@@ -7399,6 +7491,76 @@ test "text dispatch: successive calls bind distinct resources to both typed posi
     other = claims[1];
     other.actual.generation = claims[0].actual.generation;
     try expect(!other.follows(claims[0]));
+
+    // The effect claims alone cannot prove which integer survived or
+    // which one was returned. Model only the three checked snapshots.
+    const Ordered = Proof.Ordered;
+    const live = maskOf(.active);
+    const spent = maskOf(.consumed);
+    const left = Ordered.Binding{ .owner = claims[0].actual, .role = .delivered, .at = 1, .symbol = 82 };
+    const right = Ordered.Binding{ .owner = claims[1].actual, .role = .delivered, .at = 3, .symbol = 84 };
+    var a: Ordered = .{};
+    var b: Ordered = .{};
+    try expect(!a.observe(left, live, 2, false) and !b.observe(right, live, 1, false));
+    try expect(a.observe(left, live, 1, false) and !a.observe(left, live, 1, false));
+    try expect(!a.observe(left, live, 2, true));
+    var changed = left;
+    changed.owner.generation = right.owner.generation;
+    try expect(!a.observe(changed, live, 2, false));
+    changed = left;
+    changed.role = .lent;
+    try expect(!a.observe(changed, live, 2, false));
+    try expect(a.observe(left, live, 2, false) and b.observe(right, live, 2, false));
+    try expect(!b.follows(&a) and !a.observe(left, spent, 2, true) and !b.observe(right, live, 2, true));
+    changed = right;
+    changed.symbol = left.symbol;
+    try expect(!b.observe(changed, spent, 2, true));
+    try expect(a.observe(left, live, 2, true) and !b.follows(&a));
+    try expect(b.observe(right, spent, 2, true) and b.follows(&a) and !a.follows(&b));
+    try expect(!a.observe(left, live, 2, true) and !b.observe(right, spent, 2, true));
+
+    // An exact pair of merged deltas for the two windows. Neither
+    // register edits nor the result name can be borrowed from its peer.
+    const decl = sig.FunctionSig{
+        .id = 2,
+        .name = "deposit_pair",
+        .params = &.{},
+        .param_ids = &.{},
+        .reg_ids = &.{ 81, 82, 83, 84 },
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .u32,
+        .return_cap = null,
+    };
+    var input: [6]isa.Instruction = undefined;
+    var body: [6]regs.AnnotatedInstruction = undefined;
+    body[5].base = isa.makeInstruction(.return_, 1, 1, null, "");
+    var changes = [_]regs.RegStateChange{
+        .{ .reg = 0, .before = 0, .after = live },
+        .{ .reg = 0, .before = live, .after = spent },
+        .{ .reg = 1, .before = 0, .after = live },
+        .{ .reg = 2, .before = 0, .after = live },
+        .{ .reg = 2, .before = live, .after = spent },
+        .{ .reg = 3, .before = 0, .after = live },
+        .{ .reg = 3, .before = live, .after = spent },
+    };
+    body[1].delta = .{ .changes = changes[0..1] };
+    body[2].delta = .{ .changes = changes[1..3] };
+    body[3].delta = .{ .changes = changes[3..4] };
+    body[4].delta = .{ .changes = changes[4..6] };
+    body[5].delta = .{ .changes = changes[6..7] };
+    var end = Proof.End{ .issuer = &input, .edge = &first, .role = .delivered, .actual = left.owner, .signature = decl, .input = &input, .terminal = &input[5] };
+    try expect(a.matches(&end, &body) and !b.matches(&end, &body));
+    changes[6].reg = 1;
+    try expect(!a.matches(&end, &body));
+    end.edge = &second;
+    end.actual = right.owner;
+    try expect(!b.matches(&end, &body));
+    changes[6].reg = 3;
+    try expect(b.matches(&end, &body) and !a.matches(&end, &body));
+    end.role = .lent;
+    try expect(!b.matches(&end, &body));
 }
 
 test "text dispatch: a single read keeps the actual generation owed until its own release" {
@@ -7443,7 +7605,7 @@ test "text dispatch: a single read keeps the actual generation owed until its ow
     const leaf_link = plans[0].endpoint(&plans, leaf.id).?;
     const edge = plans[1].endpoint(&plans, caller.id).?;
     try expect(edge != leaf_link and edge.leaf == leaf_link);
-    try expect(leaf_link.proof.?.single == .visit and edge.proof.?.single == .visit);
+    try expect(leaf_link.proof.?.projection == .visit and edge.proof.?.projection == .visit);
     var checked: Receivers = .{};
     defer checked.deinit(testing.allocator);
     try checked.request(testing.allocator, leaf.name);
@@ -7483,7 +7645,7 @@ test "text dispatch: a single read keeps the actual generation owed until its ow
         .result = .{ .scope = caller.id, .domain = &domain, .ty = .u64, .source = .{ .binding = .{ .at = 2, .name = "quoted" } } },
     };
     try expect(gate.advance(scope, read, null, seen));
-    const visit_slot = &edge.proof.?.single.visit;
+    const visit_slot = &edge.proof.?.projection.visit;
     try visit_slot.observe(visit, &sender);
     try testing.expectError(error.MissingLocalDischarge, visit_slot.finish(visit, &sender, receipt));
     var missing = gate;
@@ -7547,7 +7709,7 @@ test "text dispatch: a single read keeps the actual generation owed until its ow
         .result = .{ .scope = leaf.id, .domain = &elsewhere, .ty = .u64, .source = .{ .binding = .{ .at = 1, .name = "fee" } } },
     };
     const recipient = leaf_link.proof.?;
-    const witness = &recipient.single.visit;
+    const witness = &recipient.projection.visit;
     try witness.observe(use, &observer);
     try testing.expectError(error.WrongTextReceiver, witness.finish(use, &sender, receipt));
     try witness.finish(use, &observer, leaf_receipt);
