@@ -3146,6 +3146,86 @@ pub const ExitPlan = struct {
             }
         };
 
+        // Contract only. This is deliberately NOT a variant of finished
+        // or final. No worker produces one and no route can redeem one.
+        // Unlike ScalarEnd, this relates a single ordinary return to the
+        // leaf's own merged local receipt, never to a question or a loan.
+        const PlainValue = struct {
+            const Input = LocalDeclaration.DirectInput;
+            const Argument = struct { position: u32, formal_symbol: u32, source: Input };
+            const Resolved = struct {
+                issuer: *const regs.CollectResult,
+                call: *const isa.Instruction,
+                target: u32,
+                slots: []const u32, // actuals, in formal order, at resolution
+            };
+
+            issuer: *const anyopaque,
+            signature: sig.FunctionSig,
+            input: []const isa.Instruction,
+            terminal: *const isa.Instruction,
+            leaf: *const LocalDeclaration,
+            arguments: []const Argument, // typed facts indexed by caller input
+            result_symbol: u32,
+            result_type: sig.PrimType,
+            created: regs.RegStateChange,
+            returned: regs.RegStateChange,
+
+            fn ordinary(decl: *const sig.FunctionSig) bool {
+                return !decl.is_ffi_wrapper and !decl.is_variadic and !decl.ignored and !decl.should_panic and
+                    !decl.return_fallible and decl.return_nominal == null and (decl.return_cap orelse .by_value) == .by_value and
+                    IntegerBinding.width(decl.return_ty) != null and decl.param_ids.len == decl.params.len;
+            }
+
+            // Assume the enclosing merge has already checked the actual
+            // source and annotations. Neither can supply argument facts.
+            // Return only the original caller input, not an authority.
+            fn origin(self: *const PlainValue, resolved: Resolved, input: []const isa.Instruction, result: *const regs.VerifyOk) ?Input {
+                const owner = resolved.issuer;
+                const end = if (self.leaf.end) |*e| e else return null;
+                const sender = bind(self, owner, input, result) orelse return null;
+                const receiver = bind(end, owner, input, result) orelse return null;
+                if (sender.plan.local_declaration != null or receiver.plan.local_declaration != self.leaf or
+                    sender.plan.receiptCount() != 0 or receiver.plan.receiptCount() != 0 or
+                    sender.plan.scalar_proof != null or receiver.plan.scalar_proof != null) return null;
+                const from = &result.function_sigs[self.signature.id];
+                const to = &result.function_sigs[end.signature.id];
+                const n = self.arguments.len;
+                if (n == 0 or n != resolved.slots.len or n != from.params.len or n != to.params.len or
+                    from.id == to.id or to.id != resolved.target or to.kind != .normal or
+                    (from.kind != .normal and from.kind != .exported) or !ordinary(from) or !ordinary(to) or
+                    self.result_type != from.return_ty or self.result_type != to.return_ty or
+                    from.reg_ids.len != n + 1 or to.reg_ids.len != n) return null;
+                if (self.input.len != 3 or resolved.call != &self.input[1] or resolved.call.kind != .call or
+                    end.input.len != 2 or end.input[0].kind != .func_decl or
+                    self.input[0].kind != (if (from.kind == .normal) isa.InstKind.func_decl else isa.InstKind.export_decl)) return null;
+                self.leaf.requireMerged(.{ .issuer = owner, .decl = to, .input = end.input }, receiver.plan, receiver.body[1].delta.changes) catch return null;
+                const chosen = end.original orelse return null;
+                if (returnedSymbol(owner, end.terminal) != chosen.symbol or chosen.formal >= n) return null;
+                // Inverse maps of equal size: each actual has one typed
+                // destination. A missing or repeated slot cannot satisfy
+                // every position, even when every type is the same.
+                for (resolved.slots, 0..) |slot, pos| {
+                    if (slot >= n) return null;
+                    const arg = self.arguments[slot];
+                    const src = arg.source;
+                    if (arg.position != pos or src.formal != slot or src.slot != slot or
+                        src.symbol != (IntegerBinding.formalSymbol(from, slot) orelse return null) or
+                        arg.formal_symbol != (IntegerBinding.formalSymbol(to, @intCast(pos)) orelse return null) or
+                        IntegerBinding.width(src.ty) == null or src.ty != from.params[slot].ty or src.ty != to.params[pos].ty) return null;
+                }
+                const dest = self.created.reg;
+                if (dest != n or from.reg_ids[dest] != self.result_symbol or from.slotOf(self.result_symbol) != dest or
+                    resolved.call.operands[0] != .reg or resolved.call.operands[0].reg != self.result_symbol or
+                    returnedSymbol(owner, self.terminal) != self.result_symbol or
+                    self.returned.reg != dest or self.created.before != 0 or self.created.after != maskOf(.active) or
+                    self.returned.before != maskOf(.active) or self.returned.after != maskOf(.consumed) or
+                    !onlyChange(sender.body[1].delta.changes, dest, self.created.before, self.created.after) or
+                    !onlyChange(sender.body[2].delta.changes, dest, self.returned.before, self.returned.after)) return null;
+                return self.arguments[resolved.slots[chosen.formal]].source;
+            }
+        };
+
         // A scalar call introduces no resource or ownership claim. Export
         // the checked window only after the local early AND normal exits
         // have both settled, without retaining the worker's ledger domain.
@@ -5793,6 +5873,117 @@ test "text dispatch: direct input receipt joins the original formal to the actua
     plan.named_result = second.symbol;
     receipt.end.?.original = null;
     try testing.expectError(error.MissingTextSource, receipt.requireMerged(transferred, &plan, &delta));
+}
+
+test "text dispatch: ordinary value relation needs an exact local leaf and distinct ordered facts" {
+    const Edge = ExitPlan.CallProof.PlainValue;
+    const expect = testing.expect;
+    const params = [_]sig.ParamSpec{
+        .{ .name = "amount", .ty = .i32, .cap = .by_value },
+        .{ .name = "tax", .ty = .i32, .cap = .by_value },
+    };
+    var decls = [_]sig.FunctionSig{
+        .{ .id = 0, .name = "invoice", .kind = .exported, .params = &params, .param_ids = &.{ 8, 4 }, .reg_ids = &.{ 8, 4, 13 }, .return_ty = .i32, .return_cap = null, .entry_inst_idx = 0, .is_ffi_wrapper = false },
+        .{ .id = 1, .name = "price", .kind = .normal, .params = &params, .param_ids = &.{ 21, 32 }, .reg_ids = &.{ 21, 32 }, .return_ty = .i32, .return_cap = null, .entry_inst_idx = 3, .is_ffi_wrapper = false },
+    };
+    // Abstract positions and deltas only. No program, parser, worker,
+    // observed frame, graph preparation or signature issuance.
+    var sites: [5]isa.Instruction = undefined;
+    var body: [5]regs.AnnotatedInstruction = undefined;
+    for (&sites, &body, [_]isa.InstKind{ .export_decl, .call, .return_, .func_decl, .return_ }) |*raw, *item, kind| {
+        raw.* = isa.makeInstruction(kind, 1, 1, null, "");
+        item.* = .{ .base = raw.*, .delta = regs.emptyRegStateDelta(), .gas_step_cost = 0 };
+    }
+    sites[1].operands[0] = .{ .reg = 13 };
+    sites[2].operands[0] = .{ .reg = 13 };
+    sites[4].operands[0] = .{ .reg = 32 };
+    var edits = [_]regs.RegStateChange{
+        .{ .reg = 2, .before = 0, .after = maskOf(.active) },
+        .{ .reg = 2, .before = maskOf(.active), .after = maskOf(.consumed) },
+        .{ .reg = 1, .before = maskOf(.active), .after = maskOf(.consumed) },
+    };
+    for ([_]usize{ 1, 2, 4 }, 0..) |at, i| {
+        body[at].base.operands[0] = .{ .reg = edits[i].reg };
+        body[at].delta.changes = edits[i..][0..1];
+        body[at].gas_step_cost = 1;
+    }
+    var merged: regs.VerifyOk = undefined;
+    merged.function_sigs = &decls;
+    merged.annotated = &body;
+    var owner: regs.CollectResult = undefined;
+    var starts = [_]usize{ 0, 3 };
+    owner.function_starts.items = &starts;
+    var leaf: ExitPlan.LocalDeclaration = .{};
+    var plans = [_]ExitPlan{
+        .{ .scope = .{ .issuer = &owner, .input = sites[0..3], .decl = &decls[0] } },
+        .{ .scope = .{ .issuer = &owner, .input = sites[3..], .decl = &decls[1] }, .named_result = 32, .local_declaration = &leaf },
+    };
+    owner.exit_plans = &plans;
+    const resolved = Edge.Resolved{ .issuer = &owner, .call = &sites[1], .target = 1, .slots = &.{ 1, 0 } };
+    const arguments = [_]Edge.Argument{
+        .{ .position = 1, .formal_symbol = 32, .source = .{ .formal = 0, .slot = 0, .symbol = 8, .ty = .i32 } },
+        .{ .position = 0, .formal_symbol = 21, .source = .{ .formal = 1, .slot = 1, .symbol = 4, .ty = .i32 } },
+    };
+    const edge = Edge{
+        .issuer = &owner,
+        .signature = decls[0],
+        .input = sites[0..3],
+        .terminal = &sites[2],
+        .leaf = &leaf,
+        .arguments = &arguments,
+        .result_symbol = 13,
+        .result_type = .i32,
+        .created = edits[0],
+        .returned = edits[1],
+    };
+    try expect(edge.origin(resolved, &sites, &merged) == null);
+    try leaf.record(plans[1].scope, &sites[4], .{ .formal = 1, .slot = 1, .symbol = 32, .ty = .i32 });
+    const original = edge.origin(resolved, &sites, &merged) orelse return error.TestUnexpectedResult;
+    try expect(original.formal == 0 and original.slot == 0 and original.symbol == 8 and original.ty == .i32);
+
+    const Mismatch = enum { stale, position, missing, repeated, unselected, callee, terminal, symbol, ty, created, returned, old, question, resource, compatible };
+    const other: u8 = 0;
+    var old: ExitPlan.CallProof = .{};
+    for (std.enums.values(Mismatch)) |part| {
+        var changed = edge;
+        var source = resolved;
+        var args = arguments;
+        changed.arguments = &args;
+        defer {
+            owner.exit_plans = &plans;
+            plans[0].scalar_proof = null;
+            plans[0].send = null;
+            decls[0] = edge.signature;
+        }
+        switch (part) {
+            .stale => changed.issuer = &other,
+            .position => source.slots = &.{ 0, 1 },
+            .missing => changed.arguments = args[1..],
+            .repeated => source.slots = &.{ 1, 1 },
+            .unselected => args[1].source.ty = .u32,
+            .callee => args[0].formal_symbol = 21,
+            .terminal => changed.terminal = &sites[4],
+            .symbol => changed.result_symbol = 8,
+            .ty => changed.result_type = .u32,
+            .created => changed.created.before = maskOf(.active),
+            .returned => changed.returned.reg = 0,
+            .old => plans[0].scalar_proof = &old,
+            .question => {
+                decls[0].return_fallible = true;
+                changed.signature = decls[0];
+            },
+            .resource => plans[0].send = .{ .caller = 0, .target = .{ .declaration = 1, .symbol = 21 }, .ty = .i32 },
+            .compatible => owner.exit_plans = &.{},
+        }
+        try expect(changed.origin(source, &sites, &merged) == null);
+    }
+    for ([_]usize{ 1, 2, 4 }) |at| {
+        const delta = body[at].delta;
+        body[at].delta = regs.emptyRegStateDelta();
+        try expect(edge.origin(resolved, &sites, &merged) == null);
+        body[at].delta = delta;
+    }
+    try expect(old.finished == null and old.final == .pending);
 }
 
 test "text dispatch: leaf projection keeps the selected copy in its original session and span" {
