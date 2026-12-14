@@ -4192,22 +4192,25 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
     const last = &body[body.len - 1];
     const allocator = metadata.sigs.allocator;
     // Only one declared numeric type, with no conversions or rebinding.
-    const Producer = union(enum) { heap: u64, relocated, direct_view, integer };
+    const Producer = union(enum) { heap: u64, relocated, direct_view, integer: enum { formal, local } };
     var defs: std.AutoHashMapUnmanaged(u32, Producer) = .empty;
     defer defs.deinit(allocator);
-    switch (decl.params.len) {
-        0 => if (!calculated and !ScalarResult.literalDomain(decl, last)) return need(.result_binding, body.len),
-        1 => {
-            const p = decl.params[0];
-            const initial = IntegerBinding.formalSymbol(decl, 0) orelse return need(.scalar_contract, 0);
-            if (IntegerBinding.width(p.ty) == null or
-                decl.return_fallible or decl.return_nominal != null or (decl.return_cap orelse .by_value) != .by_value or
-                decl.return_ty != p.ty or decl.param_ids.len != 1) return need(.scalar_contract, 0);
-            // The parameter is already a definition. A fresh local
-            // is not required, and the producer map forbids rebinding.
-            try defs.put(allocator, initial, .integer);
-        },
-        else => return need(.scalar_contract, 0),
+    const values_only = decl.params.len > 1;
+    if (decl.params.len == 0) {
+        if (!calculated and !ScalarResult.literalDomain(decl, last)) return need(.result_binding, body.len);
+    } else {
+        if (IntegerBinding.width(decl.return_ty) == null or decl.return_fallible or decl.return_nominal != null or
+            (decl.return_cap orelse .by_value) != .by_value or decl.param_ids.len != decl.params.len)
+            return need(.scalar_contract, 0);
+        // These are existing definitions, not interchangeable witnesses
+        // merely because they have the same declared type.
+        for (decl.params, 0..) |param, slot| {
+            const symbol = IntegerBinding.formalSymbol(decl, @intCast(slot)) orelse return need(.scalar_contract, 0);
+            if (param.ty != decl.return_ty) return need(.scalar_contract, 0);
+            const entry = try defs.getOrPut(allocator, symbol);
+            if (entry.found_existing) return need(.scalar_contract, 0);
+            entry.value_ptr.* = .{ .integer = .formal };
+        }
     }
     // The assignment arm copies immutable bindings. Do not select a
     // move based on the spelling alone, or carry any alias/field facts
@@ -4218,6 +4221,9 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
     var store_at: usize = 0;
     var pending: ?FieldShape = null;
     for (body[0 .. body.len - 1], 0..) |*item, i| {
+        // Several formals are selectable only for a projection of an
+        // input or its fresh direct copy, never a resource or a calculation.
+        if (values_only and item.kind != .assign) return need(.scalar_contract, 0);
         if (ExitPlan.DirectDisposition.unconditional(item.kind)) dispositions += 1;
         const at = i + 1;
         const missing = need(.local_producer, at);
@@ -4225,7 +4231,7 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
         if (ops[0] != .reg) return missing;
         if (pending != null and item.kind != .load and !fieldTransparent(item)) return need(.field_pair, at);
         const producer: Producer = switch (rule(item.kind)) {
-            .operation => if (calculated and i + 2 == body.len) .integer else return missing,
+            .operation => if (calculated and i + 2 == body.len) .{ .integer = .local } else return missing,
             .acquire => if (ops[1] == .imm_u64 and ops[1].imm_u64 > 0 and ops[2] == .none and ops[3] == .none)
                 .{ .heap = ops[1].imm_u64 }
             else
@@ -4239,7 +4245,10 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
             .copy_or_move => blk: {
                 if (!fieldTransparent(item)) return missing;
                 switch (defs.get(ops[1].reg) orelse return missing) {
-                    .integer => break :blk .integer,
+                    .integer => |source| {
+                        if (values_only and source != .formal) return need(.scalar_contract, 0);
+                        break :blk .{ .integer = .local };
+                    },
                     .direct_view => return missing,
                     .heap, .relocated => {
                         if (default_immutable) return missing;
@@ -4266,7 +4275,7 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
                 }
                 if (!std.meta.eql(pending orelse return need(.field_pair, at), field)) return need(.field_pair, at);
                 pending = null;
-                break :blk .integer;
+                break :blk .{ .integer = .local };
             },
             .end_or_release => {
                 for (ops[1..]) |op| if (op != .none) return missing;
@@ -4296,10 +4305,14 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
 /// These facts are not inherited across labels, calls or reassignments.
 pub const IntegerFacts = struct {
     const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
+    // Keep the common single input inline. The rest are frozen in
+    // formal order, never reconstructed from the chosen return slot.
     initial: ?IntegerBinding = null,
+    remaining: []const IntegerBinding = &.{},
     locals: std.AutoHashMapUnmanaged(u32, IntegerBinding) = .empty,
 
     pub fn deinit(self: *IntegerFacts, allocator: std.mem.Allocator) void {
+        allocator.free(self.remaining);
         self.locals.deinit(allocator);
         self.* = .{};
     }
@@ -4314,8 +4327,16 @@ pub const IntegerFacts = struct {
     /// the first body action. Never infer an input at the return site.
     pub fn beginNamed(self: *IntegerFacts, vb: *const Context) !void {
         const decl = if (vb.current_sig) |*d| d else return error.WrongTextDeclaration;
-        if (decl.params.len != 1 or self.initial != null or self.locals.count() != 0) return error.WrongTextDeclaration;
-        self.initial = self.source(vb, 0) orelse return error.MissingTextSource;
+        if (decl.params.len == 0 or self.initial != null or self.remaining.len != 0 or self.locals.count() != 0)
+            return error.WrongTextDeclaration;
+        const first = self.source(vb, 0) orelse return error.MissingTextSource;
+        const rest = try vb.allocator.alloc(IntegerBinding, decl.params.len - 1);
+        errdefer vb.allocator.free(rest);
+        for (rest, 1..) |*frozen, slot| {
+            frozen.* = self.source(vb, @intCast(slot)) orelse return error.MissingTextSource;
+        }
+        self.initial = first;
+        self.remaining = rest;
     }
 
     fn lookup(self: *const IntegerFacts, state: *const ledger.Ledger, decl: *const sig.FunctionSig, at: u32) ?IntegerBinding {
@@ -4362,8 +4383,10 @@ pub const IntegerFacts = struct {
             if (slot >= limit or state.bindings.contains(slot)) return false;
         }
         if (terminal.named != null) {
-            if (first != 1 or self.initial == null or terminal.returned == null or terminal.number != null) return false;
-        } else if (self.initial != null) return false;
+            if (first == 0 or first > limit or decl.param_ids.len != first or self.initial == null or
+                self.remaining.len != first - 1 or terminal.returned == null or terminal.number != null) return false;
+            if (first > 1 and state.bindings.count() != 0) return false;
+        } else if (self.initial != null or self.remaining.len != 0) return false;
         if (terminal.number) |issued| {
             if (!issued.matches(state, decl, terminal.returned orelse return false)) return false;
         }
@@ -4376,7 +4399,10 @@ pub const IntegerFacts = struct {
             }
             const value = self.lookup(state, decl, at) orelse return false;
             if (value.ty != decl.return_ty) return false;
-            if (at == 0 and self.initial != null and !std.meta.eql(value, self.initial.?)) return false;
+            if (slot < first and terminal.named != null) {
+                const input = if (slot == 0) self.initial.? else self.remaining[slot - 1];
+                if (!std.meta.eql(value, input)) return false;
+            }
             if (!slots.matches(at, terminal.expected(value) orelse return false)) return false;
             if (slot >= first) locals += 1;
         }
@@ -5247,6 +5273,64 @@ test "text dispatch: integer copies need a named source and a fresh typed destin
     try testing.expect(facts.lookup(&state, &decl, 1) == null);
     _ = try state.apply(.{ .release = holder });
     try state.checkExit();
+}
+
+test "text dispatch: named integer inputs need each frozen slot and the actual selected result" {
+    const expect = testing.expect;
+    const Rows = struct {
+        consumed: u32,
+        fn matches(self: @This(), at: u32, required: IntegerFacts.Expected) bool {
+            return required == (if (self.consumed == at) IntegerFacts.Expected.returned else .active);
+        }
+    };
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const decl = sig.FunctionSig{
+        .id = 30,
+        .name = "pick_quantity",
+        .params = &.{
+            .{ .name = "packed", .ty = .u32, .cap = .by_value },
+            .{ .name = "shipped", .ty = .u32, .cap = .by_value },
+            .{ .name = "due", .ty = .u32, .cap = .by_value },
+        },
+        .param_ids = &.{ 26, 17, 23 },
+        .reg_ids = &.{ 26, 17, 23 },
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .u32,
+        .return_cap = null,
+    };
+    const first = IntegerBinding.formal(&state, &decl, 0).?;
+    const middle = IntegerBinding.formal(&state, &decl, 1).?;
+    const last = IntegerBinding.formal(&state, &decl, 2).?;
+    const rows = Rows{ .consumed = middle.at };
+    const terminal = IntegerFacts.Terminal{ .returned = middle.at, .named = middle.symbol };
+    // Only borrowed test data in this table; no owned allocation.
+    var facts = IntegerFacts{ .initial = first, .remaining = &.{ middle, last } };
+    try expect(facts.partition(&state, &decl, terminal, rows));
+    try expect(!facts.partition(&state, &decl, terminal, Rows{ .consumed = first.at }));
+    try expect(!facts.partition(&state, &decl, .{ .returned = middle.at, .named = last.symbol }, rows));
+    for ([_][]const IntegerBinding{ &.{middle}, &.{ middle, middle }, &.{ last, middle } }) |other| {
+        facts.remaining = other;
+        try expect(!facts.partition(&state, &decl, terminal, rows));
+    }
+    // The unreturned input is part of the same proof as the chosen one.
+    var other_session: ledger.Session = .{};
+    var frozen = [_]IntegerBinding{ middle, last };
+    facts.remaining = &frozen;
+    frozen[1].domain = &other_session;
+    try expect(!facts.partition(&state, &decl, terminal, rows));
+    frozen[1] = last;
+    frozen[1].scope += 1;
+    try expect(!facts.partition(&state, &decl, terminal, rows));
+    frozen[1] = last;
+    frozen[1].ty = .i32;
+    try expect(!facts.partition(&state, &decl, terminal, rows));
+    frozen[1] = last;
+    frozen[1].symbol = first.symbol;
+    try expect(!facts.partition(&state, &decl, terminal, rows));
 }
 
 test "text dispatch: the local exit partition covers exact slots rather than matching totals" {

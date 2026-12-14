@@ -913,6 +913,44 @@ test "text dispatch: direct integer terminals consume exactly their own checked 
     }
 }
 
+test "text dispatch: same-type integer projections preserve the selected slot and copy source" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    for ([_][]const u8{ "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64" }) |width| {
+        const source = try std.fmt.allocPrint(a,
+            \\@export base_price(base: {0s}, tax: {0s}) -> {0s}:
+            \\    return base
+            \\@export final_fee(cost: {0s}, fee: {0s}) -> {0s}:
+            \\    return fee
+            \\@export pick_quantity(packed: {0s}, shipped: {0s}, due: {0s}) -> {0s}:
+            \\    amount = shipped
+            \\    return amount
+            \\
+        , .{width});
+        defer a.free(source);
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |result| result,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try out.admission.requireStrict(flat.instructions, &out.checked);
+            const rows = out.checked.annotated;
+            try std.testing.expectEqual(@as(usize, 7), rows.len);
+            const copy = rows[5].base;
+            try std.testing.expect(copy.kind == .assign and copy.operands[0].reg == 3 and copy.operands[1].reg == 1);
+            for ([_]usize{ 1, 3, 6 }, [_]u32{ 0, 1, 3 }) |position, slot| {
+                const row = rows[position];
+                try std.testing.expect(row.base.kind == .return_ and row.delta.changes.len == 1);
+                const change = row.delta.changes[0];
+                try std.testing.expect(change.reg == slot and change.before == regs.maskOf(.active) and change.after == regs.maskOf(.consumed));
+            }
+        }
+    }
+}
+
 test "text dispatch: check consumes the same plan without issuing a native unit" {
     const Seen = struct {
         strict: usize = 0,
