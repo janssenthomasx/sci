@@ -835,6 +835,12 @@ fn verifyCore(
             if (builtin.is_test and planned) for (samples) |*sample| {
                 sample.expected = sample.read(&selection, &admission);
                 sample.projection = sample.readInput(&selection, &admission);
+                if (admission == .strict and sample.declaration < selection.strict.plans.len and sample.offset == 1) {
+                    if (selection.strict.plans[sample.declaration].plain) |site| {
+                        const signed = site.proof.?.final;
+                        if (signed == .value) sample.signed_input = signed.value.formal;
+                    }
+                }
                 if (metadata.observed_call) |batch| {
                     if (admission == .compatibility)
                         sample.observed_input = batch.read(&metadata, instructions, &checked);
@@ -910,6 +916,7 @@ const DispositionSample = struct {
     observe_call: bool = false,
     batch: ?@import("text_effects.zig").TestValueEdge = null,
     observed_input: ?u32 = null,
+    signed_input: ?u32 = null,
 
     // An independent numeric observation, not a disposition. Borrow the
     // current transferred signature, never the worker's old header.
@@ -1079,7 +1086,7 @@ const DispositionSample = struct {
     }
 };
 
-test "text dispatch: test-only direct numeric calls keep compatibility and observe the selected input" {
+test "text dispatch: direct numeric calls bind the actual input without a compatibility observation" {
     const a = std.testing.allocator;
     const expect = std.testing.expect;
     const leaf =
@@ -1103,13 +1110,10 @@ test "text dispatch: test-only direct numeric calls keep compatibility and obser
                 .trap => return error.TestUnexpectedResult,
             };
             defer out.checked.deinit(a);
-            try out.admission.require(flat.instructions, &out.checked);
-            try expect(out.admission == .compatibility);
-            var strict = schedule.StrictRequest{};
-            try std.testing.expectError(error.MissingStrictTextPermit, out.admission.requireFor(flat.instructions, &out.checked, &strict));
-            try std.testing.expectEqualStrings("direct_call", strict.missing.?.reason);
+            try out.admission.requireStrict(flat.instructions, &out.checked);
             try expect(samples[0].batch == null and samples[0].expected == null and samples[0].projection == null);
-            try std.testing.expectEqual(@as(?u32, 1), samples[0].observed_input);
+            try expect(samples[0].observed_input == null);
+            try std.testing.expectEqual(@as(?u32, 1), samples[0].signed_input);
         }
     }
 }

@@ -186,6 +186,10 @@ pub const Blocks = struct {
         if (vb.local_owners.incomplete) return .needs;
         switch (route) {
             .local => {
+                if (plan == .plain_call) {
+                    if (self.exits == null or self.exits.?.plan.plain == null) return error.MissingTextSender;
+                    try self.integers.remember(vb.allocator, plan.plain_call.result);
+                }
                 if (self.exits) |*exits| {
                     if (exits.plan.readOnly()) {
                         try exits.readStep(vb, raw, plan);

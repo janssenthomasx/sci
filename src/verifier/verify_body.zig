@@ -771,7 +771,12 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         joins.exits.?.plan.calculation orelse return error.WrongTextCalculation
     else
         null;
+    var plain = if (item.kind == .call and joins.exits != null)
+        try text_effects.PlainCall.begin(&joins.exits.?, vb, &vb.instructions[inst_idx], &joins.integers)
+    else
+        null;
     var evidence = text_effects.LocalEvidence{
+        .plain = if (plain) |*binding_edge| binding_edge else null,
         .frozen = frozen,
         // Trial-local names may be rebound. Only their enclosing
         // acquisition and terminal release are stable direct sites.
@@ -903,7 +908,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         .call, .call_indirect, .panic, .panic_msg => {
             const next = if (plan != null and inst_idx + 1 < vb.instructions.len) &vb.instructions[inst_idx + 1] else null;
             var returned: ?text_effects.ReturnedInput = null;
-            if (try armCall(vb, item, classified, next, &joins.next_question, &returned, evidence.visit)) |r| return r;
+            if (try armCall(vb, item, classified, next, &joins.next_question, &returned, evidence.visit, evidence.plain)) |r| return r;
             if (joins.next_question) |pair| plan = .{ .scalar_call = pair };
             if (returned) |direct| plan = .{ .returned_input = direct };
         },

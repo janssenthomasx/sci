@@ -33,6 +33,7 @@ pub fn route(kind: isa.InstKind, plan: effects.LocalPlan) Route {
         .no_resource => if (plan == .no_resource) .local else .needs,
         .jump, .branch => if (plan == .needs and plan.needs == rule) .successors else .needs,
         .call => switch (plan) {
+            .plain_call => .local,
             .inspect => |visit| if (visit.field != null) .local else .needs,
             .delivered => .local,
             .scalar_call, .returned_input => .forget_integers,
@@ -369,7 +370,7 @@ pub const Selection = union(enum) {
 
     pub fn deinit(self: Selection, allocator: std.mem.Allocator) void {
         if (self == .strict) {
-            allocator.free(self.strict.calls.slots);
+            self.strict.calls.deinit(allocator);
             allocator.free(self.strict.local_declarations);
             allocator.free(self.strict.dispositions);
             allocator.free(self.strict.values);

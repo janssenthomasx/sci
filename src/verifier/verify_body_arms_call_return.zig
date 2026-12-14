@@ -64,7 +64,7 @@ fn scalarPair(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed: *
     return effects.ScalarPair.capture(&vb.current_sig.?, input, receivers, resolved orelse return null, source, payload);
 }
 
-pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, next: ?*const inst.Instruction, checked: *?effects.ScalarPair, returned: *?effects.ReturnedInput, visit: ?effects.ReadVisit) !?VerifyBodyResult {
+pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, next: ?*const inst.Instruction, checked: *?effects.ScalarPair, returned: *?effects.ReturnedInput, visit: ?effects.ReadVisit, plain: ?*effects.PlainCall) !?VerifyBodyResult {
     _ = classified;
     var parsed = parseInstructionCallForLocalizedVerifier(vb.allocator, &vb.metadata.symbols, if (vb.current_scope) |*scope| scope else null, item) catch {
         return trapReport(.forbidden_syntax, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "invalid call syntax", null);
@@ -144,6 +144,11 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
         break :slot resolveScopedRegId(scope, &vb.metadata.symbols, name);
     } else null;
 
+    if (plain) |site| {
+        if (parsed.is_indirect or builtin_spec != null or site.target != sig_match or
+            destination != site.result.at or parsed.args.len != site.target.params.len)
+            return error.WrongTextSender;
+    }
     var read_argument: ?u32 = null;
     for (parsed.args, 0..) |arg, arg_idx| {
         if (isIdentLike(arg.text)) {
@@ -169,6 +174,7 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
                         },
                         .by_value => {
                             if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
+                            if (plain) |site| try site.argument(vb, arg_idx, arg_id);
                             if (is_test) if (vb.observed_frame) |*frame| {
                                 if (item.kind == .call and !parsed.is_indirect and builtin_spec == null and parsed.args.len == 2)
                                     frame.argument(vb, sig_match, arg_idx, arg_id, destination);
