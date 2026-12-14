@@ -32,6 +32,22 @@ pub const Session = struct {
         return @fromBackingInt(@intCast(self.serial));
     }
 
+    /// Read-only projection of one issuer's committed straight-line
+    /// bindings, never a source of identities. reserve issues a generation;
+    /// only acquire then issues a new root. Loan and revision IDs may leave
+    /// gaps. Do not compare different workers, paths or induction trials.
+    pub const BindingOrder = struct {
+        through: u64 = 0,
+
+        pub fn next(self: BindingOrder, generation: Generation, acquired: ?ResourceId) ?BindingOrder {
+            const binding = @backingInt(generation);
+            if (binding <= self.through) return null;
+            const root = acquired orelse return .{ .through = binding };
+            if (@backingInt(root) <= binding) return null;
+            return .{ .through = @backingInt(root) };
+        }
+    };
+
     pub fn start(self: *Session, allocator: Allocator) Ledger {
         return .{ .session = self, .allocator = allocator };
     }

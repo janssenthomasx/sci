@@ -1646,6 +1646,7 @@ pub const ExitPlan = struct {
             declaration: u32,
             remaining: []const ValueDelta,
             written: ?*const ValueDelta = null,
+            issued: ledger.Session.BindingOrder = .{},
 
             pub fn complete(self: Cursor) bool {
                 return self.remaining.len == 0 and self.written == null;
@@ -1669,7 +1670,13 @@ pub const ExitPlan = struct {
             if (duty) {
                 if (values.written != null) return error.WrongTextValueDelta;
                 if (!DirectDisposition.unconditional(raw.kind) and raw.kind != .assign) return error.WrongTextDisposition;
-                return DirectDisposition.consume(duties, raw, actual, joined);
+                // The slot map checks the current owner, but cannot see a
+                // serial reused in a different slot. Read the confirmed
+                // worker stream, and advance only after the typed join.
+                const next = try duties.*[0].role.after(values.issued);
+                try DirectDisposition.consume(duties, raw, actual, joined);
+                values.issued = next;
+                return;
             }
             if (actual.base.kind != raw.kind or DirectDisposition.unconditional(raw.kind))
                 return error.WrongTextValueDelta;
@@ -1764,6 +1771,17 @@ pub const ExitPlan = struct {
                     .move => |edge| edge.next.at,
                     .open_view, .end_view => |key| key.view,
                 };
+            }
+
+            fn after(self: Confirmed, prior: ledger.Session.BindingOrder) !ledger.Session.BindingOrder {
+                const next = switch (self) {
+                    .acquire => |owner| prior.next(owner.generation, owner.root),
+                    .move => |edge| prior.next(edge.next.generation, null),
+                    .open_view => |loan| prior.next(loan.view_generation, null),
+                    .release, .end_view => return prior,
+                    .returned => return error.WrongTextDisposition,
+                };
+                return next orelse error.WrongTextDisposition;
             }
 
             // Join only the already checked receipts. No borrow/ownership
@@ -7525,6 +7543,87 @@ test "text dispatch: joining a direct view requires the same token and both bind
     _ = try state.apply(.{ .end = first });
     _ = try state.apply(.{ .release = owner });
     try state.checkExit();
+}
+
+test "text dispatch: linear issuance is unique across slots and tolerates hidden loan serials" {
+    const D = ExitPlan.DirectDisposition;
+    const V = ExitPlan.ValueDelta;
+    const expect = testing.expect;
+    const expectError = testing.expectError;
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    var joined = D.Joined.init(testing.allocator);
+    defer joined.deinit();
+    var cursor = V.Cursor{ .declaration = 7, .remaining = &.{} };
+    var roots: [2]D.Owner = undefined;
+    // The second, lower-numbered place is new. Neither of its identities
+    // may be recycled from the first, even with the right localized edit.
+    for (&roots, [_]u32{ 3, 0 }, 0..) |*key, at, i| {
+        const op = ledger.Action{ .acquire = .{ .at = at, .origin = .heap } };
+        const next = try state.apply(op);
+        const role = try (LocalPlan.Post{ .acquire = at }).confirm(op, &state, next);
+        key.* = role.acquire;
+        const raw = isa.makeInstruction(.alloc, 1, 1, null, "");
+        var edits = [_]regs.RegStateChange{.{ .reg = at, .before = 0, .after = maskOf(.active) }};
+        var actual = regs.AnnotatedInstruction{ .base = raw, .delta = .{ .changes = &edits }, .gas_step_cost = 1 };
+        actual.base.operands[0] = .{ .reg = at };
+        var slots = [_]D{.{}};
+        try slots[0].record(&raw, role, &edits);
+        var pending: []const D = &slots;
+        const prior = cursor.issued;
+        if (i == 1) {
+            slots[0].role.acquire.root = roots[0].root;
+            try expectError(error.WrongTextDisposition, V.consume(&cursor, &pending, &raw, &actual, &joined));
+            slots[0].role = role;
+            slots[0].role.acquire.generation = roots[0].generation;
+            try expectError(error.WrongTextDisposition, V.consume(&cursor, &pending, &raw, &actual, &joined));
+            slots[0].role = role;
+        }
+        actual.delta.changes = &.{};
+        try expectError(error.WrongTextDisposition, V.consume(&cursor, &pending, &raw, &actual, &joined));
+        try expect(std.meta.eql(cursor.issued, prior) and pending.len == 1 and joined.count() == i);
+        actual.delta.changes = &edits;
+        try V.consume(&cursor, &pending, &raw, &actual, &joined);
+        try expect(cursor.issued.through == session.serial and pending.len == 0);
+    }
+    const root = state.current(3).?.ref;
+    var views: [2]ledger.Ref = undefined;
+    for (&views, [_]u32{ 2, 1 }, 0..) |*view, at, i| {
+        const op = ledger.Action{ .lend = .{ .from = root, .to = at, .access = .shared, .scope = 7 } };
+        view.* = (try state.apply(op)).?;
+        const opened = try (LocalPlan.Post{ .open_view = .{ .owner = root, .token = roots[0].root, .at = at, .scope = 7, .count = @intCast(i + 1) } }).confirm(op, &state, view.*);
+        cursor.issued = try opened.after(cursor.issued);
+        try opened.pair(&joined);
+        try expectError(error.WrongTextDisposition, opened.after(cursor.issued));
+        try expect(cursor.issued.through < session.serial); // loan ID not projected
+    }
+    for (views, 0..) |view, i| {
+        const op = ledger.Action{ .end = view };
+        const done = try state.apply(op);
+        const ended = try (LocalPlan.Post{ .end_view = .{ .owner = root, .token = roots[0].root, .view = view, .remaining = @intCast(1 - i) } }).confirm(op, &state, done);
+        try expect(std.meta.eql(cursor.issued, try ended.after(cursor.issued)));
+        try ended.pair(&joined);
+    }
+    // The original resource survives moving its holder. There are gaps
+    // from both loan IDs and the revision of the remaining sibling.
+    const before = ledger.Ledger.Single.captureAt(&state, .heap, 3).?;
+    const move = ledger.Action{ .move = .{ .from = root, .to = 4 } };
+    const held = try state.apply(move);
+    const moved = try (LocalPlan.Post{ .move = .{ .prior = before, .to = 4 } }).confirm(move, &state, held);
+    try expect(moved.move.next.root == roots[0].root and session.serial > cursor.issued.through + 1);
+    cursor.issued = try moved.after(cursor.issued);
+    try moved.pair(&joined);
+    try expectError(error.WrongTextDisposition, moved.after(cursor.issued));
+    for ([_]u32{ 0, 4 }) |at| {
+        const owner = ledger.Ledger.Single.captureAt(&state, .heap, at).?;
+        const drop = ledger.Action{ .release = owner.ref };
+        const done = try state.apply(drop);
+        const released = try (LocalPlan.Post{ .release = owner }).confirm(drop, &state, done);
+        try expect(std.meta.eql(cursor.issued, try released.after(cursor.issued)) and cursor.issued.through == session.serial);
+        try released.pair(&joined);
+    }
+    try expect(joined.count() == 0 and state.resourcesReleased(0, 5));
 }
 
 test "text dispatch: direct owner receipts join exact acquisition through all view pairs to discharge" {
