@@ -335,3 +335,19 @@ python3 tools/check_strict_text.py --sa "$SA" --baseline "$PREV" --work-dir "$WO
 新增输入只测非增量，check / obj / static / exe 均以相同路径和优化参数配对 `--jobs 1` 与 `--jobs 2`，用 `--baseline` 核对直接前版默认结果。合并后 LLVM 开 **116 组、46 对 jobs**；LLVM 关加 `--check-only` **32 组、14 对 jobs**。包含原矩阵，不与上表相加。
 
 **何时能重估余量。** 先固定普通调用中必须获证和允许明确拒证的边界，再确认是否能在两族首次发射入口共同核对同轮、同单元凭证及实际视图。第一条调用已获证，但两处发射不能靠其中一处或字节相等代验；这两项边界未定前，不能用本节用例数外推阶段工期。
+
+### 10.5 同批调用共同准入：原形参与终值槽分开核实
+
+[本版](https://github.com/layola13/sci/commit/34201ac74f0fe8729697e409304b5169bce150ec) 对照 [1f3d4281](https://github.com/layola13/sci/commit/1f3d4281059d27a46de55e1d00c5c46eddd78a7c)。**§10.4 的副本拒证是前版结果。现在允许的是叶内的一次同型副本，不是调用者复制调用结果。**
+
+[共同入口](https://github.com/layola13/sci/blob/34201ac74f0fe8729697e409304b5169bce150ec/src/verifier/text_effects.zig#L2947-L3008)只处理本次依赖图中尚未签收的节点。调用必须已有相应角色的被调端收据；有前一笔时，它必须属于本图且指向同一接收者。两端仍以[实际正文、转移后签名和唯一终结](https://github.com/layola13/sci/blob/34201ac74f0fe8729697e409304b5169bce150ec/src/verifier/text_effects.zig#L3418-L3443)为准，不按名称或出现次数推断。[抽象对照](https://github.com/layola13/sci/blob/34201ac74f0fe8729697e409304b5169bce150ec/src/verifier/text_effects.zig#L6481-L6499)区分尚未出具、内容相同但不在本图、已消费这几种状态。
+
+|合同|在共用准入条件以外，仍要核什么|
+|---|---|
+|普通整数直调|[叶自身](https://github.com/layola13/sci/blob/34201ac74f0fe8729697e409304b5169bce150ec/src/verifier/text_effects.zig#L1197-L1231)证明哪个原形参被选中，以及哪一个槽最终被返回。直接返回时二者同槽；叶内复制时另核源操作数、新槽建立和实际返回。[调用方](https://github.com/layola13/sci/blob/34201ac74f0fe8729697e409304b5169bce150ec/src/verifier/text_effects.zig#L3493-L3540)只用原形参序号反查实参，不能拿叶内副本槽当参数。|
+|已有相邻 `?`|[两端证明](https://github.com/layola13/sci/blob/34201ac74f0fe8729697e409304b5169bce150ec/src/verifier/text_effects.zig#L3558-L3592)仍需要可失败签名、早退和成功各自的记录，不能借用普通整数边。|
+|接管、只读和透明转发|[效果证明](https://github.com/layola13/sci/blob/34201ac74f0fe8729697e409304b5169bce150ec/src/verifier/text_effects.zig#L3646-L3699)仍区分被调方实际处置和不接管的只读。转发要追溯原叶及中间那次交接；共用准入不把交接本身当成释放。|
+
+[换序原值与副本](https://github.com/layola13/sci/blob/34201ac74f0fe8729697e409304b5169bce150ec/src/verifier/free_annotated_slice.zig#L1089-L1128)两种声明顺序、两种 jobs 均由正式凭证定位调用者的 `price`；测试采样未参与。[随仓对照](https://github.com/layola13/sci/blob/34201ac74f0fe8729697e409304b5169bce150ec/tools/check_strict_text.py#L82-L102)沿用 §10.4 命令和同工具链直接前版：Debug / ReleaseSafe 定向各 32/32，两构建各 3/3；LLVM 开 124 组（50 对 jobs），关 34 组（15 对）。新脚本包含旧组，不累加。check、obj、static、exe 的普通原值和叶副本均经严格冷暖准入；调用者另复制结果时默认合法，严格仍报 `MissingStrictTextPermit / direct_call` 指令 1，未改写输出。
+
+只新增这一条既有按值合同中的来源证明。多条普通纯值调用、调用者复制结果、任意层转发、外部或间接调用均不据此获证。首次发射凭证消费仍按 §10.3 单列，未运行目标或核对平台 CI，不能由此判定整个阶段完成。
