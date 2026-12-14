@@ -37,6 +37,36 @@ threadlocal var index_skip_cache: SkipCache = .{};
 threadlocal var fold_skip_cache: SkipCache = .{};
 threadlocal var last_skip_cache: SkipCache = .{};
 
+// Hot-path counters (Muse 52999/53006): prove the scan hot path
+// takes the fast implementation (Horspool + skip cache / len-1
+// scalar-pos) and measure cache hit rate. Threadlocal, one
+// increment per call on the counted paths.
+// kinds: 0 index_of calls, 1 skip-cache hits, 2 skip-cache
+// misses (table rebuilds), 3 len-1 calls, 4 fold calls,
+// 5 last_index_of calls.
+threadlocal var index_stats: [6]u64 = .{ 0, 0, 0, 0, 0, 0 };
+
+pub export fn sa_string_index_stat(kind: u64) u64 {
+    if (kind >= index_stats.len) return 0;
+    return index_stats[@as(usize, @intCast(kind))];
+}
+
+/// Relative-offset index (Muse 52999): the gosla emitter's
+/// __gosla_str_index_from helper call cost ~0.34us, more than the
+/// extern itself, and dense-hit scans pay it twice per hit
+/// (needle + newline). This entry carries the helper's full
+/// semantics in one extern call: -1 absent, empty needle 0,
+/// from > hay_len -1, fold != 0 selects ASCII fold compare.
+pub export fn sa_string_index_rel(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?[*]const u8, ndl_len: u64, from: u64, fold: bool) i32 {
+    if (from > hay_len) return -1;
+    const r = if (fold)
+        sa_string_index_of_fold(hay_ptr, hay_len, ndl_ptr, ndl_len, from)
+    else
+        sa_string_index_of(hay_ptr, hay_len, ndl_ptr, ndl_len, from);
+    if (r < 0) return -1;
+    return r - @as(i32, @intCast(from));
+}
+
 fn skipCacheHit(cache: *SkipCache, ndl: []const u8) bool {
     return cache.len == ndl.len and std.mem.eql(u8, cache.ndl[0..ndl.len], ndl);
 }
@@ -84,12 +114,14 @@ fn horspoolLastIndex(hay: []const u8, ndl: []const u8, start: usize, skip: anyty
 }
 
 pub export fn sa_string_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?[*]const u8, ndl_len: u64, from: u64) i32 {
+    index_stats[0] += 1;
     const hay = constBytes(hay_ptr, hay_len) catch return -1;
     const ndl = constBytes(ndl_ptr, ndl_len) catch return -1;
     const start: usize = @as(usize, @intCast(@min(from, hay_len)));
     if (ndl.len == 0) return @as(i32, @intCast(@min(start, hay.len)));
     if (ndl.len > hay.len or start > hay.len - ndl.len) return -1;
     if (ndl.len == 1) {
+        index_stats[3] += 1;
         const hit = std.mem.indexOfScalarPos(u8, hay, start, ndl[0]) orelse return -1;
         return @as(i32, @intCast(hit));
     }
@@ -98,7 +130,10 @@ pub export fn sa_string_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?
     // for short needles too (sagrep needles are often <= 4 bytes).
     if (ndl.len <= 64) {
         const cache = &index_skip_cache;
-        if (!skipCacheHit(cache, ndl)) {
+        if (skipCacheHit(cache, ndl)) {
+            index_stats[1] += 1;
+        } else {
+            index_stats[2] += 1;
             cache.skip = @splat(@as(u8, @intCast(ndl.len)));
             for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
                 cache.skip[byte] = @as(u8, @intCast(ndl.len - 1 - j));
@@ -124,6 +159,7 @@ fn foldAscii(byte: u8) u8 {
 /// case on both sides, so no lowered haystack copy is materialised.
 /// Non-ASCII bytes compare exactly.
 pub export fn sa_string_index_of_fold(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?[*]const u8, ndl_len: u64, from: u64) i32 {
+    index_stats[4] += 1;
     const hay = constBytes(hay_ptr, hay_len) catch return -1;
     const ndl = constBytes(ndl_ptr, ndl_len) catch return -1;
     const start: usize = @as(usize, @intCast(@min(from, hay_len)));
@@ -139,7 +175,10 @@ pub export fn sa_string_index_of_fold(hay_ptr: ?[*]const u8, hay_len: u64, ndl_p
     }
     if (ndl.len <= 64) {
         const cache = &fold_skip_cache;
-        if (!skipCacheHit(cache, ndl)) {
+        if (skipCacheHit(cache, ndl)) {
+            index_stats[1] += 1;
+        } else {
+            index_stats[2] += 1;
             cache.skip = @splat(@as(u8, @intCast(ndl.len)));
             for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
                 cache.skip[foldAscii(byte)] = @as(u8, @intCast(ndl.len - 1 - j));
@@ -156,6 +195,7 @@ pub export fn sa_string_index_of_fold(hay_ptr: ?[*]const u8, hay_len: u64, ndl_p
 }
 
 pub export fn sa_string_last_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?[*]const u8, ndl_len: u64, from: u64) i32 {
+    index_stats[5] += 1;
     const hay = constBytes(hay_ptr, hay_len) catch return -1;
     const ndl = constBytes(ndl_ptr, ndl_len) catch return -1;
     const start: usize = @as(usize, @intCast(@min(from, hay_len)));
@@ -173,7 +213,10 @@ pub export fn sa_string_last_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_p
     // aligned with the needle's first byte.
     if (ndl.len <= 64) {
         const cache = &last_skip_cache;
-        if (!skipCacheHit(cache, ndl)) {
+        if (skipCacheHit(cache, ndl)) {
+            index_stats[1] += 1;
+        } else {
+            index_stats[2] += 1;
             cache.skip = @splat(@as(u8, @intCast(ndl.len)));
             var j: usize = ndl.len - 1;
             while (j > 0) : (j -= 1) {

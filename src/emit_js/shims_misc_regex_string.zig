@@ -449,6 +449,27 @@ pub fn emitShim(writer: anytype, name: []const u8) !bool {
         );
         return true;
     }
+    if (std.mem.eql(u8, name, "sa_string_index_rel")) {
+        try writer.writeAll(
+            \\function sa_string_index_rel(hay_ptr, hay_len, ndl_ptr, ndl_len, from, fold) {
+            \\  const f = __sa_tou(from);
+            \\  if (f > __sa_tou(hay_len)) return -1;
+            \\  const r = fold ? sa_string_index_of_fold(hay_ptr, hay_len, ndl_ptr, ndl_len, from) : sa_string_index_of(hay_ptr, hay_len, ndl_ptr, ndl_len, from);
+            \\  return r < 0 ? -1 : r - f;
+            \\}
+            \\
+
+        );
+        return true;
+    }
+    if (std.mem.eql(u8, name, "sa_string_index_stat")) {
+        try writer.writeAll(
+            \\function sa_string_index_stat(kind) { return 0; }
+            \\
+
+        );
+        return true;
+    }
     if (std.mem.eql(u8, name, "sa_string_pad_end")) {
         try writer.writeAll(
             \\function sa_string_pad_end(ptr, len, target_len, pad_ptr, pad_len) {
