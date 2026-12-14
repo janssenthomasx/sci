@@ -65,10 +65,14 @@ INTEGER_PROJECTIONS = {
 """, None),
     "different-width": ("""@export small_fee(base: u64, tax: u32) -> u32:
     return tax
-""", ("scalar_contract", 0)),
+""", None),
     "different-sign": ("""@export signed_fee(base: u32, tax: i32) -> i32:
     return tax
-""", ("scalar_contract", 0)),
+""", None),
+    "typed-copy": ("""@export item_fee(total: u64, fee: i32, units: u32) -> i32:
+    amount = fee
+    return amount
+""", None),
     "unrelated-literal": ("""@export set_fee(base: i32, tax: i32) -> i32:
     return 7
 """, ("result_binding", 1)),

@@ -4191,8 +4191,14 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
     const calculated = plan.calculation != null;
     const last = &body[body.len - 1];
     const allocator = metadata.sigs.allocator;
-    // Only one declared numeric type, with no conversions or rebinding.
-    const Producer = union(enum) { heap: u64, relocated, direct_view, integer: enum { formal, local } };
+    // Keep each formal's exact type through selection. An unrelated
+    // numeric parameter is neither a result nor a conversion witness.
+    const Producer = union(enum) {
+        heap: u64,
+        relocated,
+        direct_view,
+        integer: struct { ty: sig.PrimType, formal: bool = false },
+    };
     var defs: std.AutoHashMapUnmanaged(u32, Producer) = .empty;
     defer defs.deinit(allocator);
     const values_only = decl.params.len > 1;
@@ -4206,10 +4212,11 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
         // merely because they have the same declared type.
         for (decl.params, 0..) |param, slot| {
             const symbol = IntegerBinding.formalSymbol(decl, @intCast(slot)) orelse return need(.scalar_contract, 0);
-            if (param.ty != decl.return_ty) return need(.scalar_contract, 0);
+            if (IntegerBinding.width(param.ty) == null or (!values_only and param.ty != decl.return_ty))
+                return need(.scalar_contract, 0);
             const entry = try defs.getOrPut(allocator, symbol);
             if (entry.found_existing) return need(.scalar_contract, 0);
-            entry.value_ptr.* = .{ .integer = .formal };
+            entry.value_ptr.* = .{ .integer = .{ .ty = param.ty, .formal = true } };
         }
     }
     // The assignment arm copies immutable bindings. Do not select a
@@ -4231,7 +4238,7 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
         if (ops[0] != .reg) return missing;
         if (pending != null and item.kind != .load and !fieldTransparent(item)) return need(.field_pair, at);
         const producer: Producer = switch (rule(item.kind)) {
-            .operation => if (calculated and i + 2 == body.len) .{ .integer = .local } else return missing,
+            .operation => if (calculated and i + 2 == body.len) .{ .integer = .{ .ty = .i64 } } else return missing,
             .acquire => if (ops[1] == .imm_u64 and ops[1].imm_u64 > 0 and ops[2] == .none and ops[3] == .none)
                 .{ .heap = ops[1].imm_u64 }
             else
@@ -4246,8 +4253,8 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
                 if (!fieldTransparent(item)) return missing;
                 switch (defs.get(ops[1].reg) orelse return missing) {
                     .integer => |source| {
-                        if (values_only and source != .formal) return need(.scalar_contract, 0);
-                        break :blk .{ .integer = .local };
+                        if (values_only and (!source.formal or source.ty != decl.return_ty)) return need(.scalar_contract, 0);
+                        break :blk .{ .integer = .{ .ty = source.ty } };
                     },
                     .direct_view => return missing,
                     .heap, .relocated => {
@@ -4275,7 +4282,7 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
                 }
                 if (!std.meta.eql(pending orelse return need(.field_pair, at), field)) return need(.field_pair, at);
                 pending = null;
-                break :blk .{ .integer = .local };
+                break :blk .{ .integer = .{ .ty = field.ty } };
             },
             .end_or_release => {
                 for (ops[1..]) |op| if (op != .none) return missing;
@@ -4292,7 +4299,9 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
     if (move_at != null and access_at != null) return need(.disjoint_move, @max(move_at.?, access_at.?));
     if (decl.params.len != 0 or calculated) {
         const result = ExitPlan.returnedSymbol(metadata, last) orelse return need(.result_binding, body.len);
-        if ((defs.get(result) orelse return need(.result_binding, body.len)) != .integer) return need(.result_binding, body.len);
+        const output = defs.get(result) orelse return need(.result_binding, body.len);
+        if (output != .integer) return need(.result_binding, body.len);
+        if (output.integer.ty != decl.return_ty) return need(.scalar_contract, 0);
         if (!calculated) plan.named_result = result;
     }
     plan.direct = .{ .count = dispositions, .values = .{ .count = body.len - dispositions } };
@@ -4398,12 +4407,17 @@ pub const IntegerFacts = struct {
                 continue;
             }
             const value = self.lookup(state, decl, at) orelse return false;
-            if (value.ty != decl.return_ty) return false;
+            const required = terminal.expected(value) orelse return false;
+            // Only a non-selected, still-active formal may differ from
+            // the result. Its own declaration and entry snapshot must
+            // agree exactly. All locals retain the original contract.
+            const other_input = first > 1 and slot < first and terminal.named != null and required == .active;
+            if (!other_input and value.ty != decl.return_ty) return false;
             if (slot < first and terminal.named != null) {
                 const input = if (slot == 0) self.initial.? else self.remaining[slot - 1];
                 if (!std.meta.eql(value, input)) return false;
             }
-            if (!slots.matches(at, terminal.expected(value) orelse return false)) return false;
+            if (!slots.matches(at, required)) return false;
             if (slot >= first) locals += 1;
         }
         return locals == self.locals.count() and state.bindings.count() == limit - first - locals;
@@ -5331,6 +5345,59 @@ test "text dispatch: named integer inputs need each frozen slot and the actual s
     frozen[1] = last;
     frozen[1].symbol = first.symbol;
     try expect(!facts.partition(&state, &decl, terminal, rows));
+}
+
+test "text dispatch: a heterogeneous integer projection checks every input against its own declaration" {
+    const expect = testing.expect;
+    const Rows = struct {
+        consumed: u32,
+        fn matches(self: @This(), at: u32, required: IntegerFacts.Expected) bool {
+            return required == (if (self.consumed == at) IntegerFacts.Expected.returned else .active);
+        }
+    };
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    var params = [_]sig.ParamSpec{
+        .{ .name = "total", .ty = .u64, .cap = .by_value },
+        .{ .name = "fee", .ty = .i32, .cap = .by_value },
+        .{ .name = "units", .ty = .u32, .cap = .by_value },
+    };
+    var decl = sig.FunctionSig{
+        .id = 30,
+        .name = "item_fee",
+        .params = &params,
+        .param_ids = &.{ 9, 31, 14 },
+        .reg_ids = &.{ 9, 31, 14 },
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .i32,
+        .return_cap = null,
+    };
+    var rest = [_]IntegerBinding{ IntegerBinding.formal(&state, &decl, 1).?, IntegerBinding.formal(&state, &decl, 2).? };
+    var facts = IntegerFacts{ .initial = IntegerBinding.formal(&state, &decl, 0).?, .remaining = &rest };
+    const result = IntegerFacts.Terminal{ .returned = 1, .named = 31 };
+    const rows = Rows{ .consumed = 1 };
+    try expect(facts.partition(&state, &decl, result, rows));
+    try expect(!facts.partition(&state, &decl, result, Rows{ .consumed = 2 }));
+    for ([_]sig.PrimType{ .u32, .i64 }) |other| {
+        decl.return_ty = other;
+        try expect(!facts.partition(&state, &decl, result, rows));
+    }
+    decl.return_ty = .i32;
+    // Even a type which matches the result cannot replace the original
+    // declaration type of a different active parameter.
+    rest[1].ty = .i32;
+    try expect(!facts.partition(&state, &decl, result, rows));
+    rest[1].ty = .u32;
+    params[0].ty = .u32;
+    try expect(!facts.partition(&state, &decl, result, rows));
+    // The special one-bit control type isn't a general integer input,
+    // even if the entry snapshot agrees with the declared type.
+    params[0].ty = .i1;
+    facts.initial = IntegerBinding.formal(&state, &decl, 0).?;
+    try expect(!facts.partition(&state, &decl, result, rows));
 }
 
 test "text dispatch: the local exit partition covers exact slots rather than matching totals" {

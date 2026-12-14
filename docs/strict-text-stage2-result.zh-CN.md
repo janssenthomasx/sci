@@ -98,7 +98,7 @@ python3 tools/check_strict_text.py --sa "$SA_OFF" --baseline "$PARENT_OFF" --wor
 
 ## 7. 一次复跑本机准入矩阵（第二阶段，非运行时验收）
 
-下表是编译器基线 [fd2f1f1d](https://github.com/layola13/sci/commit/fd2f1f1dc02d667d05060727492b9a3f721d08e2)，树 `466a3b5e6a0723e1ba55ede51109baef5039e4a6` 的历史结果。复跑旧范围使用[未加多参组的脚本](https://github.com/layola13/sci/blob/8c582e9a327527b27ad138d3dc25063b6d888c41/tools/check_strict_text.py)；[当前脚本](../tools/check_strict_text.py)要求第 7.1 节的编译器。按第 4 节准备同一工具链的可信编译器及空闲工作目录，显式运行：
+下表是编译器基线 [fd2f1f1d](https://github.com/layola13/sci/commit/fd2f1f1dc02d667d05060727492b9a3f721d08e2)，树 `466a3b5e6a0723e1ba55ede51109baef5039e4a6` 的历史结果。复跑旧范围使用[未加多参组的脚本](https://github.com/layola13/sci/blob/8c582e9a327527b27ad138d3dc25063b6d888c41/tools/check_strict_text.py)；[当前脚本](../tools/check_strict_text.py)要求第 7.2 节的编译器。按第 4 节准备同一工具链的可信编译器及空闲工作目录，显式运行：
 
 ```sh
 python3 tools/check_strict_text.py --stage2 --sa "$SA_ON" --baseline "$PARENT_ON" --work-dir "$WORK"
@@ -117,13 +117,13 @@ python3 tools/check_strict_text.py --stage2 --sa "$SA_OFF" --baseline "$PARENT_O
 
 **清理处置核对的先后顺序（尚未完成）：** 先区分同根实际释放、仅结束视图和交接给另一持有者，在汇合或调用处保留各路径的真实处置；再看第 5 节所列领取后至首次发射的实际视图能否逐单元对应。该边界现在没有统一消费凭据，不能由产物相等代证。之后才可另核对后端实际记录和退出次序。本文不为第 3 节七类、其它入口、运行时或平台 CI 补签。
 
-### 7.1 同函数多参数整数投影（当前 `--stage2`）
+### 7.1 同函数多参数整数投影（[同型输入版脚本](https://github.com/layola13/sci/blob/e7641d81b3ef940271439c020d385c6637b2ff8f/tools/check_strict_text.py)，历史结果）
 
 用第 7 节相同命令。被测编译器 `SA_ON` / `SA_OFF` 是 [d301b0df](https://github.com/layola13/sci/commit/d301b0dfc33288284e24b14a28275b0a0e58c58b)，树 `009d0b63189eb2ff908b44f17bd3d4cb277fb0d5`；`PARENT_ON` / `PARENT_OFF` 是直接前版 [8c582e9a](https://github.com/layola13/sci/commit/8c582e9a327527b27ad138d3dc25063b6d888c41)，树 `deeeda632eb763914d7b6f8a6dba423bf0059d25`。前版的 `src/`、`build.zig` 与第 9.1 节的 `d5a17107` 完全相同，本次复用其同工具链二进制。这里不改变编译器或 CI。
 
 同一函数内先[限定按值同型整数](https://github.com/layola13/sci/blob/d301b0dfc33288284e24b14a28275b0a0e58c58b/src/verifier/text_effects.zig#L4198-L4251)，再[冻结所有输入并逐槽核对终值](https://github.com/layola13/sci/blob/d301b0dfc33288284e24b14a28275b0a0e58c58b/src/verifier/text_effects.zig#L4328-L4410)。未返回的输入也要与本次声明、类型和实际状态一致。每个未签对照单独编译，不能让第一个未证点遮住下一个。
 
-|新增模块|默认模式（两版）|当前显式严格模式|
+|新增模块|默认模式（两版）|`d301b0df` 显式严格模式|
 |---|---|---|
 |`project`：分别取首参、次参、三参中间值或该值的一层新局部副本|通过|整模块通过|
 |`different-width`：`u64, u32` 返回第二个 `u32`|通过|拒证 `scalar_contract`，指令 0|
@@ -133,6 +133,16 @@ python3 tools/check_strict_text.py --stage2 --sa "$SA_OFF" --baseline "$PARENT_O
 指令从 0 开始计入声明。拒证必须是 `MissingStrictTextPermit`，严格首编、默认通过后的严格复编都核对；原生构建另核对暖缓存下空输出目录。拒证前后输出目录及成员的文件身份、时间、大小和内容摘要必须不变。前版只作默认模式对照，不要求它签发新范围的凭证。
 
 新增组只测非增量 `check`、本机 obj、exe 和静态库，同一路径、同优化分别对照 jobs=1/2；原增量组不变。实测 LLVM 开新增 16 对，合计 **34 对、92 组**；关时仅 check 新增 4 对，合计 **11 对、26 组**。四组合法源码默认均与前版相符；`project` 的严格冷暖与默认结果一致。检查比较 token/指令数，构建比较输出集合与逐文件 SHA-256。这是纯数值的入口与返回证明，不涉及多参数调用、算术、资源或跨函数别名，也不是目标运行、阶段通过或平台 CI。
+
+### 7.2 每个输入按自己的类型核对（当前 `--stage2`）
+
+同一函数可有不同宽度和符号的定宽整数输入。**被选中的原值或其一层新副本必须与返回类型完全相同**。其余形参只能保留各自的入口类型与 `active` 状态，不能用另一个同宽值代替。选择时记录声明类型，终结时再逐槽核对本次真实绑定与状态。逻辑值 `i1`（含 `bool`）、转换、算术、资源及跨函数传参都没有借此扩大严格范围。
+
+被测 [verifier](../src/verifier/text_effects.zig#L4188-L4309) 和[矩阵](../tools/check_strict_text.py#L49-L81)的 Git blob 分别为 `cf51748e90ba0d4331f06e2d49a0cddffc48b2bb` 和 `d79b9d4bf82abad4c4d68aab2822b2163d96862a`。直接前版 [e7641d81](https://github.com/layola13/sci/commit/e7641d81b3ef940271439c020d385c6637b2ff8f) 的编译器源码及构建入口与第 7.1 节的 `d301b0df` 相同。用第 7 节命令与同工具链前版默认模式比较：
+
+- `different-width`、`different-sign` 保持原输入，严格冷暖从拒证转为通过；新增 `typed-copy` 从 `(u64, i32, u32)` 取第二个值的一层副本返回 `i32`。三组均核对 jobs=1/2 的 check、非增量 obj、exe 与静态库。默认检查计数、生成物文件集合及字节均与前版一致。`unrelated-literal` 仍在指令 1 具名拒证，输出目录不变。
+- LLVM 开合计 **38 对、100 组**，关时仅 check **12 对、28 组**。定向 Zig 测试 Debug、ReleaseSafe 各 12/12（含装载项），用[纯状态](../src/verifier/text_effects.zig#L5350-L5401)区分选错槽、返回类型不符、未选输入与冻结记录不符和逻辑值。
+- 另对 `typed-copy` 以 `-g` 和 jobs=1 生成对象及 bitcode，前版默认和本版严格逐字相同。IR 从第二参数经本地副本返回 32 位原值；LLVM 的 `i32` 本身不能证明符号，源类型由声明与上述逐槽证明核对。不执行目标，不据此推断多参数调用、运行时、平台 CI 或阶段通过。
 
 ## 8. 处置证明在哪里结束？
 
