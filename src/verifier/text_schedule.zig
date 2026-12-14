@@ -280,11 +280,13 @@ pub const Selection = union(enum) {
         input: []const isa.Instruction,
         plans: []const effects.ExitPlan,
         calls: effects.ExitPlan.CallProof.Plan,
+        dispositions: []effects.ExitPlan.DirectDisposition,
     },
 
     pub fn deinit(self: Selection, allocator: std.mem.Allocator) void {
         if (self == .strict) {
             allocator.free(self.strict.calls.slots);
+            allocator.free(self.strict.dispositions);
             allocator.free(self.strict.plans);
         }
     }
@@ -312,6 +314,7 @@ pub const Selection = union(enum) {
         var moved = false;
         var has_loop = false;
         var receipts: usize = 0;
+        var changes: usize = 0;
         defer if (!moved) allocator.free(plans);
         for (decls, starts, 0..) |*decl, start, i| {
             const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
@@ -333,16 +336,25 @@ pub const Selection = union(enum) {
             plans[i] = goal;
             has_loop = has_loop or goal.loop != null;
             receipts += goal.receiptCount();
+            if (goal.direct) |direct| changes += direct.count;
         }
         if (receipts != 0) if (effects.ExitPlan.linkCallsOrGap(plans)) |i| {
             return origin.outside(.{ .call_link = .{ .ordinal = i, .start = starts[i] } });
         };
         if (has_loop and starts.len > 1) if (try labelGap(allocator, input)) |gap| return origin.outside(gap);
+        const dispositions = try allocator.alloc(effects.ExitPlan.DirectDisposition, changes);
+        errdefer allocator.free(dispositions);
+        @memset(dispositions, .{});
+        var rest = dispositions;
+        for (plans) |*plan| if (plan.direct) |*direct| {
+            direct.slots = rest[0..direct.count];
+            rest = rest[direct.count..];
+        };
         // A leaf and every occurrence in each independent caller have
         // distinct slots, each written by that declaration's worker.
         const calls = try effects.ExitPlan.CallProof.Plan.prepare(allocator, plans, receipts);
         moved = true;
-        return .{ .strict = .{ .issuer = metadata, .input = input, .plans = plans, .calls = calls } };
+        return .{ .strict = .{ .issuer = metadata, .input = input, .plans = plans, .calls = calls, .dispositions = dispositions } };
     }
 
     // The typed backedge inventory is worker-wide. Report both
@@ -400,6 +412,8 @@ pub const Selection = union(enum) {
                         return error.WrongTextDeclaration;
                     const end = if (i + 1 < starts.len) starts[i + 1] else plan.input.len;
                     if (start >= end or end > plan.input.len or (i == 0 and start != 0)) return error.WrongTextDeclaration;
+                    const direct = plan.plans[i].direct;
+                    var pending: []const effects.ExitPlan.DirectDisposition = if (direct) |d| d.slots else &.{};
                     for (plan.input[start..end], result.annotated[start..end], 0..) |*item, *annotation, j| {
                         // The typed walk localizes body operands. Recover
                         // the exact input symbols from THIS signature,
@@ -413,7 +427,9 @@ pub const Selection = union(enum) {
                             }
                         }
                         if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
+                        if (direct != null) try effects.ExitPlan.DirectDisposition.consume(&pending, item, annotation);
                     }
+                    if (pending.len != 0) return error.WrongTextDisposition;
                 }
                 // Only after the complete source and all typed bodies
                 // match. Follow the pre-bound dependencies, not declaration

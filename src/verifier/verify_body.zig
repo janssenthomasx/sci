@@ -777,7 +777,11 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
                 .item = &item,
                 .before = snapshot_before,
                 .default_immutable = vb.default_immutable,
-                .direct_dispositions = joins.exits.?.plan.direct_dispositions,
+                .direct_dispositions = joins.exits.?.plan.direct != null,
+                .sink = if (joins.exits.?.plan.direct != null)
+                    .{ .gate = &joins.exits.?, .raw = &vb.instructions[inst_idx] }
+                else
+                    null,
             }
         else
             null,

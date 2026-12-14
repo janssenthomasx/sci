@@ -1105,9 +1105,9 @@ pub const ExitPlan = struct {
     // Symbol of an ordinary straight-line integer result. Its source
     // may be the input itself or an independently committed local.
     named_result: ?u32 = null,
-    // Set only by directRequirement, not inferred from an absent edge.
-    // This selects a comparison; it is not evidence of any disposition.
-    direct_dispositions: bool = false,
+    // Selected only by directRequirement. The size reserves space, not
+    // evidence. Each worker fills only its own declaration's segment.
+    direct: ?struct { count: usize, slots: []DirectDisposition = &.{} } = null,
     fork: ?Fork = null,
     loop: ?Linear = null,
     leaf: ?struct { target: ledger.Formal, requested: bool = false } = null,
@@ -1117,6 +1117,58 @@ pub const ExitPlan = struct {
     send: ?Link = null,
     following: ?Link = null,
     receive: ?Link = null,
+
+    /// A value copy of one confirmed sparse change set. A view may also
+    /// unlock its owner; that edit is not another disposition. Neither
+    /// the worker's ledger references nor the typed delta escape here.
+    pub const DirectDisposition = struct {
+        source: ?*const isa.Instruction = null,
+        role: enum { acquire, release, end_view } = undefined,
+        at: u32 = undefined,
+        len: u8 = 0,
+        edits: [2]regs.RegStateChange = undefined,
+
+        fn tracked(kind: isa.InstKind) bool {
+            return kind == .alloc or kind == .release;
+        }
+
+        fn record(self: *DirectDisposition, raw: *const isa.Instruction, confirmed: LocalPlan.Post, changes: []const regs.RegStateChange) !void {
+            if (self.source != null or changes.len == 0 or changes.len > self.edits.len)
+                return error.WrongTextDisposition;
+            switch (confirmed) {
+                .acquire => |at| self.* = .{ .source = raw, .role = .acquire, .at = at },
+                .release => |owner| self.* = .{ .source = raw, .role = .release, .at = owner.ref.place },
+                .end_view => |loan| self.* = .{ .source = raw, .role = .end_view, .at = loan.view.place },
+                .move => return error.WrongTextDisposition,
+            }
+            self.len = @intCast(changes.len);
+            @memcpy(self.edits[0..changes.len], changes);
+        }
+
+        /// Consume in source order in the existing final annotation walk.
+        /// The role comes from Post.confirm, never from the spelling of !.
+        pub fn consume(rest: *[]const DirectDisposition, raw: *const isa.Instruction, actual: *const regs.AnnotatedInstruction) !void {
+            if (!tracked(raw.kind)) return;
+            if (rest.len == 0 or rest.*[0].source == null) return error.MissingTextDisposition;
+            const saved = &rest.*[0];
+            const changes = actual.delta.changes;
+            const subject = actual.base.operands[0];
+            if (saved.source != raw or actual.base.kind != raw.kind or subject != .reg or subject.reg != saved.at or
+                (saved.role == .acquire) != (raw.kind == .alloc) or changes.len != saved.len)
+                return error.WrongTextDisposition;
+            var found = false;
+            for (changes, saved.edits[0..saved.len]) |change, expected| {
+                if (!std.meta.eql(change, expected)) return error.WrongTextDisposition;
+                if (change.reg == saved.at) found = switch (saved.role) {
+                    .acquire => true,
+                    .release => change.after == maskOf(.consumed),
+                    .end_view => change.after == LocalEvidence.viewMask(false),
+                };
+            }
+            if (!found) return error.WrongTextDisposition;
+            rest.* = rest.*[1..];
+        }
+    };
 
     // Index into this declaration's immutable input, including its header.
     const Adjacent = struct { pair: ScalarPair, at: usize };
@@ -2359,6 +2411,7 @@ pub const ExitCoverage = struct {
 
     plan: *const ExitPlan,
     cursor: usize = 0,
+    recorded: usize = 0,
     basis: ?Origin = null,
     hypothesis: ?ledger.Trial = null,
     incoming: [2]?Drop = .{ null, null },
@@ -3007,6 +3060,9 @@ pub const ExitCoverage = struct {
     }
 
     pub fn seal(self: *const ExitCoverage) ?ExitPlan.Scope {
+        if (self.plan.direct) |direct| {
+            if (self.recorded != direct.count or direct.slots.len != direct.count) return null;
+        }
         if (self.invalid or self.ended != null or self.pending != null or self.plan.obligation(self.cursor) != null or
             self.receipts[0] == null) return null;
         const second = if (self.plan.fork) |*fork| fork.terminal(1) != null else false;
@@ -3047,10 +3103,12 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
     // move based on the spelling alone, or carry any alias/field facts
     // into this domain. This is independent of instruction order.
     var move_at: ?usize = null;
+    var dispositions: usize = 0;
     var access_at: ?usize = null;
     var store_at: usize = 0;
     var pending: ?FieldShape = null;
     for (body[0 .. body.len - 1], 0..) |*item, i| {
+        if (ExitPlan.DirectDisposition.tracked(item.kind)) dispositions += 1;
         const at = i + 1;
         const missing = need(.local_producer, at);
         const ops = item.operands;
@@ -3117,7 +3175,7 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
         if ((defs.get(result) orelse return need(.result_binding, body.len)) != .integer) return need(.result_binding, body.len);
         if (!calculated) plan.named_result = result;
     }
-    plan.direct_dispositions = move_at == null;
+    if (move_at == null) plan.direct = .{ .count = dispositions };
     return null;
 }
 
@@ -3378,6 +3436,7 @@ pub const LocalEvidence = struct {
         before: []const u16,
         default_immutable: bool,
         direct_dispositions: bool = false,
+        sink: ?struct { gate: *ExitCoverage, raw: *const isa.Instruction } = null,
     } = null,
     visit: ?ReadVisit = null,
     one_way: ?Handoff = null,
@@ -3704,7 +3763,17 @@ pub const LocalPlan = union(enum) {
                     },
                 }
                 const updated = try state.apply(a);
-                if (post) |expected| try expected.confirm(a, state, updated);
+                if (post) |expected| {
+                    try expected.confirm(a, state, updated);
+                    const typed = evidence.strict_owner orelse return error.MissingEvidence;
+                    if (typed.sink) |sink| {
+                        const gate = sink.gate;
+                        const direct = gate.plan.direct orelse return error.WrongTextDisposition;
+                        if (gate.recorded >= direct.slots.len) return error.WrongTextDisposition;
+                        try direct.slots[gate.recorded].record(sink.raw, expected, changes);
+                        gate.recorded += 1;
+                    }
+                }
             },
             .boundary => state.restartProjection(),
             .needs => {
@@ -4244,6 +4313,47 @@ test "text dispatch: strict owner delta requires the exact operation and both ma
         try receipt.confirm(release.action, &state, null);
         try expect(state.resourcesReleased(0, 1));
     }
+}
+
+test "text dispatch: direct dispositions match each merged sparse edit at exactly one source site" {
+    const D = ExitPlan.DirectDisposition;
+    const expectError = testing.expectError;
+    // Only abstract typed records. Two ordinary end sites may have the
+    // same spelling but cannot exchange their disposition or source.
+    const root_mask = maskOf(.active);
+    const view_mask = LocalEvidence.viewMask(true);
+    const sites = [_]isa.Instruction{
+        isa.makeInstruction(.release, 1, 1, null, ""),
+        isa.makeInstruction(.release, 1, 1, null, ""),
+    };
+    var changes = [_]regs.RegStateChange{
+        .{ .reg = 0, .before = maskOf(.locked_read), .after = root_mask },
+        .{ .reg = 1, .before = view_mask, .after = LocalEvidence.viewMask(false) },
+    };
+    var joined = regs.AnnotatedInstruction{ .base = sites[0], .delta = .{ .changes = &changes }, .gas_step_cost = 1 };
+    joined.base.operands[0] = .{ .reg = 1 };
+    const slot = D{ .source = &sites[0], .role = .end_view, .at = 1, .len = 2, .edits = changes };
+    var copies = [_]D{.{}};
+    var rest: []const D = &copies;
+    try expectError(error.MissingTextDisposition, D.consume(&rest, &sites[0], &joined));
+    copies[0] = slot;
+    try expectError(error.WrongTextDisposition, D.consume(&rest, &sites[1], &joined));
+    copies[0].role = .release;
+    try expectError(error.WrongTextDisposition, D.consume(&rest, &sites[0], &joined));
+    copies[0] = slot;
+    joined.delta.changes = changes[1..];
+    try expectError(error.WrongTextDisposition, D.consume(&rest, &sites[0], &joined));
+    joined.delta.changes = &changes;
+    changes[0].after = regs.allocDefaultMask(true);
+    try expectError(error.WrongTextDisposition, D.consume(&rest, &sites[0], &joined));
+    changes[0].after = root_mask;
+    std.mem.swap(regs.RegStateChange, &changes[0], &changes[1]);
+    try expectError(error.WrongTextDisposition, D.consume(&rest, &sites[0], &joined));
+    std.mem.swap(regs.RegStateChange, &changes[0], &changes[1]);
+    try testing.expectEqual(@as(usize, 1), rest.len);
+    try D.consume(&rest, &sites[0], &joined);
+    try testing.expectEqual(@as(usize, 0), rest.len);
+    try expectError(error.MissingTextDisposition, D.consume(&rest, &sites[0], &joined));
 }
 
 test "text dispatch: strict assignment checks both deltas and keeps one outstanding identity" {
