@@ -1101,6 +1101,9 @@ test "text dispatch: strict assignment selects movable direct owners before chec
         const selected = try Selection.choose(&metadata, source.instructions, source.const_decls, immutable);
         defer selected.deinit(scratch);
         try std.testing.expect((selected == .strict) == !immutable);
+        // A movable direct assignment sits between acquire and release;
+        // each has a receipt. Immutable copy keeps its existing route.
+        if (selected == .strict) try std.testing.expectEqual(@as(usize, 3), selected.strict.plans[0].direct.?.count);
     }
 
     for ([_][]const u8{ parcel, scale, parcel ++ scale, scale ++ parcel, plainSibling ++ parcel, detachedSibling ++ parcel }, 0..) |input, i| {
