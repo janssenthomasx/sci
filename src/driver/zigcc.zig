@@ -150,6 +150,13 @@ fn zigChildEnvMap(allocator: std.mem.Allocator) !?sio.EnvMap {
 /// ICU (old behavior) rather than risking a null weak call.
 fn inputsUseUnicodeNormalize(allocator: std.mem.Allocator, paths: []const []const u8) bool {
     for (paths) |path| {
+        // extra_inputs also carries linker flags from plugin link-input
+        // collection (-Wl,-rpath,<dir>, -L<dir>, -l<name>); those are
+        // not files, and treating their read failure as "unreadable
+        // input" linked the ICU chain into every program using plugin
+        // externs. Skip flag entries; a genuinely unreadable file
+        // still falls back to linking ICU below.
+        if (path.len > 0 and path[0] == '-') continue;
         const bytes = sio.cwd().readFileAlloc(allocator, path, 512 * 1024 * 1024) catch return true;
         defer allocator.free(bytes);
         if (std.mem.indexOf(u8, bytes, "sa_unicode_normalize") != null) return true;
@@ -731,6 +738,19 @@ pub fn compileArchive(
 }
 
 pub const compileWasm = @import("zigcc_wasm.zig").compileWasm;
+
+test "unicode normalize scan skips linker flag inputs" {
+    const alloc = std.testing.allocator;
+    // Flag entries only: not files, must not trigger the ICU fallback.
+    try std.testing.expect(!inputsUseUnicodeNormalize(alloc, &.{
+        "-Wl,-rpath,/opt/plugins/sla/current",
+        "-L/opt/plugins/sla/current",
+        "-lsla",
+    }));
+    try std.testing.expect(!inputsUseUnicodeNormalize(alloc, &.{}));
+    // A genuinely unreadable file keeps the conservative fallback.
+    try std.testing.expect(inputsUseUnicodeNormalize(alloc, &.{"definitely/missing/input.o"}));
+}
 
 test "argv helpers choose the requested optimization" {
     var exe_small = try argvForExe(std.testing.allocator, "input.bc", "out.exe", .release_small, "/repo/artifacts/sa_std/libsa_std.a", &.{}, false, null);
