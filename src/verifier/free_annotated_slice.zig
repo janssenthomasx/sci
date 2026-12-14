@@ -187,7 +187,17 @@ pub fn mergeJobIntoList(
         job.result = null;
         job.state.store(4, .release);
     }
-    for (ok.annotated) |item| {
+    try appendVerifiedRows(allocator, annotated, ok.annotated);
+}
+
+// Only the row copy is shared. The streaming and post-join callers keep
+// their own worker lifetime, job state, gas and schedule bookkeeping.
+fn appendVerifiedRows(
+    allocator: std.mem.Allocator,
+    annotated: *std.array_list.Managed(AnnotatedInstruction),
+    rows: []const AnnotatedInstruction,
+) !void {
+    for (rows) |item| {
         const delta_changes = if (item.delta.changes.len == 0)
             emptyRegStateDelta().changes
         else
@@ -200,6 +210,27 @@ pub fn mergeJobIntoList(
             .gas_step_cost = item.gas_step_cost,
         });
         delta_owned = true;
+    }
+}
+
+test "text dispatch: merged slices preserve ordered rows and own nonempty edits" {
+    const a = std.testing.allocator;
+    var edits = [_]RegStateChange{
+        .{ .reg = 0, .before = 1, .after = 2 },
+        .{ .reg = 1, .before = 0, .after = 1 },
+    };
+    const rows: []const AnnotatedInstruction = &.{
+        .{ .base = inst.makeInstruction(.func_decl, 1, 1, null, "quote"), .delta = emptyRegStateDelta(), .gas_step_cost = 0 },
+        .{ .base = inst.makeInstruction(.assign, 2, 2, null, "fee"), .delta = .{ .changes = &edits }, .gas_step_cost = 1 },
+        .{ .base = inst.makeInstruction(.return_, 3, 3, null, "total"), .delta = emptyRegStateDelta(), .gas_step_cost = 1 },
+    };
+    for (0..rows.len + 1) |split| {
+        var merged = std.array_list.Managed(AnnotatedInstruction).init(a);
+        defer freeAnnotated(a, &merged);
+        try appendVerifiedRows(a, &merged, rows[0..split]);
+        try appendVerifiedRows(a, &merged, rows[split..]);
+        try std.testing.expectEqualDeep(rows, @as([]const AnnotatedInstruction, merged.items));
+        try std.testing.expect(merged.items[1].delta.changes.ptr != rows[1].delta.changes.ptr);
     }
 }
 
@@ -378,20 +409,7 @@ pub fn verifyParallel(
                     freeAnnotatedSlice(workers[job.worker_index].allocator(), ok.annotated);
                     job.result = null;
                 }
-                for (ok.annotated) |item| {
-                    const delta_changes = if (item.delta.changes.len == 0)
-                        emptyRegStateDelta().changes
-                    else
-                        try allocator.dupe(RegStateChange, item.delta.changes);
-                    var delta_owned = false;
-                    defer if (!delta_owned and delta_changes.len != 0) allocator.free(delta_changes);
-                    try annotated.append(.{
-                        .base = item.base,
-                        .delta = .{ .changes = delta_changes },
-                        .gas_step_cost = item.gas_step_cost,
-                    });
-                    delta_owned = true;
-                }
+                try appendVerifiedRows(allocator, &annotated, ok.annotated);
                 gas_alloc_bytes += ok.gas.max_alloc_bytes;
                 switch (ok.gas.max_instruction_steps) {
                     .bounded => |steps| gas_steps += steps,
