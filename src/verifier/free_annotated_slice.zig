@@ -620,7 +620,7 @@ pub fn verifyInput(
     options: VerifyOptions,
     ordinary_text: bool,
 ) !VerifyResult {
-    return verifyCore(allocator, instructions, const_decls, options, ordinary_text, false);
+    return verifyCore(allocator, instructions, const_decls, options, ordinary_text, false, no_samples);
 }
 
 const VerifyOk = @import("reg_state_change.zig").VerifyOk;
@@ -648,7 +648,7 @@ pub fn verifyForCheckRequest(
     options: VerifyOptions,
     request: ?*schedule.StrictRequest,
 ) !VerifyResult {
-    switch (try verifyPlanned(allocator, instructions, const_decls, options)) {
+    switch (try verifyPlanned(allocator, instructions, const_decls, options, no_samples)) {
         .trap => |report| return .{ .trap = report },
         .ok => |current| {
             var checked = current.checked;
@@ -666,19 +666,28 @@ pub fn verifyForEmission(
     const_decls: []const const_decl.ConstDecl,
     options: VerifyOptions,
 ) !NativeResult {
-    return verifyPlanned(allocator, instructions, const_decls, options);
+    return verifyPlanned(allocator, instructions, const_decls, options, no_samples);
 }
+
+// A test can ask about selected positions in its own invocation. No global
+// observer, public option, new admission field or production storage.
+const Samples = if (builtin.is_test) []DispositionSample else void;
+const no_samples: Samples = if (builtin.is_test) &.{} else {};
 
 fn verifyPlanned(
     allocator: std.mem.Allocator,
     instructions: []const inst.Instruction,
     const_decls: []const const_decl.ConstDecl,
     options: VerifyOptions,
+    samples: Samples,
 ) !NativeResult {
+    if (builtin.is_test) for (samples) |*sample| {
+        sample.expected = null;
+    };
     if (!options.check_exit_leaks or options.sax_context != null or
         options.predecoded_symbol_names.len != 0 or options.predecoded_function_sigs.len != 0)
         return error.WrongTextVerificationMode;
-    return verifyCore(allocator, instructions, const_decls, options, true, true);
+    return verifyCore(allocator, instructions, const_decls, options, true, true, samples);
 }
 
 fn verifyCore(
@@ -688,6 +697,7 @@ fn verifyCore(
     options: VerifyOptions,
     ordinary_text: bool,
     comptime planned: bool,
+    samples: Samples,
 ) !if (planned) NativeResult else VerifyResult {
     if (options.stage_reporter) |reporter| reporter.report("start", 0, instructions.len);
 
@@ -804,6 +814,11 @@ fn verifyCore(
                 .gas = body.gas,
             };
             const admission = if (planned) try selection.finish(body.schedule, &checked) else {};
+            // Read only *after* the real decision and dependency resolution,
+            // while the receipt arrays still exist. Never affect that decision.
+            if (builtin.is_test and planned) for (samples) |*sample| {
+                sample.expected = sample.read(&selection, &admission);
+            };
             symbols_moved = true;
             finalized = true;
             if (options.stage_reporter) |reporter| {
@@ -835,4 +850,175 @@ pub fn verify(
     const_decls: []const const_decl.ConstDecl,
 ) !VerifyResult {
     return verifyWithOptions(allocator, instructions, const_decls, .{});
+}
+
+// This query projects a single *expectation*, never an executed drop.
+// A null result is unproved here (not permission to omit cleanup). The
+// snapshot owns no pointers: its coordinates have meaning only within this
+// one batch. Names, addresses and final masks do not choose a disposition.
+const DispositionSample = struct {
+    const ledger = @import("ownership_ledger.zig");
+    const Generation = @TypeOf(@as(ledger.Ref, undefined).generation);
+    const Effect = union(enum) {
+        release: ?u32, // path label for an independently checked branch
+        end_view: struct { view: u32, generation: Generation },
+        handoff: struct { target: ledger.Formal, ordinal: u1 },
+    };
+    const Expected = struct {
+        annotation: usize,
+        holder: struct { declaration: u32, root: ledger.ResourceId, place: u32, generation: Generation },
+        effect: Effect,
+    };
+
+    declaration: u32,
+    offset: usize, // relative to the declaration, including its header
+    expected: ?Expected = null,
+
+    fn at(self: DispositionSample, index: usize, owner: anytype, effect: Effect) Expected {
+        return .{
+            .annotation = index,
+            .holder = .{ .declaration = self.declaration, .root = owner.root, .place = owner.at, .generation = owner.generation },
+            .effect = effect,
+        };
+    }
+
+    fn read(self: DispositionSample, selected: *const schedule.Selection, admission: *const schedule.Admission) ?Expected {
+        if (selected.* != .strict or admission.* != .strict) return null;
+        const batch = &selected.strict;
+        if (self.declaration >= batch.plans.len) return null;
+        const plan = &batch.plans[self.declaration];
+        if (self.offset >= plan.scope.input.len) return null;
+        const raw = &plan.scope.input[self.offset];
+        const index = batch.issuer.function_starts.items[self.declaration] + self.offset;
+        if (index >= admission.strict.annotated.len or raw != &admission.strict.input[index]) return null;
+
+        if (plan.direct) |direct| {
+            if (direct.values == null and !plan.separateExits()) return null;
+            for (direct.slots) |*saved| {
+                if (saved.source != raw) continue;
+                return switch (saved.role) {
+                    .release => |key| self.at(index, key, .{ .release = null }),
+                    .returned => |exit| self.at(index, exit.key, .{ .release = exit.label }),
+                    .end_view => |loan| self.at(index, loan.parent, .{ .end_view = .{ .view = loan.view, .generation = loan.view_generation } }),
+                    .acquire, .move, .open_view => null,
+                };
+            }
+            return null;
+        }
+
+        // Only a direct signed consuming leaf and its single-edge callers.
+        // The sender claim and receiver authority have different holders.
+        if (plan.following != null) return null;
+        const edge = if (plan.send) |*sender| sender else if (plan.receive) |*receiver| receiver else return null;
+        const proof = edge.proof orelse return null;
+        if (edge.relay != null or proof.projection != .transfer) return null;
+        const transfer = &proof.projection.transfer;
+        switch (transfer.result orelse return null) {
+            .delivered => {
+                const point = edge.point orelse return null;
+                if (proof.final != .claimed or proof.final.claimed.via != null or
+                    proof.final.claimed.source.effect != .consumes or point.call != self.offset) return null;
+                return self.at(index, transfer.opened, .{ .handoff = .{ .target = edge.target, .ordinal = edge.ordinal } });
+            },
+            .disposed => |drop| {
+                // The signed receiver's trace covers exactly its disposal
+                // and scalar return. No source-name or annotation inference.
+                if (proof.final != .signed or proof.final.signed.effect != .consumes or
+                    proof.trace.steps != 2 or plan.scope.input.len - self.offset != proof.trace.steps) return null;
+                return self.at(index, drop.holder, .{ .release = null });
+            },
+        }
+    }
+};
+
+test "text dispatch: observe only signed dispositions before releasing batch evidence" {
+    const expect = std.testing.expect;
+    const Q = DispositionSample;
+    const Control = struct {
+        fn observe(source: []const u8, jobs: usize, samples: []Q, strict: bool) !void {
+            const a = std.testing.allocator;
+            var flat = try @import("../flattener.zig").flatten(a, source);
+            defer flat.deinit(a);
+            var out = switch (try verifyPlanned(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, samples)) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            if (!strict) {
+                try expect(out.admission == .compatibility);
+                try out.admission.require(flat.instructions, &out.checked);
+                // Same first body and same release opcodes, but neither
+                // annotation can issue (or inherit) a signed expectation.
+                for (samples) |sample| {
+                    try expect(sample.declaration == 0 and sample.expected == null);
+                    try expect(out.checked.annotated[sample.offset].base.kind == .release);
+                }
+                return;
+            }
+            try out.admission.requireStrict(flat.instructions, &out.checked);
+            // Only now look at the returned annotations. The two distinct
+            // cleanup expectations deliberately correspond to the same opcode.
+            for (samples) |sample| if (sample.expected) |row| {
+                const actual = out.checked.annotated[row.annotation];
+                try expect(actual.base.kind == (if (row.effect == .handoff) inst.InstKind.call else inst.InstKind.release));
+                const subject = if (row.effect == .end_view) row.effect.end_view.view else row.holder.place;
+                var matches: usize = 0;
+                for (actual.delta.changes) |edit| matches += @intFromBool(edit.reg == subject);
+                try expect(matches == 1);
+            };
+        }
+    };
+    for ([_]usize{ 1, 2 }) |jobs| {
+        var direct = [_]Q{ .{ .declaration = 0, .offset = 3 }, .{ .declaration = 0, .offset = 4 }, .{ .declaration = 0, .offset = 5 } };
+        const basic =
+            \\@export route_by_basic(weight: u64) -> u64:
+            \\    parcel = alloc 8
+            \\    ticket = &parcel
+            \\    !ticket
+            \\    !parcel
+            \\    return weight
+        ;
+        try Control.observe(basic, jobs, &direct, true);
+        const end = direct[0].expected orelse return error.TestUnexpectedResult;
+        const drop = direct[1].expected orelse return error.TestUnexpectedResult;
+        try expect(end.effect == .end_view and drop.effect == .release and drop.effect.release == null);
+        try expect(std.meta.eql(end.holder, drop.holder) and end.effect.end_view.generation != drop.holder.generation);
+        try expect(direct[2].expected == null); // consuming a number is not a disposal
+        try Control.observe(basic ++ "\n\n@export flat_fee(value: i64) -> i64:\n    return 7\n", jobs, direct[0..2], false);
+
+        var arms = [_]Q{ .{ .declaration = 0, .offset = 4 }, .{ .declaration = 0, .offset = 7 } };
+        try Control.observe(
+            \\@export service_fee(priority: u8) -> u16:
+            \\    parcel = alloc 8
+            \\    br priority -> L_EXPRESS, L_BASIC
+            \\L_BASIC:
+            \\    !parcel
+            \\    return 3
+            \\L_EXPRESS:
+            \\    !parcel
+            \\    return 7
+        , jobs, &arms, true);
+        const left = arms[0].expected orelse return error.TestUnexpectedResult;
+        const right = arms[1].expected orelse return error.TestUnexpectedResult;
+        try expect(std.meta.eql(left.holder, right.holder) and left.annotation != right.annotation);
+        try expect(left.effect == .release and right.effect == .release);
+        try expect(left.effect.release != null and right.effect.release != null and left.effect.release != right.effect.release);
+
+        var call_sites = [_]Q{ .{ .declaration = 1, .offset = 2 }, .{ .declaration = 0, .offset = 1 } };
+        try Control.observe(
+            \\@credit(^voucher: ptr) -> u32:
+            \\    !voucher
+            \\    return 3
+            \\
+            \\@export deposit() -> u32:
+            \\    parcel = alloc 8
+            \\    balance = call @credit(^parcel)
+            \\    return balance
+        , jobs, &call_sites, true);
+        const send = call_sites[0].expected orelse return error.TestUnexpectedResult;
+        const leaf = call_sites[1].expected orelse return error.TestUnexpectedResult;
+        try expect(send.effect == .handoff and leaf.effect == .release);
+        try expect(send.holder.declaration != leaf.holder.declaration and send.effect.handoff.ordinal == 0);
+        try expect(send.effect.handoff.target.declaration == leaf.holder.declaration);
+    }
 }
