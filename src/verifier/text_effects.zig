@@ -1093,6 +1093,10 @@ pub const ExitPlan = struct {
         return fork.flow == .joined;
     }
 
+    pub fn separateExits(self: *const ExitPlan) bool {
+        return self.fork != null and self.fork.?.flow == .separate;
+    }
+
     fn sharedEnd(self: *const ExitPlan) ?*const isa.Instruction {
         const fork = if (self.fork) |*f| f else return null;
         if (fork.flow != .joined or fork.flow.joined.per_path) return null;
@@ -1175,6 +1179,9 @@ pub const ExitPlan = struct {
         const Confirmed = union(enum) {
             acquire: Owner,
             release: Owner,
+            // A real release tied to its checked branch terminal, never
+            // a second sequential removal from the ordinary holder map.
+            returned: struct { key: Owner, label: u32, terminal: *const isa.Instruction, amount: i64 },
             move: struct { prior: Owner, next: Owner },
             open_view: Loan,
             end_view: Loan,
@@ -1182,6 +1189,7 @@ pub const ExitPlan = struct {
             fn subject(self: Confirmed) u32 {
                 return switch (self) {
                     .acquire, .release => |key| key.at,
+                    .returned => |exit| exit.key.at,
                     .move => |edge| edge.next.at,
                     .open_view, .end_view => |key| key.view,
                 };
@@ -1201,6 +1209,7 @@ pub const ExitPlan = struct {
                         if ((try key.match(joined)).views != 0) return error.WrongTextDisposition;
                         _ = joined.remove(key.at);
                     },
+                    .returned => return error.WrongTextDisposition,
                     .move => |edge| {
                         if (edge.prior.root != edge.next.root or edge.prior.generation == edge.next.generation or
                             (try edge.prior.match(joined)).views != 0) return error.WrongTextDisposition;
@@ -1247,6 +1256,23 @@ pub const ExitPlan = struct {
             return error.MissingTextDisposition;
         }
 
+        // Issue only after ExitCoverage.record accepted this arm's
+        // restoration, discharge and checked result in the same session.
+        fn bindReturn(self: *DirectDisposition, row: ExitCoverage.Receipt) !void {
+            const release = row.discharge orelse return error.MissingTextDisposition;
+            if (self.source != release.release or self.role != .release or release.origin.duties != .single or
+                release.ended != null or row.result.source != .decimal) return error.WrongTextDisposition;
+            const drop = release.origin.duties.single;
+            const key = Owner.capture(drop.ref, drop.root);
+            if (!std.meta.eql(key, self.role.release)) return error.WrongTextDisposition;
+            self.role = .{ .returned = .{
+                .key = key,
+                .label = release.label,
+                .terminal = row.terminal,
+                .amount = row.result.source.decimal,
+            } };
+        }
+
         /// Consume in source order in the existing final annotation walk.
         /// The role comes from Post.confirm, never from the spelling of !.
         pub fn consume(rest: *[]const DirectDisposition, raw: *const isa.Instruction, actual: *const regs.AnnotatedInstruction, joined: *Joined) !void {
@@ -1289,7 +1315,7 @@ pub const ExitPlan = struct {
                     .acquire => true,
                     .move => |edge| actual.base.operands[1].reg == edge.prior.at and
                         retiredInto(edge.prior.at, edge.next.at, maskOf(.active), changes),
-                    .release => change.after == maskOf(.consumed),
+                    .release, .returned => change.after == maskOf(.consumed),
                     .open_view => change.after == LocalEvidence.viewMask(true),
                     .end_view => change.after == LocalEvidence.viewMask(false),
                 };
@@ -1304,6 +1330,36 @@ pub const ExitPlan = struct {
             return saved;
         }
     };
+
+    /// Each lexical arm must independently retire the one pre-split
+    /// acquisition. Match the worker's own terminal and sparse edit;
+    /// never use one successful arm as the other's pre-state.
+    pub fn consumeSeparate(self: *const ExitPlan, pending: *[]const DirectDisposition, raw: *const isa.Instruction, actual: *const regs.AnnotatedInstruction) !void {
+        if (raw.kind != .alloc and raw.kind != .release) {
+            if (actual.delta.changes.len != 0) return error.WrongTextDisposition;
+            return;
+        }
+        const slots = (self.direct orelse return error.MissingTextDisposition).slots;
+        const arms = &self.fork.?.flow.separate;
+        if (slots.len != 1 + arms.len or pending.len > slots.len) return error.MissingTextDisposition;
+        const saved = try DirectDisposition.matchDelta(pending.*, raw, actual);
+        const index = slots.len - pending.len;
+        if (saved != &slots[index] or saved.len != 1) return error.WrongTextDisposition;
+        if (index == 0) {
+            if (raw != &self.scope.input[1] or saved.role != .acquire) return error.WrongTextDisposition;
+        } else {
+            const acquired = &slots[0];
+            const arm = &arms[index - 1];
+            if (acquired.source == null or acquired.role != .acquire or acquired.len != 1 or
+                saved.role != .returned or raw != arm.release or arm.result != .amount)
+                return error.WrongTextDisposition;
+            const exit = saved.role.returned;
+            if (exit.label != arm.label or exit.terminal != arm.terminal or exit.amount != arm.result.amount or
+                !std.meta.eql(exit.key, acquired.role.acquire) or acquired.edits[0].after != saved.edits[0].before)
+                return error.WrongTextDisposition;
+        }
+        pending.* = pending.*[1..];
+    }
 
     /// Jumps have empty deltas: the merged stream alone cannot tell us
     /// what each arm carried. Save the actual live owner at both jumps
@@ -2518,7 +2574,10 @@ pub const ExitPlan = struct {
             } };
         }
         var plan = ExitPlan{ .scope = scope, .fork = fork };
-        if (plan.joinedExit()) plan.direct = .{ .count = plan.sharedCount() };
+        plan.direct = .{ .count = switch (fork.flow) {
+            .separate => |arms| 1 + arms.len,
+            .joined => plan.sharedCount(),
+        } };
         return .{ .selected = plan };
     }
 
@@ -3311,8 +3370,13 @@ pub const ExitCoverage = struct {
         } else if (self.plan.link() != null) {
             try self.completedPrefix(vb, true);
         } else if (!integers.localExit(vb, result, self.number, self.plan.named_result)) return error.MissingLocalDischarge;
-        if (!self.record(scope, .{ .discharge = drop, .terminal = raw, .result = result }))
-            return error.WrongTextTerminal;
+        const row = Receipt{ .discharge = drop, .terminal = raw, .result = result };
+        if (!self.record(scope, row)) return error.WrongTextTerminal;
+        if (self.plan.separateExits()) {
+            const slots = (self.plan.direct orelse return error.MissingTextDisposition).slots;
+            if (self.recorded < 2 or self.recorded > slots.len) return error.MissingTextDisposition;
+            try slots[self.recorded - 1].bindReturn(row);
+        }
         if (self.plan.adjacent != null or self.plan.leaf != null) {
             const proof = self.plan.scalar_proof orelse return error.MissingTextReceiver;
             if (!proof.recordScalar(self)) return error.WrongTextQuestion;
@@ -5648,6 +5712,61 @@ test "text dispatch: exact terminal pairs cannot be replaced by last success" {
     try expect(partial.observe(scope, events[4], root) and partial.seal() == null);
     var good = partial;
     try expect(good.record(scope, rows[1]) and good.seal() != null);
+    // These are abstract annotation records for the two checked rows
+    // above. Both masks coincide; neither terminal can sign for the other.
+    const D = ExitPlan.DirectDisposition;
+    const key = D.Owner.capture(owner, root.duties.single.root);
+    const active = maskOf(.active);
+    const acquired = regs.RegStateChange{ .reg = key.at, .before = 0, .after = active };
+    const spent = regs.RegStateChange{ .reg = key.at, .before = active, .after = maskOf(.consumed) };
+    var slots = [_]D{ .{}, .{}, .{} };
+    var merged = plan;
+    merged.direct = .{ .count = slots.len, .slots = &slots };
+    sites[1] = isa.makeInstruction(.alloc, 1, 1, null, "");
+    sites[4] = isa.makeInstruction(.release, 1, 1, null, "");
+    sites[7] = sites[4];
+    try slots[0].record(&sites[1], .{ .acquire = key }, &.{acquired});
+    var edits = [_]regs.RegStateChange{acquired};
+    var actual = regs.AnnotatedInstruction{ .base = sites[1], .delta = .{ .changes = &edits }, .gas_step_cost = 1 };
+    actual.base.operands[0] = .{ .reg = key.at };
+    var pending: []const D = &slots;
+    try merged.consumeSeparate(&pending, &sites[1], &actual);
+    const expectError = std.testing.expectError;
+    actual.base.kind = .release;
+    edits[0] = spent;
+    for (good.receipts, 0..) |signed, i| {
+        const row = signed.?;
+        const release = row.discharge.?.release;
+        const slot = &slots[i + 1];
+        try slot.record(release, .{ .release = key }, &.{spent});
+        try expectError(error.WrongTextDisposition, merged.consumeSeparate(&pending, release, &actual));
+        try expectError(error.WrongTextDisposition, slot.bindReturn(rows[1 - i]));
+        try slot.bindReturn(row);
+        try expectError(error.WrongTextDisposition, slot.bindReturn(row));
+        const saved = slot.*;
+        const Mismatch = enum { label, terminal, amount, token, generation, edit, missing };
+        for (std.enums.values(Mismatch)) |field| {
+            const receipt = &slot.role.returned;
+            switch (field) {
+                .label => receipt.label = rows[1 - i].discharge.?.label,
+                .terminal => receipt.terminal = rows[1 - i].terminal,
+                .amount => receipt.amount = rows[1 - i].result.source.decimal,
+                .token => receipt.key.root = @fromBackingInt(0),
+                .generation => receipt.key.generation = @fromBackingInt(0),
+                .edit => edits[0].before = 0,
+                .missing => slot.source = null,
+            }
+            if (field == .missing)
+                try expectError(error.MissingTextDisposition, merged.consumeSeparate(&pending, release, &actual))
+            else
+                try expectError(error.WrongTextDisposition, merged.consumeSeparate(&pending, release, &actual));
+            try expect(pending.len == 2 - i);
+            slot.* = saved;
+            edits[0] = spent;
+        }
+        try merged.consumeSeparate(&pending, release, &actual);
+    }
+    try expect(pending.len == 0);
     try expect(!good.record(scope, rows[1]) and good.seal() == null);
     const later = (try book.apply(.{ .acquire = .{ .at = 2, .origin = .heap } })).?;
     const Difference = enum { repeated, release, terminal, signature, control, generation, object, result, amount, absent };

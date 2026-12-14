@@ -448,6 +448,10 @@ pub const Selection = union(enum) {
                             }
                         }
                         if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
+                        if (j != 0 and plan.plans[i].separateExits()) {
+                            try plan.plans[i].consumeSeparate(&pending, item, annotation);
+                            continue;
+                        }
                         if (plan.plans[i].shared_trace) |trace| if (j != 0) {
                             if (plan.plans[i].alternativeJoin() != null) {
                                 try trace.consumePaths(&pending, item, annotation);
