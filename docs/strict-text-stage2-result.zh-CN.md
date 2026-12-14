@@ -282,3 +282,25 @@ python3 tools/check_strict_text.py --normal-exit --sa "$SA_ON" --baseline "$PARE
 - **停止条件。** 缺所需结构、实参来源不明、释放来自视图、正常块存在额外操作、返回值不符、重定位或输出集合不符即停止该观察。格式或优化改变也可能让结构不可见；不能把未证直接报成清理错误，更不能仅因缺少调用就报通过。
 
 **结果。** 两版各两组均符合，4 组的对象和 bitcode 各自的完整 SHA-256 一致，观察前后两文件哈希不变。不带 `-g` 的本机默认对照在该函数内看不到这对调用，不用于证明处置。没有链接或执行该目标，没有测试失败分配、异常或取消；没有验证其它出口、平台 CI 或后端账本完整性。
+
+### 10.2 连续两次调用：谁负责释放？
+
+**只看两份已签正控。** 对照 [ad457d97](https://github.com/layola13/sci/commit/ad457d97d6c8d685f10288eea28379975408e4d5) 与 [f8fa960c](https://github.com/layola13/sci/commit/f8fa960cb231c7cb8007be418da860f60a083551)（树 `b063e4bf565cd24b5c53a70013979feb3e6edb60`）。[测试构建的采样时点](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/free_annotated_slice.zig#L824-L840)仍在正式判定和两端[签收](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/text_effects.zig#L2826-L2844)之后。每笔取[持有时记录的实际根、代和角色](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/text_effects.zig#L2926-L2949)，按本次调用边与[终结及合批增量](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/text_effects.zig#L2975-L3007)对应。[只读投影](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/free_annotated_slice.zig#L950-L997)只返回该处应有的处置；缺凭据或问到非处置位置均无记录，不能据此推断无需释放。第一笔标量保留，返回的是第二笔标量。这不是用调用次数或最后的槽状态推断释放。
+
+|[既有普通文本](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/free_annotated_slice.zig#L1251-L1330)|验证器应有的处置（函数头为 0）|本机正常路径的独立静态观察|
+|---|---|---|
+|`deposit_pair → credit`|第 2、4 条各交接不同根，目标形参相同、调用序号不同。调用方无本地释放；叶函数第 1 条为本地释放。|调用方两次分配，依次把各自的结果传给 `credit`。叶的 `free` 来自其形参。限定各自符号范围后，调用方有两处 `malloc`、零处 `free` 重定位，叶仅一处 `free`。这是共用的静态代码位置，不是执行次数。|
+|`price_pair → inspect_fee`|第 3、7 条只读调用不交接；第 4、8 条在调用方各结清原根。叶函数只读取值。|沿每次分配的非空后继，先把参数写入当前根，将该根传给只读叶，再由调用方释放同一根。叶只加载并返回。调用方的重定位按地址为 `malloc, free, malloc, free`，叶无分配或释放重定位。|
+
+**复核条件。** 使用表中链接的 `transfers`、`visits` 原文（叶在前，末尾换行），按 10.1 同一工具链、路径和默认优化，分别以 `--strict-text` 检查并生成对象。两版 × 两份输入 × jobs=1/2 × 带或不带 `-g` 共 16 组；仅在相同输入和调试选项内比较，两版及两个 jobs 的对象和 bitcode 都逐字一致。带 `-g` 可见调试局部、持有槽及两笔结果的回存；不带时这些中间槽已消去，IR 中仍能沿两个不同的分配结果跟到调用实参、相应处置和第二笔返回。对照读取 `.sa.bc` 的 Clang 规范化视图与 `.o` 内 `.rela.text` 的符号区间，不用全模块计数；任一来源链、终结值或符号范围不明都只能判未证。这里不要求不同路径或机器复现相同调试文件哈希。
+
+**边界。** Debug / ReleaseSafe 各 20 项定向验证通过；另按第 7 节显式跑 `--stage2`，LLVM 开 100 组、关 28 组。上述 16 组是独立的静态观察，不计入脚本矩阵。第二阶段仍缺第 5 节所述 `take` 到首次发射的统一绑定、未迁移的入口及尚无完整两端责任链的普通调用。第三阶段可并行准备的是比较这些处置期望与真实清理记录，不能从 IR 或裸注解恢复根令牌。本次未将采样引入常规构建、未更改准入或生成、未执行产物、未测异常和分配失败，也不代表平台 CI 或阶段通过。
+
+### 10.3 两道独立的硬门（此版均未贯通）
+
+|要验收的边界|此版实际可见|最短的后续验收与停止线|
+|---|---|---|
+|普通内部纯值调用的两端责任|已有[本地叶真实来源](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/text_effects.zig#L1293-L1314)。[调用现场](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/verify_body_arms_call_return.zig#L148-L175)看得见形参序号与调用方的实际槽，但此处的对照采样只在测试构建中。[`PlainValue`](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/text_effects.zig#L3275-L3298)仍是模型；[普通选路](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/text_effects.zig#L3666-L3680)未为这种边签证。|先限同模块唯一普通叶直接返回原整数形参；在原选路预定两端，以同批真实解析逐位核对符号、槽、类型与未重绑事实。调用方还须证成新结果槽、该槽唯一原值返回及其余输入不转移；两端经正式正文与合批后，由原依赖图核对所选实参。缺项不能用测试观察、签名猜测、`?` 或资源移交代替；通用边界不改。|
+|本机领取后的首次发射|[当次内容核对](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/text_schedule.zig#L233-L246)已含严格直线和混合，实际[准入凭证](https://github.com/layola13/sci/blob/f8fa960cb231c7cb8007be418da860f60a083551/src/verifier/text_schedule.zig#L321-L335)仍需本次输入。领取后的路径仅沿用第 5 节钉版记录，本次不追加发射端验证。|在原单元存活时把任务、导出合同、签名、符号、注解和分片范围绑定到同次只读借用。两族发射必须共同核对实际传入视图，分片汇合后才释放。不能回读已释放的正文，也不能由裸 `VerifyOk`、旧缓存或相同产物补发凭证。缺任一路则不得声称统一消费。|
+
+二者可分别核对，但不能互相代证。今后有实现时，应在同一冻结源码和工具链上合并做正常编译差分，分开报告是否取得严格准入、是否在首次发射实际消费、是否仅有静态产物观察。
