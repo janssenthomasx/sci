@@ -449,6 +449,19 @@ pub fn emitShim(writer: anytype, name: []const u8) !bool {
         );
         return true;
     }
+    if (std.mem.eql(u8, name, "sa_string_last_byte")) {
+        try writer.writeAll(
+            \\function sa_string_last_byte(hay_ptr, hay_len, from, byte) {
+            \\  const hay = __sa_bytes(hay_ptr, hay_len);
+            \\  let end = Math.min(__sa_tou(from), hay.length);
+            \\  const b = Number(byte) & 255;
+            \\  for (let i = end - 1; i >= 0; i--) { if (hay[i] === b) return i; }
+            \\  return -1;
+            \\}
+            \\
+        );
+        return true;
+    }
     if (std.mem.eql(u8, name, "sa_string_index_rel")) {
         try writer.writeAll(
             \\function sa_string_index_rel(hay_ptr, hay_len, ndl_ptr, ndl_len, from, fold) {

@@ -110,6 +110,18 @@ fn horspoolLastIndex(hay: []const u8, ndl: []const u8, start: usize, skip: anyty
 
 /// JS `String.prototype.indexOf` over byte-oriented strings (mirrors the
 /// non-Windows variant): first needle index at/after `from`, or -1.
+/// Last byte at or before an exclusive bound (Muse 53159):
+/// gosla walk-back to line start was a per-byte str_byte_at SLA
+/// loop (~20ns/byte, 0.80us/hit with the needle 40 columns in).
+/// Returns the greatest index < min(from, hay_len) holding
+/// `byte`, or -1. Vectorized reverse scalar search.
+pub export fn sa_string_last_byte(hay_ptr: ?[*]const u8, hay_len: u64, from: u64, byte: u64) i32 {
+    const hay = constBytes(hay_ptr, hay_len) catch return -1;
+    const end: usize = @as(usize, @intCast(@min(from, hay_len)));
+    const hit = std.mem.lastIndexOfScalar(u8, hay[0..end], @truncate(byte)) orelse return -1;
+    return @as(i32, @intCast(hit));
+}
+
 pub export fn sa_string_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?[*]const u8, ndl_len: u64, from: u64) i32 {
     index_stats[0] += 1;
     const hay = constBytes(hay_ptr, hay_len) catch return -1;

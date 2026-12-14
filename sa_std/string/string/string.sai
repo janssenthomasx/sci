@@ -15,6 +15,7 @@
 @extern sa_string_last_index_of(hay_ptr: ptr, hay_len: u64, ndl_ptr: ptr, ndl_len: u64, from: u64) -> i32
 @extern sa_string_index_rel(hay_ptr: ptr, hay_len: u64, ndl_ptr: ptr, ndl_len: u64, from: u64, fold: bool) -> i32
 @extern sa_string_index_stat(kind: u64) -> u64
+@extern sa_string_last_byte(hay_ptr: ptr, hay_len: u64, from: u64, byte: u64) -> i32
 @extern sa_string_starts_with(hay_ptr: ptr, hay_len: u64, ndl_ptr: ptr, ndl_len: u64) -> i32
 @extern sa_string_ends_with(hay_ptr: ptr, hay_len: u64, ndl_ptr: ptr, ndl_len: u64) -> i32
 @extern sa_string_to_lower_ascii(ptr: ptr, len: u64) -> u64
