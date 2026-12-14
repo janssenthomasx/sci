@@ -576,7 +576,7 @@ pub const Selection = union(enum) {
                         try remaining_locals[0].requireMerged(
                             .{ .issuer = plan.issuer, .input = plan.input[start..end], .decl = decl },
                             goal,
-                            result.annotated[end - 1].delta.changes,
+                            result.annotated[start..end],
                         );
                         remaining_locals = remaining_locals[1..];
                     } else if (goal.local_declaration != null) return error.WrongTextDeclaration;
