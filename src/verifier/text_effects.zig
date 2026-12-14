@@ -1779,14 +1779,6 @@ pub const ExitPlan = struct {
         return if (self.following != null) 2 else @intFromBool(self.link() != null);
     }
 
-    // Only after linking: one or two independent local calls to an
-    // actual receiving leaf, not a relay or a caller of a relay.
-    fn directLeaf(self: *const ExitPlan) bool {
-        const edge = self.send orelse return false;
-        const target = edge.leaf orelse return false;
-        return edge.relay == null and target.caller == null;
-    }
-
     pub fn receiptCount(self: *const ExitPlan) usize {
         return if (self.leaf != null or self.adjacent != null) 1 else self.endpointCount();
     }
@@ -2104,17 +2096,19 @@ pub const ExitPlan = struct {
                         const slot = &slots[at];
                         if (edge.proof != slot) return error.WrongTextReceiver;
                         slot.node.edge = edge;
+                        // Each actual body owns its projection. In particular
+                        // the relay is an owned sender, not a disposing leaf;
+                        // no incoming caller initializes its evidence.
+                        slot.projection = if (p.following != null)
+                            .{ .ordered = .{} }
+                        else if (edge.read_offset == null)
+                            .{ .transfer = .{} }
+                        else
+                            .{ .visit = .{} };
                         if (edge.caller != null) {
                             const target = edge.leaf orelse return error.MissingTextReceiver;
                             slot.node.recipient = target.proof orelse return error.MissingTextReceiver;
                             slot.node.earlier = prior;
-                            if (p.directLeaf()) {
-                                // One independent projection per sending
-                                // edge; just one per actual leaf body.
-                                const receiver = slot.node.recipient.?;
-                                receiver.projection = if (edge.read_offset == null) .{ .transfer = .{} } else .{ .visit = .{} };
-                                slot.projection = if (p.following == null) receiver.projection else .{ .ordered = .{} };
-                            }
                         } else slot.node.definition = @intCast(id);
                         prior = slot;
                         at += 1;
@@ -2227,21 +2221,13 @@ pub const ExitPlan = struct {
                     if (node.edge != edge or edge != end.edge or edge.proof != slot or edge.ty != end.signature.return_ty) return false;
                     const body = bound.body;
                     switch (slot.projection) {
-                        .other => {},
+                        .other => return false,
                         inline else => |*projection| if (!projection.matches(end, body)) return false,
                     }
+                    if (!slot.trace.matches(end.edge, body)) return false;
                     if (node.recipient) |target| {
                         const claim = target.accept(end) orelse return false;
-                        if (bound.plan.directLeaf()) {
-                            if (target.final != .signed or claim.source != &target.final.signed or claim.via != null) return false;
-                            const paired = bound.plan.following != null;
-                            if (paired != (slot.projection == .ordered)) return false;
-                            switch (claim.source.effect) {
-                                .consumes => if (target.projection != .transfer or (!paired and slot.projection != .transfer)) return false,
-                                .observes => if (target.projection != .visit or (!paired and slot.projection != .visit)) return false,
-                            }
-                        } else if (slot.projection != .other) return false;
-                        if (!slot.trace.matches(end.edge, body)) return false;
+                        if (!claim.joins(slot, target, bound.plan.following != null)) return false;
                         if (node.earlier) |prior| {
                             if (prior.final != .claimed or !claim.follows(prior.final.claimed) or
                                 prior.projection != .ordered or slot.projection != .ordered or
@@ -2249,7 +2235,6 @@ pub const ExitPlan = struct {
                         } else if (end.edge.ordinal != 0) return false;
                         slot.final = .{ .claimed = claim };
                     } else {
-                        if (slot.projection != .other and !slot.trace.matches(end.edge, body)) return false;
                         slot.final = .{ .signed = slot.certify(issuer, body) orelse return false };
                     }
                 }
@@ -2384,7 +2369,7 @@ pub const ExitPlan = struct {
             }
         };
 
-        // A sender and its checked leaf have DIFFERENT local namespaces.
+        // Caller, relay and leaf have DIFFERENT local namespaces.
         // Save each worker's actual opening and closing evidence separately;
         // only the pre-bound edge and its signed formal connect the two.
         // Never carry a Session pointer through the worker join.
@@ -2414,20 +2399,19 @@ pub const ExitPlan = struct {
                 if (self.result != null or self.edge != proof.edge or self.before != proof.before or
                     row.result.domain != state.session or token.ref.domain != state.session or
                     row.result.ty != proof.edge.ty or token.origin != proof.edge.sourceOrigin()) return error.WrongTextReceiver;
-                switch (token.origin) {
-                    .heap => {
-                        if (row.result.source != .binding or row.result.source.binding.calculated != null or
-                            !token.handedTo(state, proof.edge.target)) return error.WrongTextSender;
-                        self.result = .{ .delivered = row.result.source.binding.at };
-                    },
-                    .owned_parameter => {
-                        if (row.result.source != .decimal or !token.ended(state, proof.edge.target))
-                            return error.MissingLocalDischarge;
-                        self.result = .{ .disposed = .{
-                            .holder = Owner.capture(token.ref, token.root),
-                            .amount = row.result.source.decimal,
-                        } };
-                    },
+                // A relay owns a formal too. Only the endpoint without
+                // an outgoing call is allowed to attest local disposal.
+                if (proof.edge.caller != null) {
+                    if (row.result.source != .binding or row.result.source.binding.calculated != null or
+                        !token.handedTo(state, proof.edge.target)) return error.WrongTextSender;
+                    self.result = .{ .delivered = row.result.source.binding.at };
+                } else {
+                    if (row.result.source != .decimal or !token.ended(state, proof.edge.target))
+                        return error.MissingLocalDischarge;
+                    self.result = .{ .disposed = .{
+                        .holder = Owner.capture(token.ref, token.root),
+                        .amount = row.result.source.decimal,
+                    } };
                 }
             }
 
@@ -2441,12 +2425,19 @@ pub const ExitPlan = struct {
                     .delivered => |result| {
                         const actual = end.actual orelse return false;
                         const point = end.edge.point orelse return false;
-                        return end.role == .delivered and actual.edge == end.edge and point.root == self.opened.at and
-                            self.opened.root == actual.root and self.opened.generation == actual.generation and
-                            point.begin < point.call and point.call < body.len - 1 and point.result == result and
-                            onlyChange(body[point.begin].delta.changes, point.root, 0, self.before) and
-                            Handoff.changed(point, self.before, body[point.call].delta.changes) and
-                            onlyChange(last.delta.changes, result, maskOf(.active), maskOf(.consumed));
+                        if (end.role != .delivered or actual.edge != end.edge or point.root != self.opened.at or
+                            self.opened.root != actual.root or self.opened.generation != actual.generation or
+                            point.call >= body.len - 1 or point.result != result or
+                            !Handoff.changed(point, self.before, body[point.call].delta.changes) or
+                            !onlyChange(last.delta.changes, result, maskOf(.active), maskOf(.consumed))) return false;
+                        if (end.edge.relay) |relay| {
+                            // For the middle worker the opening is the
+                            // declaration, not an allocation at the call.
+                            return point.root == 0 and self.before == maskOf(.active) and
+                                point.begin == 1 and point.call == point.begin and
+                                std.meta.eql(relay.formal, Receivers.formal(&end.signature) orelse return false);
+                        }
+                        return point.begin < point.call and onlyChange(body[point.begin].delta.changes, point.root, 0, self.before);
                     },
                     .disposed => |drop| {
                         return end.role == .disposed and end.actual == null and body.len == 3 and
@@ -2564,6 +2555,23 @@ pub const ExitPlan = struct {
             // Only an outer claim can refer to a directly settled inner
             // claim. The sole authority is still the disposing leaf.
             via: ?*const Claim = null,
+
+            // Called in dependency order, after each local projection and
+            // its committed edits have matched. Use the actual prior slot,
+            // never equality of token serials between worker ledgers.
+            fn joins(self: Claim, sender: *const CallProof, target: *const CallProof, paired: bool) bool {
+                if (self.actual.edge != sender.node.edge or sender.node.recipient != target or
+                    paired != (sender.projection == .ordered)) return false;
+                if (self.via) |inner| {
+                    if (paired or target.final != .claimed or inner != &target.final.claimed or
+                        inner.source != self.source or inner.actual.edge != target.node.edge or
+                        self.source.effect != .consumes) return false;
+                } else if (target.final != .signed or self.source != &target.final.signed) return false;
+                return switch (self.source.effect) {
+                    .consumes => target.projection == .transfer and (paired or sender.projection == .transfer),
+                    .observes => target.projection == .visit and (paired or sender.projection == .visit),
+                };
+            }
 
             // Check only consecutive claims of the SAME caller. Other
             // worker ledgers may legitimately have equal local serials.
@@ -3410,7 +3418,7 @@ pub const ExitCoverage = struct {
     pub fn committedEndpoint(self: *const ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan, before: []const u16, changes: []const regs.RegStateChange) !void {
         if (self.plan.receive) |*leaf| {
             const slot = leaf.proof orelse return error.MissingTextReceiver;
-            if (slot.projection == .other) return;
+            if (slot.projection == .other) return error.MissingTextReceiver;
             const scope = self.current(vb) orelse return error.WrongTextDeclaration;
             if (!std.meta.eql(scope, self.plan.scope) or slot.finished != null or slot.final != .pending or
                 !slot.trace.append(leaf, scope.input, raw, changes)) return error.WrongTextReceiver;
@@ -7272,7 +7280,51 @@ test "text dispatch: leaf authority issues independent claims even for equal loc
     var lower = first.resource().?.*;
     lower.signature = relay;
     lower.edge = &inner;
-    lower.actual.?.edge = &inner;
+    lower.input = sites[3..6];
+    lower.terminal = &sites[5];
+    var middle_session: ledger.Session = .{};
+    var middle = middle_session.start(testing.allocator);
+    defer middle.deinit();
+    const local = (try middle.apply(.{ .acquire = .{ .at = 0, .origin = .owned_parameter } })).?;
+    const duty = ledger.Ledger.Single.capture(&middle, .owned_parameter).?;
+    const active = maskOf(.active);
+    const sent = Handoff{ .edge = &inner, .token = duty, .before = active };
+    inner_slot.projection = .{ .transfer = .{} };
+    const projected = &inner_slot.projection.transfer;
+    try projected.open(sent);
+    _ = try middle.apply(.{ .handoff = .{ .from = local, .recipient = .{ .callee = formal.target } } });
+    try expect(duty.handedTo(&middle, formal.target) and !duty.ended(&middle, formal.target));
+    lower.actual = Pair.Actual.capture(&inner, &middle, local, duty.root).?;
+    try expect(lower.actual.?.root == upper.actual.?.root and lower.actual.?.generation == upper.actual.?.generation);
+    const row = ExitCoverage.Receipt{
+        .discharge = null,
+        .terminal = lower.terminal,
+        .result = .{ .domain = &middle_session, .scope = relay.id, .ty = .u32, .source = .{ .binding = .{ .at = 1, .name = "amount" } } },
+    };
+    var deltas = [_]regs.RegStateChange{
+        .{ .reg = 0, .before = active, .after = maskOf(.consumed) },
+        .{ .reg = 1, .before = 0, .after = active },
+        .{ .reg = 1, .before = active, .after = maskOf(.consumed) },
+    };
+    var merged: [3]regs.AnnotatedInstruction = undefined;
+    merged[1].delta = .{ .changes = deltas[0..2] };
+    merged[2].delta = .{ .changes = deltas[2..] };
+    merged[2].base = isa.makeInstruction(.return_, 1, 1, null, "");
+    try expect(!projected.matches(&lower, &merged));
+    try projected.finish(sent, &middle, row);
+    try expect(projected.matches(&lower, &merged));
+    var misplaced = lower;
+    misplaced.actual = upper.actual;
+    try expect(!projected.matches(&misplaced, &merged));
+    misplaced = lower;
+    misplaced.signature.param_ids = leaf.param_ids;
+    try expect(!projected.matches(&misplaced, &merged));
+    misplaced = lower;
+    misplaced.role = .disposed;
+    try expect(!projected.matches(&misplaced, &merged));
+    deltas[2].reg = 0;
+    try expect(!projected.matches(&lower, &merged));
+    deltas[2].reg = 1;
     inner_slot.finished = .{ .resource = lower };
     try expect(inner_slot.accept(&upper) == null and authority.claim(&upper) == null);
     callee.final = .{ .signed = authority };
@@ -7281,6 +7333,18 @@ test "text dispatch: leaf authority issues independent claims even for equal loc
     try expect(composed.source == &callee.final.signed and composed.via == &inner_slot.final.claimed);
     try expect(composed.actual.edge == &outer and composed.via.?.actual.edge == &inner);
     try expect(!composed.follows(a));
+    // The dependency is the actual signed node, not a copy of its facts.
+    inner_slot.node = .{ .edge = &inner, .recipient = &callee };
+    second.node = .{ .edge = &outer, .recipient = &inner_slot };
+    second.projection = .{ .transfer = .{} };
+    try expect(composed.joins(&second, &inner_slot, false));
+    try expect(!composed.joins(&second, &callee, false));
+    const copy = inner_slot.final.claimed;
+    var detached = composed;
+    detached.via = &copy;
+    try expect(!detached.joins(&second, &inner_slot, false));
+    detached.via = null;
+    try expect(!detached.joins(&second, &inner_slot, false));
     upper.issuer = &issuers[1];
     try expect(inner_slot.accept(&upper) == null);
     upper.issuer = &issuers[0];
