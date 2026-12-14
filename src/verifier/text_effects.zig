@@ -1001,6 +1001,7 @@ pub const ExitPlan = struct {
         head: *const isa.Instruction,
         label: u32,
         jump: *const isa.Instruction,
+        acquisition: ?*const isa.Instruction = null,
     };
     const Fork = struct {
         branch: *const isa.Instruction,
@@ -1061,13 +1062,15 @@ pub const ExitPlan = struct {
             // Either the owner predates the split, or this predecessor
             // must acquire its own. No loans, handoffs or implicit edges.
             var required = local;
+            var acquisition: ?*const isa.Instruction = null;
             for (self.body[0 .. self.body.len - 1]) |*item| {
                 if (rule(item.kind) == .no_resource) continue;
                 if (!heap(item, required orelse return null)) return null;
+                acquisition = item;
                 required = null;
             }
             if (required != null) return null;
-            return .{ .head = self.head, .label = self.label, .jump = jump };
+            return .{ .head = self.head, .label = self.label, .jump = jump, .acquisition = acquisition };
         }
     };
 
@@ -1083,11 +1086,11 @@ pub const ExitPlan = struct {
         return fork.flow.joined.exit.label;
     }
 
-    // Already selected by Block.incoming / Block.exit. Only the common
-    // owner (with or without its single direct loan) has one identity.
-    pub fn sharedOwner(self: *const ExitPlan) bool {
+    // Already selected by Block.incoming / Block.exit. Sharing an exit
+    // does not imply a shared owner.
+    pub fn joinedExit(self: *const ExitPlan) bool {
         const fork = if (self.fork) |*f| f else return false;
-        return fork.flow == .joined and !fork.flow.joined.per_path;
+        return fork.flow == .joined;
     }
 
     fn sharedEnd(self: *const ExitPlan) ?*const isa.Instruction {
@@ -1112,7 +1115,7 @@ pub const ExitPlan = struct {
     // Symbol of an ordinary straight-line integer result. Its source
     // may be the input itself or an independently committed local.
     named_result: ?u32 = null,
-    // Direct actions (also the endpoints of a shared owner and loan). The
+    // Direct actions (including the distinct acquisitions on two arms). The
     // size reserves space, not evidence. Each worker fills only its own
     // declaration's segment and, where needed, its successor snapshots.
     direct: ?struct { count: usize, slots: []DirectDisposition = &.{} } = null,
@@ -1263,8 +1266,16 @@ pub const ExitPlan = struct {
                     return;
                 }
             }
-            if (rest.len == 0 or rest.*[0].source == null) return error.MissingTextDisposition;
-            const saved = &rest.*[0];
+            const saved = try matchDelta(rest.*, raw, actual);
+            try saved.role.pair(joined);
+            rest.* = rest.*[1..];
+        }
+
+        // Matching a typed delta is independent of whether the action
+        // belongs to one linear ledger or a mutually exclusive arm.
+        fn matchDelta(rest: []const DirectDisposition, raw: *const isa.Instruction, actual: *const regs.AnnotatedInstruction) !*const DirectDisposition {
+            if (rest.len == 0 or rest[0].source == null) return error.MissingTextDisposition;
+            const saved = &rest[0];
             const changes = actual.delta.changes;
             const subject = actual.base.operands[0];
             if (saved.source != raw or actual.base.kind != raw.kind or subject != .reg or subject.reg != saved.role.subject() or
@@ -1290,8 +1301,7 @@ pub const ExitPlan = struct {
                 const owner = actual.base.operands[1];
                 if (owner != .reg or owner.reg != saved.role.open_view.parent.at) return error.WrongTextDisposition;
             }
-            try saved.role.pair(joined);
-            rest.* = rest.*[1..];
+            return saved;
         }
     };
 
@@ -1311,8 +1321,26 @@ pub const ExitPlan = struct {
             mask: u16,
             view: ?View,
         };
+        // Only value copies leave the worker. Preserve the two ordered
+        // identities even when the localized register and mask coincide.
+        const Pair = [2]DirectDisposition.Owner;
+        const Paths = struct {
+            head: *const isa.Instruction,
+            owners: Pair,
+            mask: u16,
+            release: ?struct { site: *const isa.Instruction, owners: Pair, edit: regs.RegStateChange } = null,
+
+            fn capture(members: [2]ledger.Alternatives.Drop) !Pair {
+                if (members[0].ref.domain != members[1].ref.domain or members[0].ref.place != members[1].ref.place or
+                    members[0].root == members[1].root or members[0].ref.generation == members[1].ref.generation)
+                    return error.WrongTextDisposition;
+                var keys: Pair = undefined;
+                for (&keys, members) |*key, drop| key.* = DirectDisposition.Owner.capture(drop.ref, drop.root);
+                return keys;
+            }
+        };
         incoming: [2]?Point = .{ null, null },
-        restored: ?Point = null,
+        restored: ?union(enum) { single: Point, paths: Paths } = null,
 
         // Called only after advance accepted the exact successor event.
         // The initial split and each single-entry arm need no snapshot.
@@ -1330,9 +1358,68 @@ pub const ExitPlan = struct {
                     if (where.predecessors == 1) return;
                     if (where.predecessors != self.incoming.len or self.incoming[1] == null or self.restored != null)
                         return error.WrongTextSuccessor;
-                    self.restored = .{ .site = where.head, .key = key, .mask = mask, .view = view };
+                    self.restored = .{ .single = .{ .site = where.head, .key = key, .mask = mask, .view = view } };
                 },
                 else => return error.WrongTextSuccessor,
+            }
+        }
+
+        // Incoming.takeAlternatives and advance have already proved the
+        // pairing. Do not infer either owner from the common projection.
+        fn observePaths(self: *SharedTrace, event: Event, members: [2]ledger.Alternatives.Drop, mask: u16) !void {
+            if (event != .restored or event.restored.predecessors != self.incoming.len or self.incoming[1] == null or
+                self.restored != null) return error.WrongTextSuccessor;
+            // Finish the fallible capture before publishing a union tag.
+            const owners = try Paths.capture(members);
+            self.restored = .{ .paths = .{ .head = event.restored.head, .owners = owners, .mask = mask } };
+        }
+
+        // Only after Alternatives.confirm has settled BOTH ledgers. There
+        // is one typed edit at the shared site, not two executed releases.
+        fn confirmPaths(self: *SharedTrace, raw: *const isa.Instruction, members: [2]ledger.Alternatives.Drop, edit: regs.RegStateChange) !void {
+            if (self.restored == null or self.restored.? != .paths) return error.MissingTextDisposition;
+            const paths = &self.restored.?.paths;
+            if (paths.release != null) return error.WrongTextDisposition;
+            const owners = try Paths.capture(members);
+            paths.release = .{ .site = raw, .owners = owners, .edit = edit };
+        }
+
+        // Never insert both acquisitions in a single slot map. Match
+        // each action at its original site; requirePaths pairs the arms.
+        pub fn consumePaths(self: *const SharedTrace, pending: *[]const DirectDisposition, raw: *const isa.Instruction, actual: *const regs.AnnotatedInstruction) !void {
+            const changes = actual.delta.changes;
+            switch (raw.kind) {
+                .alloc => {
+                    const saved = try DirectDisposition.matchDelta(pending.*, raw, actual);
+                    if (saved.role != .acquire) return error.WrongTextDisposition;
+                    pending.* = pending.*[1..];
+                },
+                .release => {
+                    if (self.restored == null or self.restored.? != .paths) return error.MissingTextDisposition;
+                    const release = self.restored.?.paths.release orelse return error.MissingTextDisposition;
+                    const subject = actual.base.operands[0];
+                    if (pending.len != 0 or release.site != raw or actual.base.kind != .release or
+                        subject != .reg or subject.reg != release.edit.reg or changes.len != 1 or
+                        !std.meta.eql(changes[0], release.edit)) return error.WrongTextDisposition;
+                },
+                else => if (changes.len != 0) return error.WrongTextDisposition,
+            }
+        }
+
+        fn requirePaths(self: *const SharedTrace, plan: *const ExitPlan, slots: []const DirectDisposition) !void {
+            const join = &plan.fork.?.flow.joined;
+            if (self.restored == null or self.restored.? != .paths or slots.len != self.incoming.len)
+                return error.MissingTextDisposition;
+            const paths = &self.restored.?.paths;
+            const release = paths.release orelse return error.MissingTextDisposition;
+            if (paths.head != join.exit.head or release.site != join.exit.release or release.edit.before != paths.mask or
+                release.edit.after != maskOf(.consumed)) return error.WrongTextDisposition;
+            for (slots, join.incoming, self.incoming, paths.owners, release.owners) |slot, arm, saved, owner, retired| {
+                const point = saved orelse return error.MissingTextDisposition;
+                if (slot.source == null or slot.source != arm.acquisition or slot.role != .acquire or slot.len != 1 or
+                    slot.edits[0].after != point.mask or point.mask != paths.mask or point.site != arm.jump or
+                    point.view != null or owner.at != release.edit.reg or !std.meta.eql(slot.role.acquire, point.key) or
+                    !std.meta.eql(point.key, owner) or !std.meta.eql(owner, retired)) return error.WrongTextDisposition;
             }
         }
 
@@ -1342,7 +1429,8 @@ pub const ExitPlan = struct {
         pub fn requireDelta(self: *const SharedTrace, kind: isa.InstKind, changes: []const regs.RegStateChange) !void {
             if (DirectDisposition.unconditional(kind)) return;
             if (kind == .return_) {
-                const restored = self.restored orelse return error.MissingTextDisposition;
+                if (self.restored == null or self.restored.? != .single) return error.MissingTextDisposition;
+                const restored = self.restored.?.single;
                 if (restored.view) |view| {
                     if (!onlyChange(changes, view.control, maskOf(.active), maskOf(.consumed)))
                         return error.WrongTextDisposition;
@@ -1358,7 +1446,9 @@ pub const ExitPlan = struct {
         fn require(self: *const SharedTrace, plan: *const ExitPlan) !void {
             const slots = (plan.direct orelse return error.MissingTextDisposition).slots;
             const join = &plan.fork.?.flow.joined;
-            const restored = self.restored orelse return error.MissingTextDisposition;
+            if (join.per_path) return self.requirePaths(plan, slots);
+            if (self.restored == null or self.restored.? != .single) return error.MissingTextDisposition;
+            const restored = self.restored.?.single;
             if (slots.len != plan.sharedCount()) return error.MissingTextDisposition;
             const first = &slots[0];
             const last = &slots[slots.len - 1];
@@ -1399,11 +1489,13 @@ pub const ExitPlan = struct {
     };
 
     fn sharedCount(self: *const ExitPlan) usize {
+        // For alternatives only the acquisitions are direct; the single
+        // conditional release has its own paired receipt in SharedTrace.
         return if (self.sharedEnd() == null) 2 else 4;
     }
 
     pub fn requireSharedTrace(self: *const ExitPlan) !void {
-        if (self.sharedOwner()) {
+        if (self.joinedExit()) {
             const trace = self.shared_trace orelse return error.MissingTextDisposition;
             try trace.require(self);
         } else if (self.shared_trace != null) return error.WrongTextDisposition;
@@ -2426,7 +2518,7 @@ pub const ExitPlan = struct {
             } };
         }
         var plan = ExitPlan{ .scope = scope, .fork = fork };
-        if (plan.sharedOwner()) plan.direct = .{ .count = plan.sharedCount() };
+        if (plan.joinedExit()) plan.direct = .{ .count = plan.sharedCount() };
         return .{ .selected = plan };
     }
 
@@ -3062,6 +3154,12 @@ pub const ExitCoverage = struct {
         if (!self.advance(scope, event, live, witness)) return error.WrongTextSuccessor;
         if (self.plan.shared_trace) |trace| {
             const checked = live orelse return error.WrongTextSuccessor;
+            if (self.plan.alternativeJoin() != null) switch (checked.duties) {
+                // Before each arm acquires its owner there is no root.
+                .vacant => return,
+                .paths => |drops| return trace.observePaths(event, drops, vb.state[drops[0].ref.place]),
+                .single => {},
+            };
             if (checked.duties != .single) return error.WrongTextSuccessor;
             const drop = checked.duties.single;
             const loan: ?ExitPlan.SharedTrace.View = if (checked.view) |view| .{
@@ -4010,6 +4108,11 @@ pub const LocalPlan = union(enum) {
                     changes[0].after != maskOf(.consumed)) return error.UnexpectedChange;
                 try expectConsumed(after, paths.at);
                 try paths.confirm(p.drops, state);
+                if (evidence.strict_owner) |typed| if (typed.sink) |sink| {
+                    if (sink.gate.plan.alternativeJoin() == null) return error.WrongTextDisposition;
+                    const trace = sink.gate.plan.shared_trace orelse return error.MissingTextDisposition;
+                    try trace.confirmPaths(sink.raw, p.drops, changes[0]);
+                };
             },
             .inspect => |reading| try reading.confirm(evidence, state, after, changes),
             .delivered => |handoff| try handoff.confirm(evidence, state, after, changes),
@@ -5703,7 +5806,7 @@ test "text dispatch: both exact committed predecessors must reach the common rel
         try expectError(error.WrongTextDisposition, tracked.requireSharedTrace());
         trace = snapshots;
     }
-    trace.restored.?.site = &sites[3];
+    trace.restored.?.single.site = &sites[3];
     try expectError(error.WrongTextDisposition, tracked.requireSharedTrace());
     trace = snapshots;
     slots[1].edits[0].before = 0;
@@ -5788,7 +5891,7 @@ test "text dispatch: both exact committed predecessors must reach the common rel
         try expectError(error.WrongTextDisposition, with_view.requireSharedTrace());
         loan_trace = both;
     }
-    loan_trace.restored.?.view = null;
+    loan_trace.restored.?.single.view = null;
     try expectError(error.MissingTextDisposition, with_view.requireSharedTrace());
     loan_trace = both;
     actions[2].edits[1].before = 0;
@@ -5859,6 +5962,57 @@ test "text dispatch: both exact committed predecessors must reach the common rel
     complete.discharge.?.origin = joined;
     try expect(route.record(scope, complete) and route.seal() != null);
     try expect(!route.record(scope, complete) and route.seal() == null);
+
+    // Independent acquisition sites and an ordered pair at one typed
+    // release. These are only abstract receipt and annotation records.
+    var alternatives = paired;
+    var allocated: [2]isa.Instruction = undefined;
+    var arms = [_]D{ .{}, .{} };
+    var exclusive = ExitPlan.SharedTrace{};
+    alternatives.shared_trace = &exclusive;
+    alternatives.direct = .{ .count = arms.len, .slots = &arms };
+    for (&alternatives.fork.?.flow.joined.incoming, &arms, &allocated, drops, 0..) |*arm, *issued, *origin_site, drop, i| {
+        arm.acquisition = origin_site;
+        const actual = D.Owner.capture(drop.ref, drop.root);
+        try issued.record(origin_site, .{ .acquire = actual }, &.{.{ .reg = actual.at, .before = 0, .after = active }});
+        try exclusive.observe(steps[3 + 2 * i], actual, active, null);
+    }
+    const spent = regs.RegStateChange{ .reg = key.at, .before = active, .after = maskOf(.consumed) };
+    try expectError(error.MissingTextDisposition, exclusive.confirmPaths(&sites[8], drops, spent));
+    try expectError(error.WrongTextDisposition, exclusive.observePaths(steps[6], .{ drops[0], drops[0] }, active));
+    try expect(exclusive.restored == null);
+    try exclusive.observePaths(steps[6], drops, active);
+    try expectError(error.MissingTextDisposition, alternatives.requireSharedTrace());
+    try expectError(error.WrongTextDisposition, exclusive.confirmPaths(&sites[8], .{ drops[1], drops[1] }, spent));
+    try expect(exclusive.restored.?.paths.release == null);
+    try exclusive.confirmPaths(&sites[8], drops, spent);
+    try expectError(error.WrongTextDisposition, exclusive.confirmPaths(&sites[8], drops, spent));
+    try alternatives.requireSharedTrace();
+    const exact = exclusive;
+    for (0..2) |leg| {
+        exclusive.incoming[leg] = null;
+        try expectError(error.MissingTextDisposition, alternatives.requireSharedTrace());
+        exclusive = exact;
+        exclusive.restored.?.paths.owners[leg].generation = exact.restored.?.paths.owners[1 - leg].generation;
+        try expectError(error.WrongTextDisposition, alternatives.requireSharedTrace());
+        exclusive = exact;
+        exclusive.restored.?.paths.release.?.owners[leg] = exact.restored.?.paths.owners[1 - leg];
+        try expectError(error.WrongTextDisposition, alternatives.requireSharedTrace());
+        exclusive = exact;
+    }
+    exclusive.restored.?.paths.owners = .{ arms[1].role.acquire, arms[0].role.acquire };
+    try expectError(error.WrongTextDisposition, alternatives.requireSharedTrace());
+    exclusive = exact;
+    sites[8] = isa.makeInstruction(.release, 1, 1, null, "");
+    var edits = [_]regs.RegStateChange{spent};
+    var merged = regs.AnnotatedInstruction{ .base = sites[8], .delta = .{ .changes = &edits }, .gas_step_cost = 1 };
+    merged.base.operands[0] = .{ .reg = key.at };
+    var unpaired: []const D = &arms;
+    try expectError(error.WrongTextDisposition, exclusive.consumePaths(&unpaired, &sites[8], &merged));
+    unpaired = &.{};
+    try exclusive.consumePaths(&unpaired, &sites[8], &merged);
+    edits[0].before = 0;
+    try expectError(error.WrongTextDisposition, exclusive.consumePaths(&unpaired, &sites[8], &merged));
 }
 
 test "text dispatch: both successor obligations require the header's actual closed trial" {

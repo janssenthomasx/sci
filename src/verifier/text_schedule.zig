@@ -340,7 +340,7 @@ pub const Selection = union(enum) {
             has_loop = has_loop or goal.loop != null;
             receipts += goal.receiptCount();
             if (goal.direct) |direct| changes += direct.count;
-            if (goal.sharedOwner()) joins += 1;
+            if (goal.joinedExit()) joins += 1;
         }
         if (receipts != 0) if (effects.ExitPlan.linkCallsOrGap(plans)) |i| {
             return origin.outside(.{ .call_link = .{ .ordinal = i, .start = starts[i] } });
@@ -357,7 +357,7 @@ pub const Selection = union(enum) {
         for (plans) |*plan| if (plan.direct) |*direct| {
             direct.slots = rest[0..direct.count];
             rest = rest[direct.count..];
-            if (plan.sharedOwner()) {
+            if (plan.joinedExit()) {
                 plan.shared_trace = &traces[next_trace];
                 next_trace += 1;
             }
@@ -448,8 +448,13 @@ pub const Selection = union(enum) {
                             }
                         }
                         if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
-                        if (plan.plans[i].shared_trace) |trace| if (j != 0)
+                        if (plan.plans[i].shared_trace) |trace| if (j != 0) {
+                            if (plan.plans[i].alternativeJoin() != null) {
+                                try trace.consumePaths(&pending, item, annotation);
+                                continue;
+                            }
                             try trace.requireDelta(item.kind, annotation.delta.changes);
+                        };
                         if (direct != null) try effects.ExitPlan.DirectDisposition.consume(&pending, item, annotation, &joined);
                     }
                     if (pending.len != 0 or joined.count() != 0) return error.WrongTextDisposition;
