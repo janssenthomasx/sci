@@ -3544,9 +3544,17 @@ pub const ExitPlan = struct {
             // Check only consecutive claims of the SAME caller. Other
             // worker ledgers may legitimately have equal local serials.
             fn follows(self: Claim, previous: Claim) bool {
-                return self.via == null and previous.via == null and self.source == previous.source and self.actual.edge.ordinal == 1 and
-                    previous.actual.edge.ordinal == 0 and self.actual.edge.caller == previous.actual.edge.caller and
-                    self.actual.root != previous.actual.root and self.actual.generation != previous.actual.generation;
+                const first = previous.actual;
+                const second = self.actual;
+                if (self.via != null or previous.via != null or self.source != previous.source or
+                    first.edge.ordinal != 0 or second.edge.ordinal != 1 or first.edge.caller == null or
+                    first.edge.caller != second.edge.caller or first.edge.relay != null or second.edge.relay != null) return false;
+
+                // Both windows open a fresh heap in this sender's ledger.
+                // Compare the original bindings, not slot or callee IDs.
+                const start: ledger.Session.BindingOrder = .{};
+                const prior = start.next(first.generation, first.root) orelse return false;
+                return prior.next(second.generation, second.root) != null;
             }
         };
         const Bound = struct { plan: *const ExitPlan, body: []const regs.AnnotatedInstruction };
@@ -10154,6 +10162,25 @@ test "text dispatch: successive calls bind distinct resources to both typed posi
     other = claims[1];
     other.actual.generation = claims[0].actual.generation;
     try expect(!other.follows(claims[0]));
+
+    // Keep both sites and the leaf unchanged. Pairwise inequality is not
+    // enough: the two bindings must follow the sender's issuance order.
+    var reversed = claims;
+    reversed[0].actual = claims[1].actual;
+    reversed[0].actual.edge = &first;
+    reversed[1].actual = claims[0].actual;
+    reversed[1].actual.edge = &second;
+    try expect(!reversed[1].follows(reversed[0]));
+    other = claims[1];
+    other.actual.generation = @fromBackingInt(@backingInt(claims[0].actual.root));
+    try expect(!other.follows(claims[0]));
+    other = claims[1];
+    other.actual.root = @fromBackingInt(@backingInt(other.actual.generation));
+    try expect(!other.follows(claims[0]));
+    other = claims[1];
+    other.actual.generation = @fromBackingInt(@backingInt(other.actual.generation) + 3);
+    other.actual.root = @fromBackingInt(@backingInt(other.actual.root) + 3);
+    try expect(other.follows(claims[0]));
 
     // The effect claims alone cannot prove which integer survived or
     // which one was returned. Model only the three checked snapshots.
