@@ -163,6 +163,33 @@ python3 tools/check_strict_text.py --stage2 --sa "$SA_OFF" --baseline "$PARENT_O
 
 **下一步的必要条件：** 先在同一次验证中同时保留两端证据，再谈接线。调用方须从真实入参初始化追踪到按次序解析的槽与对应形参，逐位核准声明、符号、精确类型、未重绑；被调方须独立完成同批叶终结。只有选中形参映射到唯一实参、结果为新槽且实际返回消费该槽，才能讨论调用证明。错批、错序、错型、缺终结都须保持未证。现有记录不足，不从名字或裸注解重建、不另验一次叶来补齐、不改准入。
 
+### 7.4 结构决策：同批旁观，不发证（设计，未实现）
+
+**只研究一条边：** 同模块普通直线函数把自己的定宽按值整型形参传给一个内部叶，叶直接返回所选形参或它的一层同型副本，调用方原样返回新结果。无转换、运算、资源、外部调用、递归或 `?`。下图以 [f1c876f9](https://github.com/layola13/sci/commit/f1c876f97ed062164dd813690d47bbeb060e6e7f) 为准；虚线是将来仅在测试构建、同一次验证内可观察的值，不是第二条准入通道。
+
+```text
+Selection.choose ── strict ──→ 原 ExitPlan、真实正文和调用 DAG ──→ 原 Permit
+       │
+       └─ compatibility ──→ 原正文检查 ──→ 原 finish ──→ 兼容原因，不发 Permit
+                              ┆               ┆
+                  同批 worker 各写自己的格     ┆ 仅在原决定已完成后读
+                   ├─ 调用点 + 调用方终结 ────┤
+                   └─ 叶的实际终结 ──────────┴→ 一致 / 未证（当批销毁）
+```
+
+**两条不可突破的约束。** [兼容收口](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/text_schedule.zig#L530-L554)要求 `exit_plans` 为空，即使调度完整也只能绑定诊断；[严格请求](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/text_schedule.zig#L265-L284)遇兼容必须报 `MissingStrictTextPermit`，不重试。[严格收口](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/text_schedule.zig#L625-L641)只接受本批所有动作及依赖已经核准的计划。候选既不是 `ExitPlan`、`CallProof` 或 `Authority`，也没有转换成这些类型的操作；不写入 `VerifyOk`、`Admission`、接收者表、缓存或发射输入。无论候选是否一致，原检查错误、默认结果和严格缺证均不变。
+
+|同批时间点|最小观察内容与停止线|
+|---|---|
+|[选路、预检和调度](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/free_annotated_slice.zig#L763-L796)|不改选路，不在预检写样本。只在测试请求下为**这一次**正式正文验证预留两个按声明分开的单写格。以活批次、本次原输入片段、声明序号和声明内指令偏移定位，不用线程号、完成次序或文本名字。新批从空开始，常规构建无观察存储。|
+|[形参初始化](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/text_effects.zig#L4411-L4434)与[真实调用点](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/verify_body_arms_call_return.zig#L141-L170)|两端分别核对其当前声明、原形参、槽、符号、精确类型和未重绑事实。在已解析的 `arg_idx` 处保存调用方原输入对应的当前槽与目标声明该位置形参的对应关系，逐位置恰一次；不可把形参序号当实参槽号，也不能仅核选中的一位。只在本次调用检查及真实增量都通过后确认该记录。|
+|[正文提交](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/verify_body.zig#L937-L960)与[叶的原值投影](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/text_effects.zig#L939-L1015)|叶必须用自身本轮真实终结，若为副本还须有同一源和该次已提交复制。调用方须有未占用新槽变为有效结果、同槽在唯一返回时被消费的两条实证，符号与精确类型匹配。叶选中第 k 个形参，只能关联**该调用**第 k 个实参的原始来源。任何一端无记录都不推断另一端。|
+|[合批与签名转移](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/free_annotated_slice.zig#L798-L824)|原决定成功后才核对两格，按现有[作用域比对](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/text_effects.zig#L2814-L2839)要求核实批次、转移后的真实签名、源片段和终止位置，再把实际增量与合批注解对照。不得保留已释放的解析对象、旧签名头或 worker 局部指针。注解只能核对，不能反造映射。|
+
+**为什么先停在设计。** 当前[入口冻结](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/text_forward.zig#L114-L148)依赖已选计划，[调用边界](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/text_forward.zig#L176-L186)不会自动保留跨调用的来源；[叶观察点](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/free_annotated_slice.zig#L890-L904)只读严格结果。现有 DAG 的[排序](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/text_effects.zig#L2348-L2386)可提供先决顺序，[解析](https://github.com/layola13/sci/blob/f1c876f97ed062164dd813690d47bbeb060e6e7f/src/verifier/text_effects.zig#L2429-L2469)却要求已绑定的真实收据，并非通用观察器。后续只考虑复用正式 worker 的同一次已核动作和终结，必要时抽出不带签发能力的共有比对；不把候选插入正式 DAG，不放松原检查。不另扫调用语法、不再跑一次叶、不另建图或第二套终结规则。若不能在保持原判定的前提下取得这些事实，结果就停在**未证**。
+
+**可证伪条件（待验，不是测试结果）。** 同一合法输入调换声明顺序或使用 j1/j2，按各自当批声明归一后应指向相同业务输入；不跨批拼接。纯状态中任一端缺失、重复、过期、位置互换、类型或符号不符、目标重绑、终结或增量不符，都只能得到未证。即使两格一致，若严格请求变成成功、兼容原因消失、默认产物改变，或证据可跨批读取，也应判方案不合格。本节只做源码核对，不新增支持，不声称编译、运行或平台验收通过。
+
 ## 8. 处置证明在哪里结束？
 
 只读核对 [2388244a](https://github.com/layola13/sci/commit/2388244ab8a6c4d840edb34ca02b3db01f98f46c)（树 `a383bb3800916fa8f7ef007bbf220ecb4591a26e`）的既有严格域。**SA 能核对一条路径该由谁结清；本机编译器领取的注解不是一张已经执行的释放清单。** 下文的“释放”仅指已证的语义动作。
