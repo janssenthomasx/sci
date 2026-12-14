@@ -5,16 +5,20 @@
     # Optionally add --baseline /path/to/prior/sa (same toolchain and flags),
     # or --check-only to exercise check without an LLVM backend.
     # Add --stage2 for the signed-body matrix with matched --jobs 1 and 2.
+    # Or --normal-exit for a single static observation (Zig 0.17 / GNU
+    # readelf, x86-64 Linux, host LLVM 14, no linking or target execution).
 
 Run from a writable work disk with the usual host linker and SA stdlib.
-Each case has its own project and flatten cache. Only the supplied compilers
-are invoked; objects, libraries and executables are compared, never run.
+Each case has its own project and flatten cache. The optional observation
+also reads the compiler's output with Zig Clang and readelf. Generated
+objects, libraries and executables are never run.
 """
 
 import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -277,6 +281,105 @@ def acceptance(root, args, modes):
     return pairs * 2
 
 
+def observe_exit_ir(ir):
+    """One known -g shape only; other renderings are unverified, not bugs."""
+    def only(pattern, data):
+        hits = re.findall(pattern, data, flags=re.M)
+        require(len(hits) == 1, f"unverified exit shape: {pattern}")
+        return hits[0]
+
+    value = r"(%[\w.$-]+)"
+    arg, scope, body = only(r"^define i64 @route_by_basic\(i64 " + value +
+                            r"\) !dbg !(\d+) \{\n([\s\S]*?)^\}", ir)
+    entry = body.split("\n\n", 1)[0]
+
+    def slot(name):
+        tag = only(r'^!(\d+) = !DILocalVariable\(name: "' + name +
+                   r'",[^\n]*scope: !' + scope + ",", ir)
+        return re.escape(only(r"#dbg_declare\(ptr " + value + ", !" + tag + ",", entry))
+
+    weight, owner, view = (slot(v) for v in ("weight", "parcel", "ticket"))
+    require(len({weight, owner, view}) == 3, "expected three distinct local slots")
+    # Match actual values and the non-null edge, not source line numbers.
+    entry = re.sub(r", !dbg !\d+|, align 8", "", entry)
+    root, _, ready = only(
+        r"^  store i64 " + re.escape(arg) + r", ptr " + weight + r"\n"
+        r"  " + value + r" = call ptr @malloc\(i64 8\)\n"
+        r"  " + value + r" = icmp eq ptr \1, null\n"
+        r"  br i1 \2, label %[\w.$-]+, label %([\w.$-]+)$", entry)
+    require(entry.count(" call ") == 1, "unexpected entry calls")
+    block = only("^" + re.escape(ready) + r":[^\n]*\n((?:  [^\n]+\n)+)", body)
+    block = re.sub(r", !dbg !\d+|, align 8", "", block)
+    # Keep the owner store, view copy and later owner reload separate.
+    # This is the entire normal block: no unexamined call or hidden store.
+    pattern = (
+        r"  " + value + r" = ptrtoint ptr " + re.escape(root) + r" to i64\n"
+        r"  store i64 \1, ptr " + owner + r"\n"
+        r"  " + value + r" = load i64, ptr " + owner + r"\n"
+        r"  " + value + r" = inttoptr i64 \2 to ptr\n"
+        r"  " + value + r" = ptrtoint ptr \3 to i64\n"
+        r"  store i64 \4, ptr " + view + r"\n"
+        r"  " + value + r" = load i64, ptr " + owner + r"\n"
+        r"  " + value + r" = inttoptr i64 \5 to ptr\n"
+        r"  call void @free\(ptr \6\)\n"
+        r"  " + value + r" = load i64, ptr " + weight + r"\n"
+        r"  ret i64 \7\n")
+    require(re.fullmatch(pattern, block), "unverified owner/view/return value chain")
+
+
+def observe_exit_object(elf):
+    """Independent cross-check: only .text relocations inside this symbol."""
+    text = re.findall(r"^\s*\[\s*(\d+)\] \.text\s+PROGBITS", elf, re.M)
+    symbols = re.findall(r"^\s*\d+:\s+(\w+)\s+(\d+) FUNC\s+GLOBAL\s+DEFAULT\s+(\d+) route_by_basic$", elf, re.M)
+    require(len(symbols) == 1 and text == [symbols[0][2]], "expected one route_by_basic in .text")
+    start, size, _ = symbols[0]
+    begin = int(start, 16)
+    tables = re.findall(r"^Relocation section '\.rela\.text'[^\n]*\n([^\n]+(?:\n[^\n]+)*)", elf, re.M)
+    require(len(tables) == 1, "unverified .rela.text")
+    entries = re.findall(r"^([0-9a-fA-F]+)\s+\w+\s+R_X86_64_\w+\s+\w+\s+(malloc|free)\b", tables[0], re.M)
+    calls = sorted((int(offset, 16), name) for offset, name in entries if begin <= int(offset, 16) < begin + int(size))
+    require([name for _, name in calls] == ["malloc", "free"], "unverified allocator relocations")
+
+
+def normal_exit(root, args):
+    """Compare one source contract with static evidence; never run the target."""
+    reference = None
+    for n, compiler in enumerate([args.sa] + ([args.baseline] if args.baseline else [])):
+        for jobs in (1, 2):
+            folder = root / "observe"
+            folder.mkdir()
+            for name in ("out", "scratch"):
+                (folder / name).mkdir()
+            (folder / "orders.sa").write_text(STAGE2["direct"], encoding="utf-8")
+            env = dict(os.environ, LC_ALL="C", TMPDIR=str(folder / "scratch"),
+                       SA_STD_FLATTEN_CACHE_DIR=str(folder / "flat"))
+
+            def run(*cmd):
+                p = subprocess.run(cmd, cwd=folder, env=env, capture_output=True, text=True, timeout=180)
+                require(p.returncode == 0, f"unverified: {cmd[0]}: {p.stderr[:400]}")
+                return p.stdout
+
+            flags = ["orders.sa", "--json", "--jobs", str(jobs), "--strict-text"]
+            report = json.loads(run(compiler, "check", *flags))
+            require(report["status"] == "ok" and report["strict_text"] is True, "no strict check")
+            run(compiler, "build-obj", *flags, "-g", "-o", "out/orders.o")
+            files = outputs(folder / "out")
+            require(sorted(files) == ["orders.o", "orders.o.sa.bc"], "expected object and bitcode")
+            # Zig's Clang normalizes the bitcode rendering, including the
+            # target triple. Inspect the original object independently.
+            run("zig", "cc", "-S", "-emit-llvm", "-Xclang", "-disable-llvm-passes",
+                "out/orders.o.sa.bc", "-o", "observe.ll")
+            observe_exit_ir((folder / "observe.ll").read_text(encoding="utf-8"))
+            observe_exit_object(run("readelf", "-WSrs", "out/orders.o"))
+            require(files == outputs(folder / "out"), "inspection changed compiler outputs")
+            if reference is None:
+                reference = files
+            require(files == reference, "object or bitcode differs from first run")
+            folder.rename(root / f"observe-{n}-{jobs}")
+            print(f"ok normal exit compiler={n} jobs={jobs}: owner reload, one free, scalar return")
+    print("matched native artifacts; static observation only; no generated target executed")
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     cli.add_argument("--sa", required=True, type=Path, help="trusted sa compiler path")
@@ -285,6 +388,8 @@ def main():
     cli.add_argument("--check-only", action="store_true")
     cli.add_argument("--stage2", action="store_true",
                      help="also compare signed modules at identical optimization across jobs=1/2")
+    cli.add_argument("--normal-exit", action="store_true",
+                     help="only inspect a known debug object and bitcode (Linux x86-64, Zig 0.17, GNU readelf)")
     args = cli.parse_args()
     args.sa = args.sa.resolve(strict=True)
     if args.baseline:
@@ -294,6 +399,10 @@ def main():
         modes += [(verb, False) for verb in PRODUCTS]
         modes += [("build-obj", True), ("build-exe", True)]
     with tempfile.TemporaryDirectory(dir=args.work_dir.resolve(), prefix="strict-text-") as temp:
+        if args.normal_exit:
+            if args.check_only or args.stage2:
+                cli.error("--normal-exit is separate from --check-only and --stage2")
+            return normal_exit(Path(temp), args)
         for verb, incremental in modes:
             for jobs in (1, 2):
                 for case in BODIES:
