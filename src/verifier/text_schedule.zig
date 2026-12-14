@@ -281,6 +281,7 @@ pub const Selection = union(enum) {
         plans: []const effects.ExitPlan,
         calls: effects.ExitPlan.CallProof.Plan,
         dispositions: []effects.ExitPlan.DirectDisposition,
+        values: []effects.ExitPlan.ValueDelta,
         traces: []effects.ExitPlan.SharedTrace,
         loops: []effects.ExitPlan.LoopTrace,
         temporary: []effects.ExitPlan.LoopTrace.Temporary,
@@ -290,6 +291,7 @@ pub const Selection = union(enum) {
         if (self == .strict) {
             allocator.free(self.strict.calls.slots);
             allocator.free(self.strict.dispositions);
+            allocator.free(self.strict.values);
             allocator.free(self.strict.traces);
             allocator.free(self.strict.temporary);
             allocator.free(self.strict.loops);
@@ -322,6 +324,7 @@ pub const Selection = union(enum) {
         var pairs: usize = 0;
         var receipts: usize = 0;
         var changes: usize = 0;
+        var value_count: usize = 0;
         var joins: usize = 0;
         defer if (!moved) allocator.free(plans);
         for (decls, starts, 0..) |*decl, start, i| {
@@ -347,7 +350,10 @@ pub const Selection = union(enum) {
                 pairs += shape.temporary_pairs;
             }
             receipts += goal.receiptCount();
-            if (goal.direct) |direct| changes += direct.count;
+            if (goal.direct) |direct| {
+                changes += direct.count;
+                if (direct.values) |values| value_count += values.count;
+            }
             if (goal.joinedExit()) joins += 1;
         }
         if (receipts != 0) if (effects.ExitPlan.linkCallsOrGap(plans)) |i| {
@@ -357,6 +363,10 @@ pub const Selection = union(enum) {
         const dispositions = try allocator.alloc(effects.ExitPlan.DirectDisposition, changes);
         errdefer allocator.free(dispositions);
         @memset(dispositions, .{});
+        const value_edits = try allocator.alloc(effects.ExitPlan.ValueDelta, value_count);
+        errdefer allocator.free(value_edits);
+        @memset(value_edits, .{});
+        var remaining_values = value_edits;
         const traces = try allocator.alloc(effects.ExitPlan.SharedTrace, joins);
         errdefer allocator.free(traces);
         @memset(traces, .{});
@@ -373,6 +383,10 @@ pub const Selection = union(enum) {
         for (plans) |*plan| if (plan.direct) |*direct| {
             direct.slots = rest[0..direct.count];
             rest = rest[direct.count..];
+            if (direct.values) |*values| {
+                values.slots = remaining_values[0..values.count];
+                remaining_values = remaining_values[values.count..];
+            }
             if (plan.joinedExit()) {
                 plan.shared_trace = &traces[next_trace];
                 next_trace += 1;
@@ -394,6 +408,7 @@ pub const Selection = union(enum) {
             .plans = plans,
             .calls = calls,
             .dispositions = dispositions,
+            .values = value_edits,
             .traces = traces,
             .loops = loops,
             .temporary = temporary,
@@ -457,6 +472,8 @@ pub const Selection = union(enum) {
                     if (start >= end or end > plan.input.len or (i == 0 and start != 0)) return error.WrongTextDeclaration;
                     const direct = plan.plans[i].direct;
                     var pending: []const effects.ExitPlan.DirectDisposition = if (direct) |d| d.slots else &.{};
+                    const values = if (direct) |d| d.values else null;
+                    var edits: []const effects.ExitPlan.ValueDelta = if (values) |v| v.slots else &.{};
                     var trial_cursor: usize = 0;
                     var joined = effects.ExitPlan.DirectDisposition.Joined.init(plan.issuer.sigs.allocator);
                     defer joined.deinit();
@@ -473,6 +490,12 @@ pub const Selection = union(enum) {
                             }
                         }
                         if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
+                        if (values != null) {
+                            if (j == 0) {
+                                if (annotation.delta.changes.len != 0) return error.WrongTextValueDelta;
+                            } else try effects.ExitPlan.ValueDelta.consume(&edits, &pending, item, annotation, &joined);
+                            continue;
+                        }
                         if (j != 0 and !plan.plans[i].stableDispositionSite(item)) {
                             try plan.plans[i].consumeLoop(j, annotation, &trial_cursor, &joined);
                             continue;
@@ -494,6 +517,7 @@ pub const Selection = union(enum) {
                         }
                     }
                     if (pending.len != 0 or joined.count() != 0) return error.WrongTextDisposition;
+                    if (edits.len != 0) return error.WrongTextValueDelta;
                     try plan.plans[i].requireSharedTrace();
                     try plan.plans[i].requireLoopTrace();
                 }

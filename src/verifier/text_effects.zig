@@ -1125,7 +1125,13 @@ pub const ExitPlan = struct {
     // Direct actions (including the distinct acquisitions on two arms). The
     // size reserves space, not evidence. Each worker fills only its own
     // declaration's segment and, where needed, its successor snapshots.
-    direct: ?struct { count: usize, slots: []DirectDisposition = &.{} } = null,
+    direct: ?struct {
+        count: usize,
+        slots: []DirectDisposition = &.{},
+        // Only directRequirement owns a straight-line value partition.
+        // Other plans retain their existing edge and call projections.
+        values: ?struct { count: usize, slots: []ValueDelta = &.{} } = null,
+    } = null,
     shared_trace: ?*SharedTrace = null,
     fork: ?Fork = null,
     loop: ?Linear = null,
@@ -1137,6 +1143,49 @@ pub const ExitPlan = struct {
     send: ?Link = null,
     following: ?Link = null,
     receive: ?Link = null,
+
+    /// The complement of the direct ownership receipts, not a new type
+    /// rule. Both ScalarAccess.confirm and ScalarResult.confirm authorize
+    /// exactly zero or one edit. Copy it before worker storage is released.
+    /// No edit (e.g. a store) is a real observation, distinct from no row.
+    pub const ValueDelta = struct {
+        source: ?*const isa.Instruction = null,
+        edit: ?regs.RegStateChange = null,
+
+        fn record(self: *ValueDelta, raw: *const isa.Instruction, changes: []const regs.RegStateChange) !void {
+            if (self.source != null or changes.len > 1) return error.WrongTextValueDelta;
+            self.* = .{ .source = raw, .edit = if (changes.len == 1) changes[0] else null };
+        }
+
+        // Each site must own exactly ONE worker receipt. In particular
+        // an assignment's spelling or a fresh-looking mask is not enough
+        // to decide whether its caller copied a value or moved a duty.
+        pub fn consume(values: *[]const ValueDelta, duties: *[]const DirectDisposition, raw: *const isa.Instruction, actual: *const regs.AnnotatedInstruction, joined: *DirectDisposition.Joined) !void {
+            const value = values.len != 0 and values.*[0].source == raw;
+            const duty = duties.len != 0 and duties.*[0].source == raw;
+            if (!value and !duty) return error.MissingTextValueDelta;
+            if (value and duty) return error.WrongTextValueDelta;
+            if (duty) {
+                if (!DirectDisposition.unconditional(raw.kind) and raw.kind != .assign) return error.WrongTextDisposition;
+                return DirectDisposition.consume(duties, raw, actual, joined);
+            }
+            if (actual.base.kind != raw.kind or DirectDisposition.unconditional(raw.kind))
+                return error.WrongTextValueDelta;
+            const changes = actual.delta.changes;
+            if (raw.kind == .assign) {
+                // Preserve the disjointness check as well as the exact
+                // worker delta: a live owner or view is not a scalar.
+                const from = actual.base.operands[1];
+                const to = actual.base.operands[0];
+                if (from != .reg or to != .reg or joined.contains(from.reg) or joined.contains(to.reg) or
+                    !onlyChange(changes, to.reg, 0, maskOf(.active))) return error.WrongTextValueDelta;
+            }
+            if (values.*[0].edit) |expected| {
+                if (changes.len != 1 or !std.meta.eql(expected, changes[0])) return error.WrongTextValueDelta;
+            } else if (changes.len != 0) return error.WrongTextValueDelta;
+            values.* = values.*[1..];
+        }
+    };
 
     /// A value copy of one confirmed sparse change set. A view may also
     /// unlock its owner; that edit is not another disposition. Neither
@@ -1282,19 +1331,9 @@ pub const ExitPlan = struct {
         pub fn consume(rest: *[]const DirectDisposition, raw: *const isa.Instruction, actual: *const regs.AnnotatedInstruction, joined: *Joined) !void {
             if (!unconditional(raw.kind)) {
                 if (raw.kind != .assign) return;
-                // Numeric copies already have their own typed proof. At an
-                // owner source a receipt is mandatory, not inferred from
-                // the slot. A supplied receipt must also match that owner.
-                const from = actual.base.operands[1];
-                if (from != .reg) return error.WrongTextDisposition;
-                if (!joined.contains(from.reg) and (rest.len == 0 or rest.*[0].source != raw)) {
-                    // Only the already checked fresh-value edit can be
-                    // outside this chain, never a second retirement.
-                    const to = actual.base.operands[0];
-                    if (to != .reg or !onlyChange(actual.delta.changes, to.reg, 0, maskOf(.active)))
-                        return error.MissingTextDisposition;
-                    return;
-                }
+                // Numeric copies have already consumed their own typed
+                // receipt. An assignment here must be an actual move.
+                if (actual.base.operands[1] != .reg) return error.WrongTextDisposition;
             }
             const saved = try matchDelta(rest.*, raw, actual);
             try saved.role.pair(joined);
@@ -3355,6 +3394,7 @@ pub const ExitCoverage = struct {
     plan: *const ExitPlan,
     cursor: usize = 0,
     recorded: usize = 0,
+    values_recorded: usize = 0,
     basis: ?Origin = null,
     hypothesis: ?ledger.Trial = null,
     incoming: [2]?Drop = .{ null, null },
@@ -3519,10 +3559,31 @@ pub const ExitCoverage = struct {
         return .{ .issuer = vb.metadata, .decl = actual, .input = rest[0..self.plan.scope.input.len] };
     }
 
-    // LocalPlan.commit has already checked the exact typed delta. At
-    // this call edge additionally bind the root and the read contract's
-    // plain active mask, then retain the actual changes for the join.
-    pub fn committedEndpoint(self: *const ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan, before: []const u16, changes: []const regs.RegStateChange) !void {
+    // LocalPlan.commit has already checked the exact typed delta. For a
+    // direct body its ownership receipt is already appended, or the value
+    // edit is recorded here. Do not re-evaluate expressions at the join.
+    pub fn committedEndpoint(self: *ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan, before: []const u16, changes: []const regs.RegStateChange) !void {
+        if (self.plan.direct) |direct| if (direct.values) |values| {
+            const scope = self.current(vb) orelse return error.WrongTextDeclaration;
+            if (!std.meta.eql(scope, self.plan.scope)) return error.WrongTextDeclaration;
+            switch (action) {
+                .scalar_access, .scalar_result => {
+                    if (self.values_recorded >= values.slots.len) return error.WrongTextValueDelta;
+                    try values.slots[self.values_recorded].record(raw, changes);
+                    self.values_recorded += 1;
+                },
+                .action => {
+                    if (self.recorded == 0 or self.recorded > direct.slots.len or
+                        direct.slots[self.recorded - 1].source != raw) return error.MissingTextDisposition;
+                },
+                else => return error.MissingTextValueDelta,
+            }
+            // Both cursors refer to this one declaration. The first body
+            // instruction follows its declaration at scope.input[0].
+            const at = self.recorded + self.values_recorded;
+            if (at >= scope.input.len or raw != &scope.input[at]) return error.WrongTextValueDelta;
+            return;
+        };
         if (self.plan.loop_trace) |trace| {
             if (vb.local_owners.hypothesis() != null and action == .action) {
                 const scope = self.current(vb) orelse return error.WrongTextDeclaration;
@@ -4079,6 +4140,10 @@ pub const ExitCoverage = struct {
     pub fn seal(self: *const ExitCoverage) ?ExitPlan.Scope {
         if (self.plan.direct) |direct| {
             if (self.recorded != direct.count or direct.slots.len != direct.count) return null;
+            if (direct.values) |values| {
+                if (values.slots.len != values.count or self.values_recorded != values.count or
+                    self.recorded + self.values_recorded + 1 != self.plan.scope.input.len) return null;
+            }
         }
         if (self.invalid or self.ended != null or self.pending != null or self.plan.obligation(self.cursor) != null or
             self.receipts[0] == null) return null;
@@ -4193,7 +4258,7 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
         if ((defs.get(result) orelse return need(.result_binding, body.len)) != .integer) return need(.result_binding, body.len);
         if (!calculated) plan.named_result = result;
     }
-    plan.direct = .{ .count = dispositions };
+    plan.direct = .{ .count = dispositions, .values = .{ .count = body.len - dispositions } };
     return null;
 }
 
@@ -5364,6 +5429,57 @@ test "text dispatch: strict owner delta requires the exact operation and both ma
         try expect(confirmed == .release and confirmed.release.root == token and confirmed.release.generation == receipt.release.ref.generation);
         try expect(state.resourcesReleased(0, 1));
     }
+}
+
+test "text dispatch: straight scalar and owner receipts partition every committed site" {
+    const V = ExitPlan.ValueDelta;
+    const D = ExitPlan.DirectDisposition;
+    const expectError = testing.expectError;
+    // Abstract instruction positions and mask edits only. A zero edit
+    // is a positive receipt, and cannot stand for a different zero edit.
+    const sites = [_]isa.Instruction{
+        isa.makeInstruction(.store, 1, 1, null, ""),
+        isa.makeInstruction(.store, 1, 1, null, ""),
+        isa.makeInstruction(.load, 2, 1, null, ""),
+        isa.makeInstruction(.return_, 3, 1, null, ""),
+    };
+    const active = maskOf(.active);
+    var edits = [_]regs.RegStateChange{
+        .{ .reg = 4, .before = 0, .after = active },
+        .{ .reg = 4, .before = active, .after = maskOf(.consumed) },
+    };
+    var bank: [3]V = @splat(.{});
+    var joined = D.Joined.init(testing.allocator);
+    defer joined.deinit();
+    var duties: []const D = &.{};
+    var rest: []const V = &bank;
+    var actual = regs.AnnotatedInstruction{ .base = sites[0], .delta = regs.emptyRegStateDelta(), .gas_step_cost = 1 };
+    try expectError(error.MissingTextValueDelta, V.consume(&rest, &duties, &sites[0], &actual, &joined));
+    try bank[0].record(&sites[0], &.{});
+    try expectError(error.WrongTextValueDelta, bank[0].record(&sites[1], &.{}));
+    try expectError(error.WrongTextValueDelta, bank[1].record(&sites[2], &edits));
+    try bank[1].record(&sites[2], edits[0..1]);
+    try bank[2].record(&sites[3], edits[1..]);
+    try expectError(error.MissingTextValueDelta, V.consume(&rest, &duties, &sites[1], &actual, &joined));
+    const duplicate = [_]D{.{ .source = &sites[0] }};
+    var overlap: []const D = &duplicate;
+    try expectError(error.WrongTextValueDelta, V.consume(&rest, &overlap, &sites[0], &actual, &joined));
+    actual.delta.changes = edits[0..1];
+    try expectError(error.WrongTextValueDelta, V.consume(&rest, &duties, &sites[0], &actual, &joined));
+    actual.delta = regs.emptyRegStateDelta();
+    try V.consume(&rest, &duties, &sites[0], &actual, &joined);
+    for (sites[2..], 0..) |*position, i| {
+        actual.base = position.*;
+        actual.delta = regs.emptyRegStateDelta();
+        try expectError(error.WrongTextValueDelta, V.consume(&rest, &duties, position, &actual, &joined));
+        actual.delta.changes = edits[i..][0..1];
+        edits[i].reg += 1;
+        try expectError(error.WrongTextValueDelta, V.consume(&rest, &duties, position, &actual, &joined));
+        edits[i].reg -= 1;
+        try V.consume(&rest, &duties, position, &actual, &joined);
+        try expectError(error.MissingTextValueDelta, V.consume(&rest, &duties, position, &actual, &joined));
+    }
+    try testing.expect(rest.len == 0 and joined.count() == 0);
 }
 
 test "text dispatch: direct dispositions match each merged sparse edit at exactly one source site" {
