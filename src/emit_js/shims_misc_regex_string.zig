@@ -396,13 +396,8 @@ pub fn emitShim(writer: anytype, name: []const u8) !bool {
             \\  if (ndl.length === 0) return Math.min(start, hay.length);
             \\  if (ndl.length > hay.length || start > hay.length - ndl.length) return -1;
             \\  if (ndl.length === 1) { for (let i = start; i < hay.length; i++) if (hay[i] === ndl[0]) return i; return -1; }
-            \\  const slots = sa_string_index_of._slots || (sa_string_index_of._slots = []); let slot = slots.find((s) => s.ndl.length === ndl.length && s.ndl.every((b, j) => b === ndl[j]));
-            \\  if (!slot) { const skip = new Array(256).fill(ndl.length); for (let j = 0; j < ndl.length - 1; j++) skip[ndl[j]] = ndl.length - 1 - j; slot = { ndl: Array.from(ndl), skip }; slots.unshift(slot); if (slots.length > 2) slots.pop(); } else if (slots[0] !== slot) { slots.splice(slots.indexOf(slot), 1); slots.unshift(slot); } const skip = slot.skip;
-            \\  outer: for (let i = start; i + ndl.length <= hay.length; i += skip[hay[i + ndl.length - 1]]) {
-            \\    for (let j = 0; j < ndl.length; j++) if (hay[i + j] !== ndl[j]) continue outer;
-            \\    return i;
-            \\  }
-            \\  return -1;
+            \\  let search = start + ndl.length - 1; let candidates = 0;
+            \\  outer: while (true) { const hit = hay.indexOf(ndl[ndl.length - 1], search); if (hit < 0) return -1; const i = hit - (ndl.length - 1); search = hit + 1; candidates++; if (candidates === 32 && hit - start < 1024) { const skip = new Array(256).fill(ndl.length); for (let j = 0; j < ndl.length - 1; j++) skip[ndl[j]] = ndl.length - 1 - j; outer2: for (let k = i; k + ndl.length <= hay.length; k += skip[hay[k + ndl.length - 1]]) { for (let j = 0; j < ndl.length; j++) if (hay[k + j] !== ndl[j]) continue outer2; return k; } return -1; } if (hay[i] !== ndl[0]) continue; for (let j = 0; j < ndl.length; j++) if (hay[i + j] !== ndl[j]) continue outer; return i; }
             \\}
             \\
         );
@@ -417,13 +412,9 @@ pub fn emitShim(writer: anytype, name: []const u8) !bool {
             \\  if (ndl.length === 0) return Math.min(start, hay.length);
             \\  if (ndl.length > hay.length || start > hay.length - ndl.length) return -1;
             \\  if (ndl.length === 1) { for (let i = start; i < hay.length; i++) if (fold(hay[i]) === fold(ndl[0])) return i; return -1; }
-            \\  const slots = sa_string_index_of_fold._slots || (sa_string_index_of_fold._slots = []); let slot = slots.find((s) => s.ndl.length === ndl.length && s.ndl.every((b, j) => b === ndl[j]));
-            \\  if (!slot) { const skip = new Array(256).fill(ndl.length); for (let j = 0; j < ndl.length - 1; j++) skip[fold(ndl[j])] = ndl.length - 1 - j; slot = { ndl: Array.from(ndl), skip }; slots.unshift(slot); if (slots.length > 2) slots.pop(); } else if (slots[0] !== slot) { slots.splice(slots.indexOf(slot), 1); slots.unshift(slot); } const skip = slot.skip;
-            \\  outer: for (let i = start; i + ndl.length <= hay.length; i += skip[fold(hay[i + ndl.length - 1])]) {
-            \\    for (let j = 0; j < ndl.length; j++) if (fold(hay[i + j]) !== fold(ndl[j])) continue outer;
-            \\    return i;
-            \\  }
-            \\  return -1;
+            \\  const last = fold(ndl[ndl.length - 1]); const alt = (last >= 97 && last <= 122) ? last - 32 : last;
+            \\  let search = start + ndl.length - 1; let candidates = 0;
+            \\  outer: while (true) { const hitLast = hay.indexOf(last, search); let hit; if (alt === last) { if (hitLast < 0) return -1; hit = hitLast; } else if (hitLast >= 0) { const off = hay.subarray(search, hitLast).indexOf(alt); hit = off >= 0 ? search + off : hitLast; } else { hit = hay.indexOf(alt, search); if (hit < 0) return -1; } const i = hit - (ndl.length - 1); search = hit + 1; candidates++; if (candidates === 32 && hit - start < 1024) { const skip = new Array(256).fill(ndl.length); for (let j = 0; j < ndl.length - 1; j++) skip[fold(ndl[j])] = ndl.length - 1 - j; outer2: for (let k = i; k + ndl.length <= hay.length; k += skip[fold(hay[k + ndl.length - 1])]) { for (let j = 0; j < ndl.length; j++) if (fold(hay[k + j]) !== fold(ndl[j])) continue outer2; return k; } return -1; } if (fold(hay[i]) !== fold(ndl[0])) continue; for (let j = 0; j < ndl.length; j++) if (fold(hay[i + j]) !== fold(ndl[j])) continue outer; return i; }
             \\}
             \\
 

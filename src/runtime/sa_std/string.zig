@@ -52,8 +52,9 @@ threadlocal var last_skip_caches: SkipCaches = .{};
 // takes the fast implementation (Horspool + skip cache / len-1
 // scalar-pos) and measure cache hit rate. Threadlocal, one
 // increment per call on the counted paths.
-// kinds: 0 index_of calls, 1 skip-cache hits, 2 skip-cache
-// misses (table rebuilds), 3 len-1 calls, 4 fold calls,
+// kinds: 0 index_of calls, 1 fast-path (memchr candidate /
+// skip-cache hit) calls, 2 skip-cache misses (last_index_of
+// table rebuilds), 3 len-1 calls, 4 fold calls,
 // 5 last_index_of calls.
 threadlocal var index_stats: [6]u64 = .{ 0, 0, 0, 0, 0, 0 };
 
@@ -99,6 +100,8 @@ fn skipCacheStore(cache: *SkipCache, ndl: []const u8) void {
     cache.len = ndl.len;
 }
 
+
+
 fn horspoolIndex(hay: []const u8, ndl: []const u8, start: usize, skip: anytype) i32 {
     var i: usize = start;
     const last = hay.len - ndl.len;
@@ -124,6 +127,123 @@ fn horspoolIndexFold(hay: []const u8, ndl: []const u8, start: usize, skip: anyty
         i += skip[foldAscii(hay[i + ndl.len - 1])];
     }
     return -1;
+}
+
+// Dense-candidate fallback (53794): when the needle's last byte
+// is common in the hay (e.g. 'r' in source text), restarting the
+// vector search per candidate costs more than Horspool's scalar
+// skip. 32 candidates inside the first 1024 bytes from the scan
+// start switches the remainder of the call to Horspool with the
+// cached skip table. Sparse candidates (the dense-hit grep
+// shape: one candidate per 160B line) never trigger it.
+fn horspoolFallback(hay: []const u8, ndl: []const u8, start: usize) i32 {
+    if (ndl.len <= 255) {
+        if (skipCacheLookup(&index_skip_caches, ndl)) |cache| {
+            return horspoolIndex(hay, ndl, start, &cache.skip);
+        }
+        const cache = skipCacheVictim(&index_skip_caches);
+        cache.skip = @splat(@as(u8, @intCast(ndl.len)));
+        for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
+            cache.skip[byte] = @as(u8, @intCast(ndl.len - 1 - j));
+        }
+        skipCacheStore(cache, ndl);
+        return horspoolIndex(hay, ndl, start, &cache.skip);
+    }
+    var skip: [256]usize = @splat(ndl.len);
+    for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
+        skip[byte] = ndl.len - 1 - j;
+    }
+    return horspoolIndex(hay, ndl, start, skip);
+}
+
+fn horspoolFallbackFold(hay: []const u8, ndl: []const u8, start: usize) i32 {
+    if (ndl.len <= 255) {
+        if (skipCacheLookup(&fold_skip_caches, ndl)) |cache| {
+            return horspoolIndexFold(hay, ndl, start, &cache.skip);
+        }
+        const cache = skipCacheVictim(&fold_skip_caches);
+        cache.skip = @splat(@as(u8, @intCast(ndl.len)));
+        for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
+            cache.skip[foldAscii(byte)] = @as(u8, @intCast(ndl.len - 1 - j));
+        }
+        skipCacheStore(cache, ndl);
+        return horspoolIndexFold(hay, ndl, start, &cache.skip);
+    }
+    var skip: [256]usize = @splat(ndl.len);
+    for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
+        skip[foldAscii(byte)] = ndl.len - 1 - j;
+    }
+    return horspoolIndexFold(hay, ndl, start, skip);
+}
+
+// Memchr candidate location (Muse 53794): Horspool's scalar skip
+// loop ran ~1.3GB/s on the sagrep high corpus (needle Index loop
+// 76ms/100MB, 121ns/hit at 160B stride: ~16 candidate positions
+// per hit, each paying a full-needle eql). Vectorised search for
+// the needle's last byte (std.mem.indexOfScalarPos) finds the
+// candidate positions instead; first-byte check rejects most
+// false candidates before the eql. A common last byte degrades
+// to per-candidate verification, and the periodic-adversarial
+// O(n*m) shape is unchanged from Horspool.
+fn memchrIndex(hay: []const u8, ndl: []const u8, start: usize) i32 {
+    const last_byte = ndl[ndl.len - 1];
+    var search: usize = start + ndl.len - 1;
+    var candidates: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, hay, search, last_byte)) |hit| {
+        const i = hit - (ndl.len - 1);
+        candidates += 1;
+        if (candidates == 32 and hit - start < 1024) {
+            return horspoolFallback(hay, ndl, i);
+        }
+        if (hay[i] == ndl[0] and std.mem.eql(u8, hay[i..][0..ndl.len], ndl)) {
+            return @as(i32, @intCast(i));
+        }
+        search = hit + 1;
+    }
+    return -1;
+}
+
+fn memchrIndexFold(hay: []const u8, ndl: []const u8, start: usize) i32 {
+    const last_byte = foldAscii(ndl[ndl.len - 1]);
+    const alt_byte: u8 = if (last_byte >= 'a' and last_byte <= 'z') last_byte - ('a' - 'A') else last_byte;
+    var search: usize = start + ndl.len - 1;
+    var candidates: usize = 0;
+    while (true) {
+        // Find the last-byte candidate first, then look for an
+        // alt-case candidate only inside the window before it:
+        // scanning for an absent alt byte to the end of the hay
+        // on every call is O(n) per hit (measured quadratic on
+        // the high corpus, 74ms vs 10ms at 1MB).
+        const hit_last = std.mem.indexOfScalarPos(u8, hay, search, last_byte);
+        var hit: usize = undefined;
+        if (alt_byte == last_byte) {
+            hit = hit_last orelse return -1;
+        } else if (hit_last) |hl| {
+            if (std.mem.indexOfScalar(u8, hay[search..hl], alt_byte)) |off| {
+                hit = search + off;
+            } else {
+                hit = hl;
+            }
+        } else {
+            hit = std.mem.indexOfScalarPos(u8, hay, search, alt_byte) orelse return -1;
+        }
+        const i = hit - (ndl.len - 1);
+        candidates += 1;
+        if (candidates == 32 and hit - start < 1024) {
+            return horspoolFallbackFold(hay, ndl, i);
+        }
+        if (foldAscii(hay[i]) == foldAscii(ndl[0])) {
+            var ok = true;
+            for (ndl, 0..) |byte, j| {
+                if (foldAscii(hay[i + j]) != foldAscii(byte)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return @as(i32, @intCast(i));
+        }
+        search = hit + 1;
+    }
 }
 
 fn horspoolLastIndex(hay: []const u8, ndl: []const u8, start: usize, skip: anytype) i32 {
@@ -171,28 +291,9 @@ pub export fn sa_string_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?
         const hit = std.mem.indexOfScalarPos(u8, hay, start, ndl[0]) orelse return -1;
         return @as(i32, @intCast(hit));
     }
-    // Boyer-Moore-Horspool: skip table keyed on the hay byte aligned
-    // with the needle's last byte. Unlike std.mem.findPos this runs
-    // for short needles too (sagrep needles are often <= 4 bytes).
-    if (ndl.len <= 255) {
-        if (skipCacheLookup(&index_skip_caches, ndl)) |cache| {
-            index_stats[1] += 1;
-            return horspoolIndex(hay, ndl, start, &cache.skip);
-        }
-        index_stats[2] += 1;
-        const cache = skipCacheVictim(&index_skip_caches);
-        cache.skip = @splat(@as(u8, @intCast(ndl.len)));
-        for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
-            cache.skip[byte] = @as(u8, @intCast(ndl.len - 1 - j));
-        }
-        skipCacheStore(cache, ndl);
-        return horspoolIndex(hay, ndl, start, &cache.skip);
-    }
-    var skip: [256]usize = @splat(ndl.len);
-    for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
-        skip[byte] = ndl.len - 1 - j;
-    }
-    return horspoolIndex(hay, ndl, start, skip);
+    // Memchr last-byte candidate location (53794, see memchrIndex).
+    index_stats[1] += 1;
+    return memchrIndex(hay, ndl, start);
 }
 
 
@@ -219,25 +320,9 @@ pub export fn sa_string_index_of_fold(hay_ptr: ?[*]const u8, hay_len: u64, ndl_p
         }
         return -1;
     }
-    if (ndl.len <= 255) {
-        if (skipCacheLookup(&fold_skip_caches, ndl)) |cache| {
-            index_stats[1] += 1;
-            return horspoolIndexFold(hay, ndl, start, &cache.skip);
-        }
-        index_stats[2] += 1;
-        const cache = skipCacheVictim(&fold_skip_caches);
-        cache.skip = @splat(@as(u8, @intCast(ndl.len)));
-        for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
-            cache.skip[foldAscii(byte)] = @as(u8, @intCast(ndl.len - 1 - j));
-        }
-        skipCacheStore(cache, ndl);
-        return horspoolIndexFold(hay, ndl, start, &cache.skip);
-    }
-    var skip: [256]usize = @splat(ndl.len);
-    for (ndl[0 .. ndl.len - 1], 0..) |byte, j| {
-        skip[foldAscii(byte)] = ndl.len - 1 - j;
-    }
-    return horspoolIndexFold(hay, ndl, start, skip);
+    // Memchr last-byte candidate location, both cases (53794).
+    index_stats[1] += 1;
+    return memchrIndexFold(hay, ndl, start);
 }
 
 pub export fn sa_string_last_index_of(hay_ptr: ?[*]const u8, hay_len: u64, ndl_ptr: ?[*]const u8, ndl_len: u64, from: u64) i32 {
