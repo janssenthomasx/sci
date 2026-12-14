@@ -6694,6 +6694,82 @@ test "text dispatch: direct owner receipts join exact acquisition through all vi
     try state.checkExit();
 }
 
+test "text dispatch: an independent holder change preserves another root's open view in either order" {
+    // Receipt algebra only. No text selection, typed masks, or emission:
+    // disjoint_move still excludes this combination from admission.
+    const D = ExitPlan.DirectDisposition;
+    const expect = testing.expect;
+    const expectError = testing.expectError;
+    const step = struct {
+        fn apply(state: *ledger.Ledger, action: ledger.Action, post: LocalPlan.Post) !D.Confirmed {
+            const updated = try state.apply(action);
+            return post.confirm(action, state, updated);
+        }
+    }.apply;
+    var session: ledger.Session = .{};
+    var prefix = session.start(testing.allocator);
+    defer prefix.deinit();
+    const left = try step(&prefix, .{ .acquire = .{ .at = 0, .origin = .heap } }, .{ .acquire = 0 });
+    const right = try step(&prefix, .{ .acquire = .{ .at = 1, .origin = .heap } }, .{ .acquire = 1 });
+    try expect(left.acquire.root != right.acquire.root);
+    const parent = prefix.current(0).?.ref;
+    var earlier: ?struct { ended: D.Confirmed, released: D.Confirmed } = null;
+    for ([_]bool{ false, true }) |move_first| {
+        // Same prefix and token issuer, but each new binding gets its
+        // own generation. Compare obligations, not serial numbers.
+        var state = try prefix.fork();
+        defer state.deinit();
+        var joined = D.Joined.init(testing.allocator);
+        defer joined.deinit();
+        try left.pair(&joined);
+        try right.pair(&joined);
+        for ([_]bool{ move_first, !move_first }) |moving| {
+            const item = if (moving) move: {
+                const prior = ledger.Ledger.Single.captureAt(&state, .heap, 1).?;
+                break :move try step(&state, .{ .move = .{ .from = prior.ref, .to = 3 } }, .{
+                    .move = .{ .prior = prior, .to = 3 },
+                });
+            } else try step(&state, .{ .lend = .{ .from = parent, .to = 2, .access = .shared, .scope = 7 } }, .{
+                .open_view = .{ .owner = parent, .token = left.acquire.root, .at = 2, .scope = 7, .count = 1 },
+            });
+            try item.pair(&joined);
+            try expect(state.outstanding() == 2);
+        }
+        const view = state.current(2).?.ref;
+        const held = ledger.Ledger.Single.captureAt(&state, .heap, 3).?;
+        try expect(held.root == right.acquire.root and held.ref.generation != right.acquire.generation);
+        try expect(state.current(1) == null and !joined.contains(1) and joined.count() == 3);
+        try expect((try state.directParent(view, 7)).same(parent) and (try left.acquire.match(&joined)).views == 1);
+        try expect((try D.Owner.capture(held.ref, held.root).match(&joined)).views == 0);
+
+        // Both alternate receipts are genuine, with matching roots and
+        // positions. Neither can discharge this order's new generations.
+        if (earlier) |old| {
+            try expectError(error.WrongTextDisposition, old.released.pair(&joined));
+            try expectError(error.WrongTextDisposition, old.ended.pair(&joined));
+        }
+        const drop = try step(&state, .{ .release = held.ref }, .{ .release = held });
+        var wrong = drop;
+        wrong.release.root = left.acquire.root;
+        try expectError(error.WrongTextDisposition, wrong.pair(&joined));
+        try expect(joined.count() == 3 and (try left.acquire.match(&joined)).views == 1);
+        try drop.pair(&joined);
+        try expect(state.outstanding() == 1 and joined.count() == 2 and try state.directCount(parent) == 1);
+        const end = try step(&state, .{ .end = view }, .{
+            .end_view = .{ .owner = parent, .token = left.acquire.root, .view = view, .remaining = 0 },
+        });
+        try end.pair(&joined);
+        try expect(state.outstanding() == 1 and joined.count() == 1 and (try left.acquire.match(&joined)).views == 0);
+        const remaining = ledger.Ledger.Single.captureAt(&state, .heap, 0).?;
+        const last = try step(&state, .{ .release = remaining.ref }, .{ .release = remaining });
+        try last.pair(&joined);
+        try expect(joined.count() == 0 and state.resourcesReleased(0, 4));
+        try expectError(error.MissingTextDisposition, drop.pair(&joined));
+        try expectError(error.MissingTextDisposition, last.pair(&joined));
+        earlier = .{ .ended = end, .released = drop };
+    }
+}
+
 test "text dispatch: strict assignment checks both deltas and keeps one outstanding identity" {
     var session: ledger.Session = .{};
     var state = session.start(testing.allocator);
