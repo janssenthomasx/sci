@@ -573,7 +573,11 @@ pub const Selection = union(enum) {
                     if (goal.receiptCount() == 0) {
                         if (remaining_locals.len == 0 or goal.local_declaration != &remaining_locals[0])
                             return error.MissingTextDeclaration;
-                        try remaining_locals[0].require(.{ .issuer = plan.issuer, .input = plan.input[start..end], .decl = decl });
+                        try remaining_locals[0].requireMerged(
+                            .{ .issuer = plan.issuer, .input = plan.input[start..end], .decl = decl },
+                            goal,
+                            result.annotated[end - 1].delta.changes,
+                        );
                         remaining_locals = remaining_locals[1..];
                     } else if (goal.local_declaration != null) return error.WrongTextDeclaration;
                     const direct = plan.plans[i].direct;

@@ -1179,6 +1179,36 @@ pub const ExitPlan = struct {
     // publish a shallow header only at its final verified terminal. The
     // nested slices belong to the transferred signature, not the worker.
     pub const LocalDeclaration = struct {
+        // A local return, never an edge or a callee summary. Keep the
+        // original parameter and the actual consumed slot separately,
+        // without retaining the worker's ledger or any new allocation.
+        const DirectInput = struct {
+            formal: u32,
+            slot: u32,
+            symbol: u32,
+            ty: sig.PrimType,
+
+            // Called only after localExit has checked the complete partition
+            // and seal has accepted this declaration's unique terminal.
+            fn capture(decl: *const sig.FunctionSig, state: *const ledger.Ledger, facts: *const IntegerFacts, name: u32, result: ScalarResult) ?DirectInput {
+                if (result.scope != decl.id or result.domain != state.session or result.ty != decl.return_ty or
+                    result.source != .binding or result.source.binding.calculated != null or
+                    facts.locals.count() != 0 or state.bindings.count() != 0) return null;
+                const slot = result.source.binding.at;
+                const input = facts.frozenInput(slot) orelse return null;
+                if (!std.meta.eql(input, facts.lookup(state, decl, slot) orelse return null) or
+                    input.symbol != name or input.ty != result.ty) return null;
+                return .{ .formal = input.at, .slot = slot, .symbol = input.symbol, .ty = input.ty };
+            }
+
+            fn matches(self: DirectInput, decl: *const sig.FunctionSig, name: u32, edits: []const regs.RegStateChange) bool {
+                const symbol = IntegerBinding.formalSymbol(decl, self.formal) orelse return false;
+                return self.formal == self.slot and self.symbol == name and self.symbol == symbol and
+                    IntegerBinding.width(self.ty) != null and self.ty == decl.params[self.formal].ty and
+                    self.ty == decl.return_ty and onlyChange(edits, self.slot, maskOf(.active), maskOf(.consumed));
+            }
+        };
+
         // Test-only, read after the actual terminal and declaration have
         // been checked. No worker pointer, caller summary or call authority.
         pub const Projection = struct {
@@ -1235,17 +1265,31 @@ pub const ExitPlan = struct {
             signature: sig.FunctionSig,
             input: []const isa.Instruction,
             terminal: *const isa.Instruction,
+            original: ?DirectInput = null,
             projection: if (is_test) ?Projection else void = if (is_test) null else {},
         } = null,
 
-        fn record(self: *LocalDeclaration, scope: Scope, terminal: *const isa.Instruction) !void {
+        fn record(self: *LocalDeclaration, scope: Scope, terminal: *const isa.Instruction, original: ?DirectInput) !void {
             if (self.end != null) return error.DuplicateTextDeclaration;
-            self.end = .{ .issuer = scope.issuer, .signature = scope.decl.*, .input = scope.input, .terminal = terminal };
+            self.end = .{ .issuer = scope.issuer, .signature = scope.decl.*, .input = scope.input, .terminal = terminal, .original = original };
         }
 
         pub fn require(self: *const LocalDeclaration, transferred: Scope) !void {
             const receipt = if (self.end) |*end| end else return error.MissingTextDeclaration;
             if (!CallProof.matchesScope(receipt, transferred)) return error.WrongTextDeclaration;
+        }
+
+        // Use only the transferred signature. The final annotation checks
+        // an existing receipt; it cannot tell us which input was selected.
+        pub fn requireMerged(self: *const LocalDeclaration, transferred: Scope, plan: *const ExitPlan, edits: []const regs.RegStateChange) !void {
+            try self.require(transferred);
+            const receipt = &self.end.?;
+            if (plan.directInputName()) |name| {
+                const value = receipt.original orelse return error.MissingTextSource;
+                if (plan.scope.issuer != transferred.issuer or !std.meta.eql(plan.scope.input, transferred.input) or
+                    receipt.terminal.kind != .return_ or
+                    !value.matches(transferred.decl, name, edits)) return error.WrongTextValueDelta;
+            } else if (receipt.original != null) return error.WrongTextDeclaration;
         }
 
         pub fn projectedInput(self: *const LocalDeclaration, transferred: Scope, offset: usize) ?Projection {
@@ -1468,6 +1512,12 @@ pub const ExitPlan = struct {
     send: ?Link = null,
     following: ?Link = null,
     receive: ?Link = null,
+
+    // directRequirement supplies the expected symbol. Exclude copies,
+    // other producers and any longer body, even if it returns a formal.
+    fn directInputName(self: *const ExitPlan) ?u32 {
+        return if (self.scope.input.len == 2) self.named_result else null;
+    }
 
     /// The complement of the direct ownership receipts, not a new type
     /// rule. Both ScalarAccess.confirm and ScalarResult.confirm authorize
@@ -4402,7 +4452,17 @@ pub const ExitCoverage = struct {
         // The joined walk must still independently accept every edge.
         if (self.plan.local_declaration) |slot| {
             if (self.seal()) |sealed| {
-                try slot.record(sealed, raw);
+                const original = if (self.plan.directInputName()) |name|
+                    ExitPlan.LocalDeclaration.DirectInput.capture(
+                        sealed.decl,
+                        &vb.local_owners,
+                        integers,
+                        name,
+                        result,
+                    ) orelse return error.MissingTextSource
+                else
+                    null;
+                try slot.record(sealed, raw, original);
                 if (is_test) if (self.plan.named_result) |named| {
                     slot.end.?.projection = ExitPlan.LocalDeclaration.Projection.freeze(
                         sealed,
@@ -4666,6 +4726,11 @@ pub const IntegerFacts = struct {
         self.remaining = rest;
     }
 
+    fn frozenInput(self: *const IntegerFacts, at: u32) ?IntegerBinding {
+        if (at == 0) return self.initial;
+        return if (at <= self.remaining.len) self.remaining[at - 1] else null;
+    }
+
     fn lookup(self: *const IntegerFacts, state: *const ledger.Ledger, decl: *const sig.FunctionSig, at: u32) ?IntegerBinding {
         const value = if (at < decl.params.len)
             IntegerBinding.formal(state, decl, at) orelse return null
@@ -4732,7 +4797,7 @@ pub const IntegerFacts = struct {
             const other_input = first > 1 and slot < first and terminal.named != null and required == .active;
             if (!other_input and value.ty != decl.return_ty) return false;
             if (slot < first and terminal.named != null) {
-                const input = if (slot == 0) self.initial.? else self.remaining[slot - 1];
+                const input = self.frozenInput(at) orelse return false;
                 if (!std.meta.eql(value, input)) return false;
             }
             if (!slots.matches(at, required)) return false;
@@ -5443,8 +5508,8 @@ test "text dispatch: local declaration receipts follow transferred headers, not 
     const current = ExitPlan.Scope{ .issuer = worker.issuer, .input = worker.input, .decl = &moved };
     var receipt: ExitPlan.LocalDeclaration = .{};
     try testing.expectError(error.MissingTextDeclaration, receipt.require(current));
-    try receipt.record(worker, &tags[1]);
-    try testing.expectError(error.DuplicateTextDeclaration, receipt.record(worker, &tags[1]));
+    try receipt.record(worker, &tags[1], null);
+    try testing.expectError(error.DuplicateTextDeclaration, receipt.record(worker, &tags[1], null));
     try receipt.require(current);
     moved.return_ty = .u64;
     try testing.expectError(error.WrongTextDeclaration, receipt.require(current));
@@ -5459,7 +5524,7 @@ test "text dispatch: local declaration receipts follow transferred headers, not 
     other.input = tags[1..];
     try testing.expectError(error.WrongTextDeclaration, receipt.require(other));
     var partial: ExitPlan.LocalDeclaration = .{};
-    try partial.record(worker, &tags[0]);
+    try partial.record(worker, &tags[0], null);
     try testing.expectError(error.WrongTextDeclaration, partial.require(current));
 }
 
@@ -5665,6 +5730,71 @@ test "text dispatch: named integer inputs need each frozen slot and the actual s
     try expect(!facts.partition(&state, &decl, terminal, rows));
 }
 
+test "text dispatch: direct input receipt joins the original formal to the actual terminal edit" {
+    const Local = ExitPlan.LocalDeclaration;
+    const capture = Local.DirectInput.capture;
+    var session: ledger.Session = .{};
+    var state = session.start(testing.allocator);
+    defer state.deinit();
+    const decl = sig.FunctionSig{
+        .id = 7,
+        .name = "fee",
+        .params = &.{
+            .{ .name = "total", .ty = .i32, .cap = .by_value },
+            .{ .name = "tax", .ty = .i32, .cap = .by_value },
+        },
+        .param_ids = &.{ 42, 12 },
+        .reg_ids = &.{ 42, 12 },
+        .kind = .normal,
+        .is_ffi_wrapper = false,
+        .entry_inst_idx = 0,
+        .return_ty = .i32,
+        .return_cap = null,
+    };
+    const first = IntegerBinding.formal(&state, &decl, 0).?;
+    const second = IntegerBinding.formal(&state, &decl, 1).?;
+    var facts = IntegerFacts{ .initial = first, .remaining = &.{second} };
+    const result = ScalarResult{ .domain = &session, .scope = decl.id, .ty = .i32, .source = .{ .binding = .{ .at = 1, .name = "tax" } } };
+    const original = capture(&decl, &state, &facts, second.symbol, result) orelse return error.TestUnexpectedResult;
+    try testing.expect(original.formal == 1 and original.slot == 1 and original.symbol == 12 and original.ty == .i32);
+    try testing.expect(capture(&decl, &state, &facts, first.symbol, result) == null);
+    facts.remaining = &.{first};
+    try testing.expect(capture(&decl, &state, &facts, second.symbol, result) == null);
+
+    const sites = [_]isa.Instruction{
+        isa.makeInstruction(.func_decl, 1, 1, null, ""),
+        isa.makeInstruction(.return_, 2, 1, null, ""),
+    };
+    const issuer: u8 = 0;
+    const scope = ExitPlan.Scope{ .issuer = &issuer, .decl = &decl, .input = &sites };
+    const moved = decl;
+    const transferred = ExitPlan.Scope{ .issuer = &issuer, .decl = &moved, .input = &sites };
+    var plan = ExitPlan{ .scope = scope, .named_result = second.symbol };
+    var receipt: Local = .{};
+    try receipt.record(scope, &sites[1], original);
+    const delta = [_]regs.RegStateChange{.{ .reg = 1, .before = maskOf(.active), .after = maskOf(.consumed) }};
+    try receipt.requireMerged(transferred, &plan, &delta);
+    try testing.expectError(error.WrongTextValueDelta, receipt.requireMerged(transferred, &plan, &.{}));
+    try testing.expectError(error.WrongTextValueDelta, receipt.requireMerged(transferred, &plan, &.{.{ .reg = 0, .before = maskOf(.active), .after = maskOf(.consumed) }}));
+    const Mismatch = enum { formal, slot, symbol, ty };
+    for (std.enums.values(Mismatch)) |part| {
+        var other = receipt;
+        const value = &other.end.?.original.?;
+        switch (part) {
+            .formal => value.formal = 0,
+            .slot => value.slot = 0,
+            .symbol => value.symbol = first.symbol,
+            .ty => value.ty = .u32,
+        }
+        try testing.expectError(error.WrongTextValueDelta, other.requireMerged(transferred, &plan, &delta));
+    }
+    plan.named_result = null;
+    try testing.expectError(error.WrongTextDeclaration, receipt.requireMerged(transferred, &plan, &delta));
+    plan.named_result = second.symbol;
+    receipt.end.?.original = null;
+    try testing.expectError(error.MissingTextSource, receipt.requireMerged(transferred, &plan, &delta));
+}
+
 test "text dispatch: leaf projection keeps the selected copy in its original session and span" {
     const expect = testing.expect;
     const Local = ExitPlan.LocalDeclaration;
@@ -5705,7 +5835,7 @@ test "text dispatch: leaf projection keeps the selected copy in its original ses
     const copy = Local.Projection.Copy{ .at = 1, .from = second, .to = dest };
     const capture = Local.Projection.freeze;
     var local: Local = .{};
-    try local.record(scope, &sites[2]);
+    try local.record(scope, &sites[2], null);
     local.end.?.projection = capture(scope, &state, &facts, dest.symbol, result, copy);
     const selected = local.projectedInput(scope, 2) orelse return error.TestUnexpectedResult;
     try expect(selected.formal == 1 and selected.symbol == 18 and selected.result_slot == 2 and selected.copied_at == 1);
