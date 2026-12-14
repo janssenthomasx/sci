@@ -773,7 +773,12 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         // Trial-local names may be rebound on a backedge. Keep the
         // established induction contract separate from fresh local slots.
         .strict_owner = if (joins.exits != null and joins.exits.?.plan.loop == null)
-            .{ .item = &item, .before = snapshot_before, .default_immutable = vb.default_immutable }
+            .{
+                .item = &item,
+                .before = snapshot_before,
+                .default_immutable = vb.default_immutable,
+                .direct_dispositions = joins.exits.?.plan.direct_dispositions,
+            }
         else
             null,
         .visit = if (joins.exits) |*gate| try gate.visit(vb, &item, &joins.integers, previous_field, .before) else null,

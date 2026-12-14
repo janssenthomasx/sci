@@ -1105,6 +1105,9 @@ pub const ExitPlan = struct {
     // Symbol of an ordinary straight-line integer result. Its source
     // may be the input itself or an independently committed local.
     named_result: ?u32 = null,
+    // Set only by directRequirement, not inferred from an absent edge.
+    // This selects a comparison; it is not evidence of any disposition.
+    direct_dispositions: bool = false,
     fork: ?Fork = null,
     loop: ?Linear = null,
     leaf: ?struct { target: ledger.Formal, requested: bool = false } = null,
@@ -3114,6 +3117,7 @@ fn directRequirement(metadata: *const regs.CollectResult, plan: *ExitPlan, body:
         if ((defs.get(result) orelse return need(.result_binding, body.len)) != .integer) return need(.result_binding, body.len);
         if (!calculated) plan.named_result = result;
     }
+    plan.direct_dispositions = move_at == null;
     return null;
 }
 
@@ -3373,6 +3377,7 @@ pub const LocalEvidence = struct {
         item: *const isa.Instruction,
         before: []const u16,
         default_immutable: bool,
+        direct_dispositions: bool = false,
     } = null,
     visit: ?ReadVisit = null,
     one_way: ?Handoff = null,
@@ -3483,11 +3488,51 @@ pub const LocalPlan = union(enum) {
         if (at >= after.len or after[at] != maskOf(.consumed)) return error.MissingConsumption;
     }
 
+    /// A one-step read-only comparison, not a cleanup command or a
+    /// second ledger. Checked typed deltas establish what should happen;
+    /// the exact identity in the committed ledger must independently
+    /// agree. No reference outlives this worker's current transition.
+    const Post = union(enum) {
+        acquire: u32,
+        move: struct { prior: ledger.Ledger.Single, to: u32 },
+        release: ledger.Ledger.Single,
+        end_view: struct { owner: ledger.Ref, token: ledger.ResourceId, view: ledger.Ref, remaining: u32 },
+
+        fn confirm(self: Post, action: ledger.Action, state: *const ledger.Ledger, updated: ?ledger.Ref) !void {
+            switch (self) {
+                .acquire, .move => {
+                    const next = updated orelse return error.MissingDestination;
+                    const at = if (self == .acquire) self.acquire else self.move.to;
+                    const held = ledger.Ledger.Single.captureAt(state, .heap, at) orelse return error.MissingProof;
+                    if (!held.ref.same(next)) return error.MissingProof;
+                    if (self == .move) {
+                        const prior = self.move.prior;
+                        if (action != .move or !action.move.from.same(prior.ref) or action.move.to != at or
+                            prior.ref.domain != next.domain or prior.ref.generation == next.generation or
+                            state.current(prior.ref.place) != null or !state.bindings.contains(prior.ref.place) or
+                            held.root != prior.root) return error.MissingProof;
+                    } else if (action != .acquire or action.acquire.at != at or action.acquire.origin != .heap) return error.MissingProof;
+                },
+                .release => |owner| {
+                    if (action != .release or !owner.ref.same(action.release) or updated != null or
+                        !owner.releasedHere(state)) return error.MissingLocalDischarge;
+                },
+                .end_view => |loan| {
+                    // The view alone is spent. The exact owner must still
+                    // be local, even if a sibling keeps its mask locked.
+                    if (action != .end or !loan.view.same(action.end) or updated != null or loan.view.domain != state.session or
+                        !state.bindings.contains(loan.view.place) or state.current(loan.view.place) != null or
+                        state.localHeap(loan.owner.place) != loan.token or
+                        try state.directCount(loan.owner) != loan.remaining) return error.MissingLocalDischarge;
+                },
+            }
+        }
+    };
+
     /// Bind the localized instruction, the real pre/post masks and the
-    /// exact delta before mutating the ledger. Only a move has a token
-    /// that must still be local after commit. The compatibility and
-    /// induction paths retain their existing postcondition checks.
-    fn checkOwner(action: ledger.Action, evidence: LocalEvidence, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !?ledger.Ledger.Single {
+    /// exact delta before mutating the ledger. Compatibility, induction
+    /// and linked-call paths keep their existing disposition checks.
+    fn checkOwner(action: ledger.Action, evidence: LocalEvidence, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !?Post {
         if (evidence.strict_owner) |typed| {
             if (typed.before.len != after.len or state.incomplete or state.trial != null) return error.MissingEvidence;
         }
@@ -3499,6 +3544,7 @@ pub const LocalPlan = union(enum) {
                 if (typed.item.kind != .alloc or try place(typed.item.operands[0]) != op.at or op.origin != .heap or
                     state.bindings.contains(op.at) or typed.before[op.at] != 0 or after[op.at] != mask or
                     !onlyChange(changes, op.at, 0, mask)) return error.UnexpectedChange;
+                if (typed.direct_dispositions) return .{ .acquire = op.at };
             },
             .release => |ref| {
                 try expectConsumed(after, ref.place);
@@ -3509,6 +3555,11 @@ pub const LocalPlan = union(enum) {
                 if (typed.item.kind != .release or try place(typed.item.operands[0]) != ref.place or
                     (prior != maskOf(.active) and (prior != regs.allocDefaultMask(true) or state.localHeap(ref.place) == null)) or
                     !onlyChange(changes, ref.place, prior, maskOf(.consumed))) return error.UnexpectedChange;
+                if (typed.direct_dispositions) {
+                    const owner = ledger.Ledger.Single.captureAt(state, .heap, ref.place) orelse return error.MissingProof;
+                    if (!owner.ref.same(ref)) return error.StaleBinding;
+                    return .{ .release = owner };
+                }
             },
             .move => |op| {
                 try expectConsumed(after, op.from.place);
@@ -3522,14 +3573,14 @@ pub const LocalPlan = union(enum) {
                 try evidence.checkRoot(after, op.to, 0, null);
                 const prior = ledger.Ledger.Single.captureAt(state, .heap, op.from.place) orelse return error.MissingProof;
                 if (!prior.ref.same(op.from)) return error.StaleBinding;
-                return prior;
+                return .{ .move = .{ .prior = prior, .to = op.to } };
             },
             .lend, .end, .handoff => return error.WrongSite,
         }
         return null;
     }
 
-    fn checkLoan(action: ledger.Action, evidence: LocalEvidence, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !void {
+    fn checkLoan(action: ledger.Action, evidence: LocalEvidence, state: *const ledger.Ledger, after: []const u16, changes: []const regs.RegStateChange) !?Post {
         const link: LocalEvidence.DirectLoan = switch (action) {
             .lend => |op| blk: {
                 if (op.scope == null or op.scope != evidence.scope) return error.MissingScope;
@@ -3542,7 +3593,7 @@ pub const LocalPlan = union(enum) {
             .end => |ref| try evidence.ended(state, after, ref),
             else => return error.WrongSite,
         };
-        const typed = evidence.strict_owner orelse return;
+        const typed = evidence.strict_owner orelse return null;
         if (typed.before.len != after.len or state.incomplete or state.trial != null) return error.MissingEvidence;
         const opening = action == .lend;
         if (typed.item.kind != (if (opening) isa.InstKind.borrow else isa.InstKind.release) or
@@ -3567,6 +3618,13 @@ pub const LocalPlan = union(enum) {
             cursor += 1;
         }
         if (cursor != changes.len) return error.UnexpectedChange;
+        if (!opening and typed.direct_dispositions) return .{ .end_view = .{
+            .owner = link.root,
+            .token = state.localHeap(root) orelse return error.MissingProof,
+            .view = action.end,
+            .remaining = link.prior - 1,
+        } };
+        return null;
     }
 
     fn checkArgument(evidence: LocalEvidence, from: ledger.Ref, target: ledger.Formal) !void {
@@ -3621,10 +3679,10 @@ pub const LocalPlan = union(enum) {
             .scalar_result => |result| try result.confirm(evidence, state, after, changes),
             .scalar_unwrap => |pair| try pair.confirm(true, evidence.scope, state, after, changes),
             .action => |a| {
-                var moving: ?ledger.Ledger.Single = null;
+                var post: ?Post = null;
                 switch (a) {
-                    .acquire, .move, .release => moving = try checkOwner(a, evidence, state, after, changes),
-                    .lend, .end => try checkLoan(a, evidence, state, after, changes),
+                    .acquire, .move, .release => post = try checkOwner(a, evidence, state, after, changes),
+                    .lend, .end => post = try checkLoan(a, evidence, state, after, changes),
                     .handoff => |op| {
                         const to = op.recipient orelse return error.MissingProof;
                         switch (to) {
@@ -3646,15 +3704,7 @@ pub const LocalPlan = union(enum) {
                     },
                 }
                 const updated = try state.apply(a);
-                if (moving) |prior| {
-                    const next = updated orelse return error.MissingDestination;
-                    const held = ledger.Ledger.Single.captureAt(state, .heap, a.move.to) orelse return error.MissingProof;
-                    if (prior.ref.domain != next.domain or prior.ref.generation == next.generation or
-                        state.current(prior.ref.place) != null or !state.bindings.contains(prior.ref.place) or
-                        held.root != prior.root or !held.ref.same(next)) return error.MissingProof;
-                    // Still owed here. Only resourcesReleased at the typed
-                    // exit may accept this identity's final disposition.
-                }
+                if (post) |expected| try expected.confirm(a, state, updated);
             },
             .boundary => state.restartProjection(),
             .needs => {
@@ -4159,7 +4209,7 @@ test "text dispatch: strict owner delta requires the exact operation and both ma
         defer state.deinit();
         const live = regs.allocDefaultMask(immutable);
         const acquire = LocalPlan{ .action = .{ .acquire = .{ .at = 0, .origin = .heap } } };
-        const start = LocalEvidence{ .strict_owner = .{ .item = &allocation, .before = &.{ 0, 0 }, .default_immutable = immutable } };
+        const start = LocalEvidence{ .strict_owner = .{ .item = &allocation, .before = &.{ 0, 0 }, .default_immutable = immutable, .direct_dispositions = true } };
         const plus = [_]regs.RegStateChange{
             .{ .reg = 0, .before = 0, .after = live },
             .{ .reg = 1, .before = 0, .after = live },
@@ -4171,7 +4221,7 @@ test "text dispatch: strict owner delta requires the exact operation and both ma
         try acquire.commit(start, &state, &.{ live, 0 }, plus[0..1]);
         const token = state.localHeap(0).?;
         const release = LocalPlan{ .action = .{ .release = state.current(0).?.ref } };
-        const end = LocalEvidence{ .strict_owner = .{ .item = &drop, .before = &.{ live, 0 }, .default_immutable = immutable } };
+        const end = LocalEvidence{ .strict_owner = .{ .item = &drop, .before = &.{ live, 0 }, .default_immutable = immutable, .direct_dispositions = true } };
         const minus = [_]regs.RegStateChange{.{ .reg = 0, .before = live, .after = spent }};
         var wrong = end;
         wrong.strict_owner.?.item = &allocation;
@@ -4181,7 +4231,17 @@ test "text dispatch: strict owner delta requires the exact operation and both ma
         try expectError(error.UnexpectedChange, release.commit(wrong, &state, &.{ spent, 0 }, &minus));
         try expectError(error.UnexpectedChange, release.commit(end, &state, &.{ spent, 0 }, &.{}));
         try expect(state.localHeap(0) == token and state.outstanding() == 1);
+        const receipt = (try LocalPlan.checkOwner(release.action, end, &state, &.{ spent, 0 }, &minus)).?;
+        try expect(receipt == .release and receipt.release.root == token);
+        // Two ordinary abstract outcomes are both settled. A handoff
+        // cannot be used as the receipt for a local release.
+        var outgoing = try state.fork();
+        defer outgoing.deinit();
+        _ = try outgoing.apply(.{ .handoff = .{ .from = receipt.release.ref, .recipient = .caller } });
+        try expect(outgoing.exit() == .settled);
+        try expectError(error.MissingLocalDischarge, receipt.confirm(release.action, &outgoing, null));
         try release.commit(end, &state, &.{ spent, 0 }, &minus);
+        try receipt.confirm(release.action, &state, null);
         try expect(state.resourcesReleased(0, 1));
     }
 }
@@ -4421,7 +4481,7 @@ test "text dispatch: strict direct loans require exactly the sparse root and vie
                 .scope = 31,
                 .origins = &origins,
                 .locks = &locks,
-                .strict_owner = .{ .item = &item, .before = before, .default_immutable = immutable },
+                .strict_owner = .{ .item = &item, .before = before, .default_immutable = immutable, .direct_dispositions = true },
             };
             const plan = try planLocal(&state, &item, before, &.{ 0, 0, 0 }, evidence);
             const prior = try state.directCount(root);
@@ -4436,7 +4496,20 @@ test "text dispatch: strict direct loans require exactly the sparse root and vie
                 try testing.expectError(error.UnexpectedChange, plan.commit(evidence, &state, after, &extra));
             }
             try testing.expectEqual(prior, try state.directCount(root));
+            const post = try LocalPlan.checkLoan(plan.action, evidence, &state, after, delta.changes);
+            try testing.expect((post == null) == opening);
             try plan.commit(evidence, &state, after, delta.changes);
+            if (post) |effect| {
+                try testing.expect(effect == .end_view and effect.end_view.owner.same(root) and
+                    effect.end_view.token == id and effect.end_view.view.place == slot and effect.end_view.remaining == count);
+                try effect.confirm(plan.action, &state, null);
+                var wrong = effect;
+                wrong.end_view.remaining += 1;
+                try testing.expectError(error.MissingLocalDischarge, wrong.confirm(plan.action, &state, null));
+                wrong = effect;
+                wrong.end_view.view.generation = root.generation;
+                try testing.expectError(error.MissingLocalDischarge, wrong.confirm(plan.action, &state, null));
+            }
             try testing.expectEqual(@as(u32, count), try state.directCount(root));
             try testing.expect(state.localHeap(1) == id and state.outstanding() == 1);
         }

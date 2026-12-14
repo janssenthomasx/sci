@@ -196,6 +196,13 @@ pub const Ledger = struct {
             return duty == .handed and duty.handed == .callee and std.meta.eql(formal, duty.handed.callee);
         }
 
+        /// Read-only postcondition for a particular local heap owner
+        /// captured immediately before an explicit release. A transferred
+        /// duty may also be settled, but is not a local release.
+        pub fn releasedHere(self: Single, state: *const Ledger) bool {
+            return self.origin == .heap and (self.spentDuty(state) orelse return false) == .released;
+        }
+
         pub fn endedAt(self: Single, state: *const Ledger, formal: Formal) bool {
             return switch (self.origin) {
                 .heap => self.handedTo(state, formal),
