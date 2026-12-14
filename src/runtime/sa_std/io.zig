@@ -19,6 +19,7 @@ const sa_fs_read_buffer_len = @import("../sa_std.zig").sa_fs_read_buffer_len;
 const sa_std_close = @import("../sa_std.zig").sa_std_close;
 const sa_std_read = @import("../sa_std.zig").sa_std_read;
 const sa_std_write = @import("../sa_std.zig").sa_std_write;
+const writevHandle = @import("../sa_std.zig").writevHandle;
 
 pub export fn sa_io_read_line(handle: u64, max_bytes: u64, out_handle: ?*u64) i32 {
     const handle_ptr = out_handle orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
@@ -83,6 +84,33 @@ pub export fn sa_io_write_all(handle: u64, data: ?[*]const u8, len: u64) i32 {
     var written: u64 = 0;
     const status = sa_std_write(handle, data, len, &written);
     if (status != SA_STD_OK or written != len) return finish(SA_STD_ERR_IO);
+    return finish(SA_STD_OK);
+}
+
+pub export fn sa_io_writev_all(handle: u64, base_ptr: ?[*]const u8, iov_count: u64, stride: u64) i32 {
+    if (iov_count == 0) return finish(SA_STD_OK);
+    const base = base_ptr orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    if (stride < 16) return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    const count = lenAsUsize(iov_count) catch |err| return finishErr(err);
+    const step = lenAsUsize(stride) catch |err| return finishErr(err);
+    if (step == 16) {
+        const iov: [*]const std.posix.iovec_const = @ptrCast(@alignCast(base));
+        _ = writevHandle(handle, iov[0..count]) catch |err| return finishErr(err);
+        return finish(SA_STD_OK);
+    }
+    var done: usize = 0;
+    while (done < count) {
+        var chunk: [1024]std.posix.iovec_const = undefined;
+        const n = @min(count - done, chunk.len);
+        for (0..n) |i| {
+            const entry = base + (done + i) * step;
+            const p = std.mem.readInt(u64, entry[0..8], .little);
+            const l = std.mem.readInt(u64, entry[8..16], .little);
+            chunk[i] = .{ .base = @ptrFromInt(@as(usize, @intCast(p))), .len = @as(usize, @intCast(l)) };
+        }
+        _ = writevHandle(handle, chunk[0..n]) catch |err| return finishErr(err);
+        done += n;
+    }
     return finish(SA_STD_OK);
 }
 

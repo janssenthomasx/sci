@@ -247,7 +247,7 @@ pub const sa_std_process_exec_capture = @import("sa_std_windows/w10.zig").sa_std
 pub const sa_std_process_exec_capture_cwd = @import("sa_std_windows/w10.zig").sa_std_process_exec_capture_cwd; pub const sa_std_read = @import("sa_std_windows/w10.zig").sa_std_read;
 pub const sa_io_read = @import("sa_std_windows/w10.zig").sa_io_read; pub const sa_io_read_exact = @import("sa_std_windows/w10.zig").sa_io_read_exact;
 pub const sa_std_write = @import("sa_std_windows/w10.zig").sa_std_write; pub const sa_io_write = @import("sa_std_windows/w10.zig").sa_io_write;
-pub const sa_io_write_all = @import("sa_std_windows/w10.zig").sa_io_write_all; pub const sa_io_flush = @import("sa_std_windows/w10.zig").sa_io_flush;
+pub const sa_io_write_all = @import("sa_std_windows/w10.zig").sa_io_write_all; pub const sa_io_writev_all = @import("sa_std_windows/w10.zig").sa_io_writev_all; pub const sa_io_flush = @import("sa_std_windows/w10.zig").sa_io_flush;
 pub const sa_std_fs_file_read = @import("sa_std_windows/w10.zig").sa_std_fs_file_read; pub const sa_fs_file_read = @import("sa_std_windows/w10.zig").sa_fs_file_read;
 pub const sa_std_fs_file_read_at = @import("sa_std_windows/w10.zig").sa_std_fs_file_read_at; pub const sa_std_fs_file_read_exact_at = @import("sa_std_windows/w10.zig").sa_std_fs_file_read_exact_at;
 pub const sa_fs_file_read_exact = @import("sa_std_windows/w10.zig").sa_fs_file_read_exact; pub const sa_std_fs_file_write = @import("sa_std_windows/w10.zig").sa_std_fs_file_write;

@@ -263,6 +263,22 @@ pub export fn sa_io_write_all(handle: u64, data: ?[*]const u8, len: u64) i32 {
     return finish(SA_STD_OK);
 }
 
+pub export fn sa_io_writev_all(handle: u64, base_ptr: ?[*]const u8, iov_count: u64, stride: u64) i32 {
+    if (iov_count == 0) return finish(SA_STD_OK);
+    const base = base_ptr orelse return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    if (stride < 16) return finish(SA_STD_ERR_INVALID_ARGUMENT);
+    const count = lenAsUsize(iov_count) catch |err| return finishErr(err);
+    const step = lenAsUsize(stride) catch |err| return finishErr(err);
+    for (0..count) |i| {
+        const entry = base + i * step;
+        const p = std.mem.readInt(u64, entry[0..8], .little);
+        const l = std.mem.readInt(u64, entry[8..16], .little);
+        const status = sa_io_write_all(handle, @ptrFromInt(@as(usize, @intCast(p))), l);
+        if (status != SA_STD_OK) return status;
+    }
+    return finish(SA_STD_OK);
+}
+
 pub export fn sa_io_flush(handle: u64) i32 {
     if (handle == SA_STD_STDOUT or handle == SA_STD_STDERR) return finish(SA_STD_OK);
     while (!stream_mutex.tryLock()) { std.Thread.yield() catch {}; }

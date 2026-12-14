@@ -270,6 +270,37 @@ pub fn emitShim(writer: anytype, name: []const u8) !bool {
         try writer.writeAll("function fd_read(fd) { return 3; }\n");
         return true;
     }
+    if (std.mem.eql(u8, name, "sa_io_writev_all")) {
+        try writer.writeAll(
+            \\function sa_io_writev_all(handle, iov_ptr, iov_count, stride) {
+            \\  try {
+            \\    const base = __sa_addr(iov_ptr);
+            \\    const n = __sa_num(iov_count);
+            \\    const parts = [];
+            \\    let total = 0;
+            \\    for (let i = 0; i < n; i++) {
+            \\      const p = Number(__sa_view.getBigInt64(base + i * __sa_num(stride), true));
+            \\      const l = Number(__sa_view.getBigUint64(base + i * __sa_num(stride) + 8, true));
+            \\      const b = __sa_mem_bytes(p, l);
+            \\      parts.push(b);
+            \\      total += b.length;
+            \\    }
+            \\    const out = new Uint8Array(total);
+            \\    let w = 0;
+            \\    for (const b of parts) { out.set(b, w); w += b.length; }
+            \\    const s = new globalThis.TextDecoder().decode(out);
+            \\    const h = __sa_num(handle);
+            \\    if (h !== 1 && h !== 2) { return 1; }
+            \\    if (typeof globalThis.process !== "undefined" && globalThis.process.stdout) { (h === 2 ? globalThis.process.stderr : globalThis.process.stdout).write(s); }
+            \\    else { globalThis.console.log(s); }
+            \\    return 0;
+            \\  } catch (e) { return 1; }
+            \\}
+            \\
+
+        );
+        return true;
+    }
     if (std.mem.eql(u8, name, "sa_print_bytes")) {
         try writer.writeAll(
             \\function sa_print_bytes(ptr, len) {

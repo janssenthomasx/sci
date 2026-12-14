@@ -16,6 +16,7 @@ const libcUsize = @import("../sa_std.zig").libcUsize;
 const lockRegistry = @import("../sa_std.zig").lockRegistry;
 const lxCheck = @import("../sa_std.zig").lxCheck;
 const lxWrite = @import("../sa_std.zig").lxWrite;
+const lxWritev = @import("../sa_std.zig").lxWritev;
 const mutBytes = @import("../sa_std.zig").mutBytes;
 const sio = @import("../sa_std.zig").sio;
 
@@ -159,6 +160,55 @@ pub fn writeHandle(handle: u64, data: []const u8) !usize {
         },
         .std_in, .locked => unreachable,
     }
+}
+
+/// Gather-write all iov entries (Muse 53229): gosla print concat
+/// copied every operand into one Vec<u8> (~112ns/operand of
+/// extend_packed + memcpy) before a single write. Str layout is
+/// {ptr, len}, identical to iovec_const, so a Vec<Str> is already
+/// an iovec array. Loops over partial writes, chunking at the
+/// IOV_MAX stack copy.
+pub fn writevHandle(handle: u64, iov: []const std.posix.iovec_const) !usize {
+    lockRegistry();
+    const fd: std.posix.fd_t = switch (ioPlanLocked(handle, true)) {
+        .fd, .file_fd => |f| f,
+        .std_out => sio.getStdOut().inner.handle,
+        .std_err => sio.getStdErr().inner.handle,
+        .invalid => {
+            sa_std.registry_mutex.unlock();
+            return error.InvalidHandle;
+        },
+        .std_in, .locked => unreachable,
+    };
+    sa_std.registry_mutex.unlock();
+    var total: usize = 0;
+    var rest = iov;
+    var first = true;
+    while (rest.len > 0) {
+        var chunk: [1024]std.posix.iovec_const = undefined;
+        const n = @min(rest.len, chunk.len);
+        if (!first) @memcpy(chunk[0..n], rest[0..n]);
+        var view: []std.posix.iovec_const = if (first) @constCast(rest[0..n]) else chunk[0..n];
+        first = false;
+        while (view.len > 0) {
+            const written = try lxWritev(fd, view);
+            if (written == 0) return error.Io;
+            total += written;
+            var left = written;
+            while (left > 0) {
+                if (view[0].len <= left) {
+                    left -= view[0].len;
+                    view = view[1..];
+                } else {
+                    view[0].base += left;
+                    view[0].len -= left;
+                    left = 0;
+                }
+            }
+        }
+        rest = rest[n..];
+    }
+    return total;
 }
 
 fn lxRead(fd: std.posix.fd_t, buf: []u8) !usize {

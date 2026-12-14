@@ -422,6 +422,7 @@ int32_t sa_io_read(uint64_t handle, uint8_t *out, uint64_t out_cap, uint64_t *ou
 int32_t sa_io_read_exact(uint64_t handle, uint8_t *out, uint64_t len);
 int32_t sa_io_write(uint64_t handle, const uint8_t *data, uint64_t len, uint64_t *out_written);
 int32_t sa_io_write_all(uint64_t handle, const uint8_t *data, uint64_t len);
+int32_t sa_io_writev_all(uint64_t handle, const void *base, uint64_t iov_count, uint64_t stride);
 int32_t sa_io_flush(uint64_t handle);
 int32_t sa_io_close(uint64_t handle);
 
