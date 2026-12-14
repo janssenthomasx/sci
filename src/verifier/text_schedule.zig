@@ -281,12 +281,14 @@ pub const Selection = union(enum) {
         plans: []const effects.ExitPlan,
         calls: effects.ExitPlan.CallProof.Plan,
         dispositions: []effects.ExitPlan.DirectDisposition,
+        traces: []effects.ExitPlan.SharedTrace,
     },
 
     pub fn deinit(self: Selection, allocator: std.mem.Allocator) void {
         if (self == .strict) {
             allocator.free(self.strict.calls.slots);
             allocator.free(self.strict.dispositions);
+            allocator.free(self.strict.traces);
             allocator.free(self.strict.plans);
         }
     }
@@ -315,6 +317,7 @@ pub const Selection = union(enum) {
         var has_loop = false;
         var receipts: usize = 0;
         var changes: usize = 0;
+        var joins: usize = 0;
         defer if (!moved) allocator.free(plans);
         for (decls, starts, 0..) |*decl, start, i| {
             const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
@@ -337,6 +340,7 @@ pub const Selection = union(enum) {
             has_loop = has_loop or goal.loop != null;
             receipts += goal.receiptCount();
             if (goal.direct) |direct| changes += direct.count;
+            if (goal.sharedOwner()) joins += 1;
         }
         if (receipts != 0) if (effects.ExitPlan.linkCallsOrGap(plans)) |i| {
             return origin.outside(.{ .call_link = .{ .ordinal = i, .start = starts[i] } });
@@ -345,16 +349,31 @@ pub const Selection = union(enum) {
         const dispositions = try allocator.alloc(effects.ExitPlan.DirectDisposition, changes);
         errdefer allocator.free(dispositions);
         @memset(dispositions, .{});
+        const traces = try allocator.alloc(effects.ExitPlan.SharedTrace, joins);
+        errdefer allocator.free(traces);
+        @memset(traces, .{});
         var rest = dispositions;
+        var next_trace: usize = 0;
         for (plans) |*plan| if (plan.direct) |*direct| {
             direct.slots = rest[0..direct.count];
             rest = rest[direct.count..];
+            if (plan.sharedOwner()) {
+                plan.shared_trace = &traces[next_trace];
+                next_trace += 1;
+            }
         };
         // A leaf and every occurrence in each independent caller have
         // distinct slots, each written by that declaration's worker.
         const calls = try effects.ExitPlan.CallProof.Plan.prepare(allocator, plans, receipts);
         moved = true;
-        return .{ .strict = .{ .issuer = metadata, .input = input, .plans = plans, .calls = calls, .dispositions = dispositions } };
+        return .{ .strict = .{
+            .issuer = metadata,
+            .input = input,
+            .plans = plans,
+            .calls = calls,
+            .dispositions = dispositions,
+            .traces = traces,
+        } };
     }
 
     // The typed backedge inventory is worker-wide. Report both
@@ -429,9 +448,12 @@ pub const Selection = union(enum) {
                             }
                         }
                         if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
+                        if (plan.plans[i].shared_trace != null and j != 0 and item.kind != .alloc and
+                            item.kind != .release and annotation.delta.changes.len != 0) return error.WrongTextDisposition;
                         if (direct != null) try effects.ExitPlan.DirectDisposition.consume(&pending, item, annotation, &joined);
                     }
                     if (pending.len != 0 or joined.count() != 0) return error.WrongTextDisposition;
+                    try plan.plans[i].requireSharedTrace();
                 }
                 // Only after the complete source and all typed bodies
                 // match. Follow the pre-bound dependencies, not declaration
