@@ -1743,6 +1743,14 @@ pub const ExitPlan = struct {
         return if (self.following != null) 2 else @intFromBool(self.link() != null);
     }
 
+    // One existing local-to-leaf transfer, not a relay, a read or
+    // either occurrence in a pair. Called only on linked plans.
+    fn singleTransfer(self: *const ExitPlan) bool {
+        const edge = self.send orelse return false;
+        const target = edge.leaf orelse return false;
+        return self.following == null and edge.relay == null and edge.read_offset == null and target.caller == null;
+    }
+
     pub fn receiptCount(self: *const ExitPlan) usize {
         return if (self.leaf != null or self.adjacent != null) 1 else self.endpointCount();
     }
@@ -2003,6 +2011,7 @@ pub const ExitPlan = struct {
         prior: ?struct { name: []const u8, proof: Receivers.Proof } = null,
         finished: ?union(enum) { resource: End, scalar: ScalarEnd } = null,
         trace: Trace = .{},
+        transfer: ?Projection = null,
         final: union(enum) { pending, signed: Authority, claimed: Claim, scalar_leaf: *const ScalarEnd, question: *const CallProof } = .pending,
 
         const Node = struct {
@@ -2063,6 +2072,12 @@ pub const ExitPlan = struct {
                             const target = edge.leaf orelse return error.MissingTextReceiver;
                             slot.node.recipient = target.proof orelse return error.MissingTextReceiver;
                             slot.node.earlier = prior;
+                            if (p.singleTransfer()) {
+                                // One independent projection per sending
+                                // edge; just one per actual leaf body.
+                                slot.transfer = .{};
+                                slot.node.recipient.?.transfer = .{};
+                            }
                         } else slot.node.definition = @intCast(id);
                         prior = slot;
                         at += 1;
@@ -2174,14 +2189,21 @@ pub const ExitPlan = struct {
                     const edge = bound.plan.endpointAt(issuer.exit_plans, end.signature.id, end.edge.ordinal) orelse return false;
                     if (node.edge != edge or edge != end.edge or edge.proof != slot or edge.ty != end.signature.return_ty) return false;
                     const body = bound.body;
+                    if (slot.transfer) |*projection| if (!projection.matches(end, body)) return false;
                     if (node.recipient) |target| {
                         const claim = target.accept(end) orelse return false;
+                        if (bound.plan.singleTransfer()) {
+                            if (slot.transfer == null or target.transfer == null or target.final != .signed or
+                                claim.source != &target.final.signed or claim.via != null or claim.source.effect != .consumes)
+                                return false;
+                        } else if (slot.transfer != null) return false;
                         if (!slot.trace.matches(end.edge, body)) return false;
                         if (node.earlier) |prior| {
                             if (prior.final != .claimed or !claim.follows(prior.final.claimed)) return false;
                         } else if (end.edge.ordinal != 0) return false;
                         slot.final = .{ .claimed = claim };
                     } else {
+                        if (slot.transfer != null and !slot.trace.matches(end.edge, body)) return false;
                         slot.final = .{ .signed = slot.certify(issuer, body) orelse return false };
                     }
                 }
@@ -2199,12 +2221,24 @@ pub const ExitPlan = struct {
             steps: usize = 0,
             used: usize = 0,
 
+            const Window = struct { begin: usize, limit: usize };
+
+            fn window(edge: *const Link, len: usize) ?Window {
+                if (edge.caller == null) {
+                    if (edge.point != null or edge.read_offset != null or len != 3) return null;
+                    return .{ .begin = 1, .limit = len };
+                }
+                const point = edge.point orelse return null;
+                if (point.end >= len) return null;
+                return .{ .begin = point.begin, .limit = point.limit(len) };
+            }
+
             fn append(self: *Trace, edge: *const Link, input: []const isa.Instruction, raw: *const isa.Instruction, changes: []const regs.RegStateChange) bool {
-                const point = edge.point orelse return false;
-                if (input.len == 0 or point.end >= input.len or self.steps >= self.sizes.len or
+                const span = window(edge, input.len) orelse return false;
+                if (self.steps >= self.sizes.len or
                     changes.len > self.edits.len - self.used or (self.edge != null and self.edge != edge)) return false;
-                const index = point.begin + self.steps;
-                if (index >= point.limit(input.len) or raw != &input[index]) return false;
+                const index = span.begin + self.steps;
+                if (index >= span.limit or raw != &input[index]) return false;
                 self.edge = edge;
                 self.sizes[self.steps] = @intCast(changes.len);
                 @memcpy(self.edits[self.used..][0..changes.len], changes);
@@ -2214,10 +2248,10 @@ pub const ExitPlan = struct {
             }
 
             fn matches(self: *const Trace, edge: *const Link, body: []const regs.AnnotatedInstruction) bool {
-                const point = edge.point orelse return false;
-                if (self.edge != edge or point.end >= body.len or point.begin + self.steps != point.limit(body.len)) return false;
+                const span = window(edge, body.len) orelse return false;
+                if (self.edge != edge or span.begin + self.steps != span.limit) return false;
                 var n: usize = 0;
-                for (self.sizes[0..self.steps], body[point.begin..][0..self.steps]) |size, item| {
+                for (self.sizes[0..self.steps], body[span.begin..][0..self.steps]) |size, item| {
                     const changes = item.delta.changes;
                     if (size != changes.len or size > self.used - n) return false;
                     for (self.edits[n..][0..size], changes) |saved, actual| if (!std.meta.eql(saved, actual)) return false;
@@ -2228,6 +2262,82 @@ pub const ExitPlan = struct {
         };
 
         const Disposition = enum { delivered, disposed, lent, read };
+
+        // A sender and its checked leaf have DIFFERENT local namespaces.
+        // Save each worker's actual opening and closing evidence separately;
+        // only the pre-bound edge and its signed formal connect the two.
+        // Never carry a Session pointer through the worker join.
+        const Projection = struct {
+            const Owner = DirectDisposition.Owner;
+            edge: ?*const Link = null,
+            opened: Owner = undefined,
+            before: u16 = 0,
+            result: ?union(enum) {
+                // The existing End.actual is the caller's final holder.
+                delivered: u32,
+                disposed: struct { holder: Owner, amount: i64 },
+            } = null,
+
+            fn open(self: *Projection, proof: Handoff) !void {
+                if (self.edge != null or proof.token.origin != proof.edge.sourceOrigin()) return error.WrongTextReceiver;
+                self.edge = proof.edge;
+                self.opened = Owner.capture(proof.token.ref, proof.token.root);
+                self.before = proof.before;
+            }
+
+            // Called only after the typed terminal, completedPrefix and
+            // ExitCoverage.seal. Require the particular disposition, not
+            // just exit() == .settled, while the ledger is still live.
+            fn finish(self: *Projection, proof: Handoff, state: *const ledger.Ledger, row: ExitCoverage.Receipt) !void {
+                const token = proof.token;
+                if (self.result != null or self.edge != proof.edge or self.before != proof.before or
+                    row.result.domain != state.session or token.ref.domain != state.session or
+                    row.result.ty != proof.edge.ty or token.origin != proof.edge.sourceOrigin()) return error.WrongTextReceiver;
+                switch (token.origin) {
+                    .heap => {
+                        if (row.result.source != .binding or row.result.source.binding.calculated != null or
+                            !token.handedTo(state, proof.edge.target)) return error.WrongTextSender;
+                        self.result = .{ .delivered = row.result.source.binding.at };
+                    },
+                    .owned_parameter => {
+                        if (row.result.source != .decimal or !token.ended(state, proof.edge.target))
+                            return error.MissingLocalDischarge;
+                        self.result = .{ .disposed = .{
+                            .holder = Owner.capture(token.ref, token.root),
+                            .amount = row.result.source.decimal,
+                        } };
+                    },
+                }
+            }
+
+            // bind() has already matched the actual input, signature and
+            // terminal. Trace checks the exact merged edits, in order.
+            fn matches(self: *const Projection, end: *const End, body: []const regs.AnnotatedInstruction) bool {
+                if (self.edge != end.edge or body.len != end.input.len or body.len == 0) return false;
+                const last = &body[body.len - 1];
+                if (last.base.kind != .return_) return false;
+                switch (self.result orelse return false) {
+                    .delivered => |result| {
+                        const actual = end.actual orelse return false;
+                        const point = end.edge.point orelse return false;
+                        return end.role == .delivered and actual.edge == end.edge and point.root == self.opened.at and
+                            self.opened.root == actual.root and self.opened.generation == actual.generation and
+                            point.begin < point.call and point.call < body.len - 1 and point.result == result and
+                            onlyChange(body[point.begin].delta.changes, point.root, 0, self.before) and
+                            Handoff.changed(point, self.before, body[point.call].delta.changes) and
+                            onlyChange(last.delta.changes, result, maskOf(.active), maskOf(.consumed));
+                    },
+                    .disposed => |drop| {
+                        return end.role == .disposed and end.actual == null and body.len == 3 and
+                            std.meta.eql(Receivers.formal(&end.signature) orelse return false, end.edge.target) and
+                            std.meta.eql(drop.holder, self.opened) and self.opened.at == 0 and
+                            self.before == maskOf(.active) and onlyChange(body[1].delta.changes, 0, self.before, maskOf(.consumed)) and
+                            last.delta.changes.len == 0 and ScalarResult.decimal(end.signature.return_ty, last.base.operands[0]) == drop.amount;
+                    },
+                }
+            }
+        };
+
         // Namespaced by this batch's exact sender. Numerical root IDs
         // and generations may coincide in two independent worker ledgers.
         // Do not retain a pointer to a worker's stack-local Session.
@@ -3074,7 +3184,15 @@ pub const ExitCoverage = struct {
     // LocalPlan.commit has already checked the exact typed delta. At
     // this call edge additionally bind the root and the read contract's
     // plain active mask, then retain the actual changes for the join.
-    pub fn committedSender(self: *const ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan, before: []const u16, changes: []const regs.RegStateChange) !void {
+    pub fn committedEndpoint(self: *const ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan, before: []const u16, changes: []const regs.RegStateChange) !void {
+        if (self.plan.receive) |*leaf| {
+            const slot = leaf.proof orelse return error.MissingTextReceiver;
+            if (slot.transfer == null) return;
+            const scope = self.current(vb) orelse return error.WrongTextDeclaration;
+            if (!std.meta.eql(scope, self.plan.scope) or slot.finished != null or slot.final != .pending or
+                !slot.trace.append(leaf, scope.input, raw, changes)) return error.WrongTextReceiver;
+            return;
+        }
         if (self.plan.send == null) return;
         const scope = self.current(vb) orelse return error.WrongTextDeclaration;
         if (!std.meta.eql(scope, self.plan.scope)) return error.WrongTextDeclaration;
@@ -3186,8 +3304,10 @@ pub const ExitCoverage = struct {
             return error.MissingTextSender;
         const token = ledger.Ledger.Single.captureAt(state, if (receiver) .owned_parameter else .heap, at) orelse return error.MissingLocalDischarge;
         const step = ExitPlan.Event{ .owner = .{ .phase = if (receiver) .formal else .local, .source = raw } };
-        if (!self.advance(scope, step, null, .{ .endpoint = .{ .edge = connection, .token = token, .before = vb.state[at] } }))
-            return error.WrongTextReceiver;
+        const proof = Handoff{ .edge = connection, .token = token, .before = vb.state[at] };
+        if (!self.advance(scope, step, null, .{ .endpoint = proof })) return error.WrongTextReceiver;
+        const slot = connection.proof orelse return error.MissingTextReceiver;
+        if (slot.transfer) |*projection| try projection.open(proof);
     }
 
     pub fn closeOwner(self: *ExitCoverage, vb: *const Context, raw: *const isa.Instruction, action: LocalPlan) !void {
@@ -3516,6 +3636,8 @@ pub const ExitCoverage = struct {
                     return error.WrongTextSender,
             };
             if (self.seal() == null or !slot.record(scope, connection, role, raw, actual)) return error.WrongTextReceiver;
+            if (slot.transfer) |*projection|
+                try projection.finish(self.completed[i] orelse return error.MissingTextReceiver, &vb.local_owners, row);
         }
     }
 
@@ -6929,6 +7051,8 @@ test "text dispatch: a one-way handoff and a formal release need distinct bound 
     var sites: [7]isa.Instruction = undefined;
     sites[2] = isa.makeInstruction(.return_, 1, 1, null, "");
     sites[2].operands[0] = .{ .text = "3" };
+    sites[6] = isa.makeInstruction(.return_, 1, 1, null, "");
+    sites[6].operands[0] = .{ .text = "balance" };
     var plans = [_]ExitPlan{
         .{ .scope = .{ .issuer = &sites, .input = sites[0..3], .decl = &leaf }, .receive = .{ .target = target, .ty = .u32 } },
         .{ .scope = .{ .issuer = &sites, .input = sites[3..], .decl = &caller }, .send = .{ .caller = caller.id, .point = TestSites.first, .target = other, .ty = .u32 } },
@@ -6937,6 +7061,9 @@ test "text dispatch: a one-way handoff and a formal release need distinct bound 
     try expect(!ExitPlan.linkCalls(&plans));
     plans[1].send.?.target = target;
     try expect(ExitPlan.linkCalls(&plans));
+    const Pair = ExitPlan.CallProof;
+    const graph = try Pair.Plan.prepare(testing.allocator, &plans, 2);
+    defer testing.allocator.free(graph.slots);
     const anchor = plans[0].endpoint(&plans, 0).?;
     const connection = plans[1].endpoint(&plans, 1).?;
     try expect(anchor != connection and connection.leaf == anchor);
@@ -6965,6 +7092,15 @@ test "text dispatch: a one-way handoff and a formal release need distinct bound 
     const evidence = LocalEvidence{ .scope = caller.id, .one_way = actual };
     try actual.confirm(evidence, &sender, &after, &changes);
     try testing.expectError(error.UnexpectedChange, actual.confirm(evidence, &sender, &after, changes[0..1]));
+    // The two independent projections deliberately have equal numerical
+    // serials. Only their bound receiver and the actual roles connect them.
+    try expect(owned.root == received.root and owned.ref.generation == received.ref.generation);
+    var edits = [_]regs.RegStateChange{
+        .{ .reg = 0, .before = 0, .after = maskOf(.active) },
+        changes[0],
+        changes[1],
+        .{ .reg = 1, .before = maskOf(.active), .after = maskOf(.consumed) },
+    };
     for ([_]Handoff{ param, actual }, 0..) |proof, i| {
         const plan = &plans[i];
         const scope = plan.scope;
@@ -6996,6 +7132,45 @@ test "text dispatch: a one-way handoff and a formal release need distinct bound 
             try expect(gate.seal() == null);
         }
         try expect(gate.record(scope, row) and gate.seal() != null);
+        const slot = proof.edge.proof.?;
+        const life = &slot.transfer.?;
+        const state = if (i == 0) &receiver else &sender;
+        const hold = if (i == 0) null else Pair.Actual.capture(connection, state, owned.ref, owned.root);
+        try expect(slot.record(scope, proof.edge, if (i == 0) .disposed else .delivered, row.terminal, hold));
+        const end = slot.resource().?;
+        var merged: [4]regs.AnnotatedInstruction = undefined;
+        const body = merged[0..scope.input.len];
+        body[1].delta = .{ .changes = if (i == 0) edits[1..2] else edits[0..1] };
+        body[2].delta = if (i == 0) regs.emptyRegStateDelta() else .{ .changes = edits[1..3] };
+        if (i == 1) body[3].delta = .{ .changes = edits[3..4] };
+        body[body.len - 1].base = row.terminal.*;
+        for (body[1..], 1..) |*item, index| {
+            try expect(!slot.trace.matches(proof.edge, body));
+            try expect(slot.trace.append(proof.edge, scope.input, &scope.input[index], item.delta.changes));
+        }
+        try expect(slot.trace.matches(proof.edge, body));
+        try life.open(proof);
+        try expect(!life.matches(end, body));
+        try testing.expectError(error.WrongTextReceiver, life.finish(proof, if (i == 0) &sender else &receiver, row));
+        try life.finish(proof, state, row);
+        try expect(life.matches(end, body));
+        var wrong = life.*;
+        wrong.opened.generation = @fromBackingInt(0);
+        try expect(!wrong.matches(end, body));
+        wrong = life.*;
+        wrong.opened.root = @fromBackingInt(0);
+        try expect(!wrong.matches(end, body));
+        wrong = life.*;
+        if (i == 0) wrong.result.?.disposed.amount += 1 else wrong.result.?.delivered = 0;
+        try expect(!wrong.matches(end, body));
+        var swapped = end.*;
+        swapped.role = if (i == 0) .delivered else .disposed;
+        try expect(!life.matches(&swapped, body));
+        swapped = end.*;
+        if (i == 0) swapped.signature.param_ids = &.{34} else swapped.actual.?.generation = @fromBackingInt(0);
+        try expect(!life.matches(&swapped, body));
+        body[1].delta = regs.emptyRegStateDelta();
+        try expect(!slot.trace.matches(proof.edge, body) and !life.matches(end, body));
     }
 }
 
