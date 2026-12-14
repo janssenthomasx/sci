@@ -1103,6 +1103,19 @@ test "text dispatch: direct numeric calls bind the actual input without a compat
         \\    amount = call @base_price(price, fee)
         \\    return amount
     ;
+    const quote =
+        \\@export quote(price: i32, fee: i32) -> i32:
+        \\    amount = call @base_price(price, fee)
+        \\    return amount
+    ;
+    const units =
+        \\@export quantity(units: u32) -> u32:
+        \\    count = call @shipped(units)
+        \\    return count
+        \\
+        \\@shipped(items: u32) -> u32:
+        \\    return items
+    ;
     for ([_][]const u8{
         caller ++ "\n\n" ++ leaf,   leaf ++ "\n\n" ++ caller,
         caller ++ "\n\n" ++ copied, copied ++ "\n\n" ++ caller,
@@ -1122,6 +1135,34 @@ test "text dispatch: direct numeric calls bind the actual input without a compat
             try expect(samples[0].batch == null and samples[0].expected == null and samples[0].projection == null);
             try expect(samples[0].observed_input == null);
             try std.testing.expectEqual(@as(?u32, 1), samples[0].signed_input);
+        }
+    }
+
+    // The two callers share one dependency, not one inverse mapping.
+    // Arrange a second, shorter mapping between them in the other order.
+    for ([_][]const u8{
+        caller ++ "\n\n" ++ leaf ++ "\n\n" ++ quote,
+        copied ++ "\n\n" ++ quote ++ "\n\n" ++ units ++ "\n\n" ++ caller,
+    }, 0..) |source, id| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var samples = [_]DispositionSample{
+                .{ .declaration = if (id == 0) 0 else 4, .offset = 1 },
+                .{ .declaration = if (id == 0) 2 else 1, .offset = 1 },
+                .{ .declaration = 2, .offset = 1 },
+            };
+            const actual = samples[0 .. 2 + id];
+            var out = switch (try verifyPlanned(a, flat.instructions, flat.const_decls, .{ .jobs = jobs }, actual)) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            try out.admission.requireStrict(flat.instructions, &out.checked);
+            for (actual, 0..) |sample, i| {
+                try expect(sample.observed_input == null);
+                try std.testing.expectEqual(@as(?u32, @intFromBool(i == 0)), sample.signed_input);
+            }
         }
     }
 }

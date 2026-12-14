@@ -1535,8 +1535,8 @@ pub const ExitPlan = struct {
     following: ?Link = null,
     receive: ?Link = null,
 
-    // Just one ordinary value edge per batch. Each end still has its
-    // own worker; only the sender fills the two inverse argument maps.
+    // At most one ordinary value edge per caller. The sender alone
+    // fills its two inverse maps, even when callers share a leaf.
     const ValueEdge = struct {
         target: u32,
         proof: ?*CallProof = null,
@@ -2408,10 +2408,9 @@ pub const ExitPlan = struct {
     }
 
     pub fn receiptCount(self: *const ExitPlan) usize {
-        // The second node depends on the existing local declaration
-        // of the first. Do not turn it into a receiver authority.
-        if (self.plain != null) return 2;
-        return if (self.leaf != null or self.adjacent != null) 1 else self.endpointCount();
+        // Count the endpoints owned by this worker. Dependencies on
+        // existing local terminals are interned once per graph below.
+        return if (self.plain != null or self.leaf != null or self.adjacent != null) 1 else self.endpointCount();
     }
 
     fn receiverSlot(self: *const ExitPlan) ?*CallProof {
@@ -2638,10 +2637,9 @@ pub const ExitPlan = struct {
     /// Return the declaration whose obligation could not be linked,
     /// from the actual pass (not a second name or call-site scan).
     pub fn linkCallsOrGap(plans: []ExitPlan) ?usize {
-        var has_plain = false;
         for (plans, 0..) |*plan, i| {
             if (plan.plain) |edge| {
-                if (has_plain or edge.target == i or edge.target >= plans.len or plan.link() != null or
+                if (edge.target == i or edge.target >= plans.len or plan.link() != null or
                     plan.leaf != null or plan.adjacent != null or plan.following != null) return i;
                 const to = &plans[edge.target];
                 if (plan.scope.issuer != to.scope.issuer or to.scope.decl.id != edge.target or
@@ -2649,7 +2647,6 @@ pub const ExitPlan = struct {
                 for ([_][]const isa.Instruction{ plan.scope.input, to.scope.input }) |body| {
                     for (body) |op| if (op.package_identity != null or op.package_source_sha256 != null) return i;
                 }
-                has_plain = true;
                 continue;
             }
             if (plan.leaf != null or plan.adjacent != null) {
@@ -2714,7 +2711,7 @@ pub const ExitPlan = struct {
 
     fn attach(self: *ExitPlan, slots: []CallProof) void {
         if (self.plain) |*sender| {
-            sender.proof = &slots[1];
+            sender.proof = &slots[0];
             return;
         }
         if (self.leaf != null or self.adjacent != null) {
@@ -2749,6 +2746,7 @@ pub const ExitPlan = struct {
             index: ?usize = null,
             definition: ?u32 = null, // one declared sink or local leaf
             local: ?*const LocalDeclaration = null,
+            window: ?struct { caller: u32, start: usize } = null,
             edge: ?*const Link = null,
             recipient: ?*CallProof = null,
             earlier: ?*CallProof = null,
@@ -2777,39 +2775,61 @@ pub const ExitPlan = struct {
             }
 
             pub fn prepare(allocator: std.mem.Allocator, plans: []ExitPlan, count: usize) !Plan {
-                const slots = try allocator.alloc(CallProof, count);
+                // A leaf's declaration, not its name or signature shape,
+                // identifies its dependency. Only the index is shared.
+                var leaves: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+                defer leaves.deinit(allocator);
+                var width: usize = 0;
+                if (count != 0) for (plans, 0..) |*p, id| {
+                    const edge = p.plain orelse continue;
+                    const n = p.scope.decl.params.len;
+                    if (edge.target >= plans.len or edge.target == id or p.scope.decl.id != id or n == 0)
+                        return error.WrongTextReceiver;
+                    const index = leaves.count();
+                    const found = try leaves.getOrPut(allocator, edge.target);
+                    if (!found.found_existing) found.value_ptr.* = index;
+                    width = std.math.add(usize, width, n) catch return error.WrongTextReceiver;
+                };
+                const total = std.math.add(usize, count, leaves.count()) catch return error.WrongTextReceiver;
+                const slots = try allocator.alloc(CallProof, total);
                 errdefer allocator.free(slots);
                 @memset(slots, .{});
-                var at: usize = 0;
+                var it = leaves.iterator();
+                while (it.next()) |entry| {
+                    const target = entry.key_ptr.*;
+                    slots[entry.value_ptr.*].node = .{
+                        .definition = target,
+                        .local = plans[target].local_declaration orelse return error.MissingTextDeclaration,
+                    };
+                }
+                var at: usize = leaves.count();
                 for (plans) |*p| {
                     const n = p.receiptCount();
                     if (n > slots.len - at) return error.MissingTextReceiver;
                     if (n != 0) p.attach(slots[at..][0..n]);
                     at += n;
                 }
-                if (at != count) return error.MissingTextReceiver;
+                if (at != slots.len) return error.MissingTextReceiver;
                 // Attach every endpoint first: either declaration may be
                 // later in the input. Ordering cannot create a receiver.
-                var positions: []u32 = &.{};
+                const positions = try allocator.alloc(u32, width);
                 errdefer allocator.free(positions);
-                var arguments: []PlainValue.Argument = &.{};
+                const arguments = try allocator.alloc(PlainValue.Argument, width);
                 errdefer allocator.free(arguments);
-                at = 0;
+                @memset(positions, std.math.maxInt(u32));
+                for (arguments) |*arg| arg.position = std.math.maxInt(u32);
+                var start: usize = 0;
+                at = leaves.count();
                 for (plans, 0..) |*p, id| {
                     if (p.plain) |*edge| {
-                        if (positions.len != 0 or edge.target >= plans.len or edge.target == id or
-                            edge.proof != &slots[at + 1] or p.scope.decl.params.len == 0) return error.WrongTextReceiver;
-                        const target = &plans[edge.target];
-                        const local = target.local_declaration orelse return error.MissingTextDeclaration;
-                        slots[at].node = .{ .definition = edge.target, .local = local };
-                        slots[at + 1].node.recipient = &slots[at];
-                        positions = try allocator.alloc(u32, p.scope.decl.params.len);
-                        arguments = try allocator.alloc(PlainValue.Argument, positions.len);
-                        @memset(positions, std.math.maxInt(u32));
-                        for (arguments) |*arg| arg.position = std.math.maxInt(u32);
-                        edge.positions = positions;
-                        edge.arguments = arguments;
-                        at += 2;
+                        const n = p.scope.decl.params.len;
+                        if (edge.proof != &slots[at] or n > width - start) return error.WrongTextReceiver;
+                        slots[at].node.recipient = &slots[leaves.get(edge.target) orelse return error.MissingTextReceiver];
+                        slots[at].node.window = .{ .caller = @intCast(id), .start = start };
+                        edge.positions = positions[start..][0..n];
+                        edge.arguments = arguments[start..][0..n];
+                        start += n;
+                        at += 1;
                         continue;
                     }
                     if (p.scalar_proof) |sender| {
@@ -2846,6 +2866,7 @@ pub const ExitPlan = struct {
                         at += 1;
                     }
                 }
+                if (start != width or at != slots.len) return error.MissingTextReceiver;
                 return .{ .slots = slots, .first = try order(slots), .positions = positions, .arguments = arguments };
             }
 
@@ -2962,6 +2983,19 @@ pub const ExitPlan = struct {
                 };
             }
 
+            // Match both worker slices and the receipt to this exact
+            // pre-routed window. Equal arity or equal values never suffice.
+            fn ownsWindow(self: Plan, slot: *const CallProof, sender: ValueEdge, value: *const PlainValue) bool {
+                const w = slot.node.window orelse return false;
+                const n = value.signature.params.len;
+                if (sender.proof != slot or w.caller != value.signature.id or n == 0 or
+                    self.positions.len != self.arguments.len or w.start > self.positions.len or
+                    n > self.positions.len - w.start) return false;
+                return std.meta.eql(sender.positions, self.positions[w.start..][0..n]) and
+                    std.meta.eql(sender.arguments, self.arguments[w.start..][0..n]) and
+                    std.meta.eql(value.arguments, @as([]const PlainValue.Argument, sender.arguments));
+            }
+
             /// Workers have joined and the complete annotations match
             /// the source. Check the actual declaration, body and exit
             /// exactly once for each planned instance, in dependency order.
@@ -2991,16 +3025,14 @@ pub const ExitPlan = struct {
                     if (receipt.* == .value) {
                         const sender = bound.plan.plain orelse return false;
                         const target = node.recipient orelse return false;
-                        if (target.node.definition != sender.target or sender.proof != slot or
+                        if (target.node.definition != sender.target or !self.ownsWindow(slot, sender, &receipt.value) or
                             node.definition != null or node.edge != null or node.earlier != null or slot.prior != null or
-                            !std.meta.eql(sender.positions, self.positions) or !std.meta.eql(sender.arguments, self.arguments) or
-                            !std.meta.eql(receipt.value.arguments, @as([]const PlainValue.Argument, self.arguments)) or
                             bound.plan.scope.input.len != 3) return false;
                         const source = receipt.value.origin(.{
                             .issuer = issuer,
                             .call = &bound.plan.scope.input[1],
                             .target = sender.target,
-                            .slots = self.positions,
+                            .slots = sender.positions,
                         }, input, result) orelse return false;
                         slot.final = .{ .value = source };
                         continue;
@@ -6471,7 +6503,7 @@ test "text dispatch: ordinary value relation needs an exact local leaf and disti
     // Bind that same relation to the real dependency resolver. A
     // predeclared slot is not a worker result. An unrelated leaf or
     // a second redemption must not stand in for this invocation.
-    const graph = try ExitPlan.CallProof.Plan.prepare(testing.allocator, &plans, 2);
+    const graph = try ExitPlan.CallProof.Plan.prepare(testing.allocator, &plans, 1);
     defer graph.deinit(testing.allocator);
     @memcpy(graph.positions, resolved.slots);
     @memcpy(graph.arguments, &arguments);
@@ -6540,6 +6572,62 @@ test "text dispatch: ordinary value relation needs an exact local leaf and disti
         body[at].delta = delta;
     }
     try expect(old.finished == null and old.final == .pending);
+
+    // Reuse the abstract relation twice with the same local numbers,
+    // types and argument contents. Only the original leaf is shareable.
+    var headers = decls ++ [_]sig.FunctionSig{decls[0]};
+    headers[2].id = 2;
+    headers[2].name = "quote";
+    headers[2].entry_inst_idx = sites.len;
+    var rows = sites ++ sites[0..3].*;
+    var annotations = body ++ body[0..3].*;
+    var offsets = [_]usize{ 0, 3, 5 };
+    owner.function_starts.items = &offsets;
+    merged.function_sigs = &headers;
+    merged.annotated = &annotations;
+    var local: ExitPlan.LocalDeclaration = .{};
+    var shared = [_]ExitPlan{
+        .{ .scope = .{ .issuer = &owner, .input = rows[0..3], .decl = &headers[0] }, .plain = .{ .target = 1 }, .named_result = 13 },
+        .{ .scope = .{ .issuer = &owner, .input = rows[3..5], .decl = &headers[1] }, .named_result = 32, .local_declaration = &local },
+        .{ .scope = .{ .issuer = &owner, .input = rows[5..], .decl = &headers[2] }, .plain = .{ .target = 1 }, .named_result = 13 },
+    };
+    owner.exit_plans = &shared;
+    const batch = try ExitPlan.CallProof.Plan.prepare(testing.allocator, &shared, 2);
+    defer batch.deinit(testing.allocator);
+    try expect(batch.slots.len == 3 and batch.positions.len == 4 and batch.arguments.len == 4);
+    try local.record(shared[1].scope, &rows[4], leaf.end.?.original);
+    for ([_]usize{ 0, 2 }) |id| {
+        const call_edge = shared[id].plain.?;
+        @memcpy(call_edge.positions, resolved.slots);
+        @memcpy(call_edge.arguments, &arguments);
+        var value = edge;
+        value.signature = headers[id];
+        value.input = shared[id].scope.input;
+        value.terminal = &value.input[2];
+        value.leaf = &local;
+        value.arguments = call_edge.arguments;
+        call_edge.proof.?.finished = .{ .value = value };
+        try expect(batch.ownsWindow(call_edge.proof.?, call_edge, &value));
+    }
+    const left = shared[0].plain.?;
+    const right = shared[2].plain.?;
+    const first = left.proof.?;
+    const second = right.proof.?;
+    try expect(first != second and first.node.recipient == second.node.recipient);
+    try expect(left.positions.ptr + left.positions.len == right.positions.ptr);
+    try expect(left.arguments.ptr + left.arguments.len == right.arguments.ptr);
+    var mixed = right;
+    mixed.positions = left.positions;
+    try expect(!batch.ownsWindow(second, mixed, &second.finished.?.value));
+    mixed = right;
+    mixed.arguments = left.arguments;
+    try expect(!batch.ownsWindow(second, mixed, &second.finished.?.value));
+    try expect(!batch.ownsWindow(second, right, &first.finished.?.value));
+    // Even equal argument bytes in another caller's receipt cannot
+    // complete this batch. The first is consumed; the second isn't.
+    second.finished.?.value.arguments = left.arguments;
+    try expect(!batch.resolve(&owner, &rows, &merged));
+    try expect(first.final == .value and second.final == .pending and !batch.ready(first));
 }
 
 test "text dispatch: leaf projection keeps the selected copy in its original session and span" {

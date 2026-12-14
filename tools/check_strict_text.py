@@ -91,6 +91,12 @@ INVOICE = """@export invoice(fee: i32, price: i32) -> i32:
 INTEGER_CALLS = {
     "plain-call": (INVOICE + "    return base\n", None),
     "plain-call-copy": (INVOICE + "    quoted = base\n    return quoted\n", None),
+    "plain-shared": (INVOICE + """    return base
+
+@export quote(price: i32, fee: i32) -> i32:
+    amount = call @base_price(price, fee)
+    return amount
+""", None),
     "plain-caller-copy": ("""@export invoice(fee: i32, price: i32) -> i32:
     amount = call @base_price(price, fee)
     billed = amount
