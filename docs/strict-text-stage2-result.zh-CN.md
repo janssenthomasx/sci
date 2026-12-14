@@ -144,6 +144,18 @@ python3 tools/check_strict_text.py --stage2 --sa "$SA_OFF" --baseline "$PARENT_O
 - LLVM 开合计 **38 对、100 组**，关时仅 check **12 对、28 组**。定向 Zig 测试 Debug、ReleaseSafe 各 12/12（含装载项），用[纯状态](../src/verifier/text_effects.zig#L5350-L5401)区分选错槽、返回类型不符、未选输入与冻结记录不符和逻辑值。
 - 另对 `typed-copy` 以 `-g` 和 jobs=1 生成对象及 bitcode，前版默认和本版严格逐字相同。IR 从第二参数经本地副本返回 32 位原值；LLVM 的 `i32` 本身不能证明符号，源类型由声明与上述逐槽证明核对。不执行目标，不据此推断多参数调用、运行时、平台 CI 或阶段通过。
 
+### 7.3 不带 `?` 的普通内部按值调用：缺少跨声明的来源凭证
+
+只读对照 [b8d78d4f](https://github.com/layola13/sci/commit/b8d78d4fe9e22cf207c1988c7dd954c71da0d6b7)。第 7.2 节能证明**叶函数自身**返回了哪个整数值，不能据此证明某次调用返回了调用方的哪一个实参。这里说的是同一模块内无资源、无运算的普通直接调用，不含 `?`。未扩签、未新增调用样例或运行结果。
+
+|环节|已有依据|不能据此推出|
+|---|---|---|
+|叶内的值|[逐槽冻结及终结](https://github.com/layola13/sci/blob/b8d78d4fe9e22cf207c1988c7dd954c71da0d6b7/src/verifier/text_effects.zig#L4337-L4436)核对当前声明、原输入、唯一返回值与其余活槽。[一层复制](https://github.com/layola13/sci/blob/b8d78d4fe9e22cf207c1988c7dd954c71da0d6b7/src/verifier/text_forward.zig#L200-L217)提交时保存新绑定。|[本地终结收据](https://github.com/layola13/sci/blob/b8d78d4fe9e22cf207c1988c7dd954c71da0d6b7/src/verifier/text_effects.zig#L938-L954)只带本批、签名、指令片段与终点；没有独立交付所选原形参序号和复制来源。|
+|调用现场|[实参解析与逐项检查](https://github.com/layola13/sci/blob/b8d78d4fe9e22cf207c1988c7dd954c71da0d6b7/src/verifier/verify_body_arms_call_return.zig#L67-L170)校验参数个数、前缀与可读性；[目标槽初始化](https://github.com/layola13/sci/blob/b8d78d4fe9e22cf207c1988c7dd954c71da0d6b7/src/verifier/verify_body_arms_call_return.zig#L263-L298)可标为标量。|可读、同宽或标量标志都不是实参到形参的精确类型与位置凭证。不能从返回类型反推选中来源。|
+|依赖与合批|[普通调用选路](https://github.com/layola13/sci/blob/b8d78d4fe9e22cf207c1988c7dd954c71da0d6b7/src/verifier/text_effects.zig#L3117-L3123)使用[资源合同](https://github.com/layola13/sci/blob/b8d78d4fe9e22cf207c1988c7dd954c71da0d6b7/src/verifier/text_effects.zig#L1995-L2028)；现有[标量叶合同](https://github.com/layola13/sci/blob/b8d78d4fe9e22cf207c1988c7dd954c71da0d6b7/src/verifier/text_effects.zig#L341-L354)和[两端配对](https://github.com/layola13/sci/blob/b8d78d4fe9e22cf207c1988c7dd954c71da0d6b7/src/verifier/text_effects.zig#L2800-L2849)只用于可失败的单输入叶与相邻 `?`。[最终合批](https://github.com/layola13/sci/blob/b8d78d4fe9e22cf207c1988c7dd954c71da0d6b7/src/verifier/text_schedule.zig#L625-L641)在逐条核对后按依赖顺序解析。|依赖顺序本身不产生新边。普通本地叶没有这类边收据，不能套用资源接管或可失败结果的凭证。|
+
+**下一项可独立验证的条件（尚未实现）：** 在真实终结时为既有纯整数叶保留本批声明、原形参序号/符号/类型、最终槽；涉及副本时，还需保留已经核验的复制来源。先用抽象对照区分同型不同位置和相同局部编号的不同声明，不改变准入。随后才可能由调用点在已解析实参仍存活时按参数顺序核对本轮实参、绑定新结果，把实际写入与唯一返回增量交给[原依赖计划](https://github.com/layola13/sci/blob/b8d78d4fe9e22cf207c1988c7dd954c71da0d6b7/src/verifier/text_effects.zig#L2372-L2392)复核。**任一对应缺失、跨批、错位、错型或缺真实终结，都不能签证。** 不从合批后的裸注解反造来源，也不把递归、间接调用、外部或类型转换纳入这个结论。
+
 ## 8. 处置证明在哪里结束？
 
 只读核对 [2388244a](https://github.com/layola13/sci/commit/2388244ab8a6c4d840edb34ca02b3db01f98f46c)（树 `a383bb3800916fa8f7ef007bbf220ecb4591a26e`）的既有严格域。**SA 能核对一条路径该由谁结清；本机编译器领取的注解不是一张已经执行的释放清单。** 下文的“释放”仅指已证的语义动作。
