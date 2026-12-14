@@ -932,6 +932,28 @@ pub const ExitPlan = struct {
         decl: *const sig.FunctionSig,
     };
 
+    // Call endpoints already carry this evidence. For each other body,
+    // publish a shallow header only at its final verified terminal. The
+    // nested slices belong to the transferred signature, not the worker.
+    pub const LocalDeclaration = struct {
+        end: ?struct {
+            issuer: *const anyopaque,
+            signature: sig.FunctionSig,
+            input: []const isa.Instruction,
+            terminal: *const isa.Instruction,
+        } = null,
+
+        fn record(self: *LocalDeclaration, scope: Scope, terminal: *const isa.Instruction) !void {
+            if (self.end != null) return error.DuplicateTextDeclaration;
+            self.end = .{ .issuer = scope.issuer, .signature = scope.decl.*, .input = scope.input, .terminal = terminal };
+        }
+
+        pub fn require(self: *const LocalDeclaration, transferred: Scope) !void {
+            const receipt = if (self.end) |*end| end else return error.MissingTextDeclaration;
+            if (!CallProof.matchesScope(receipt, transferred)) return error.WrongTextDeclaration;
+        }
+    };
+
     /// A failed *selection* obligation, never a verifier verdict. Offsets
     /// are relative to the current declaration, including its header. A
     /// composite domain (e.g. a loop) is anchored to its entry, not to a
@@ -1116,6 +1138,7 @@ pub const ExitPlan = struct {
         return ops[1].label;
     }
     scope: Scope,
+    local_declaration: ?*LocalDeclaration = null,
     // Only a routing expectation. A fresh typed delta, an exact producer
     // event and its immediately adjacent return must all confirm it.
     calculation: ?Calculation = null,
@@ -4069,6 +4092,11 @@ pub const ExitCoverage = struct {
                 .visit => |*projection| try projection.finish(self.read[i] orelse return error.MissingTextReceiver, &vb.local_owners, row),
             }
         }
+        // The first terminal of a split is not the end of its body.
+        // The joined walk must still independently accept every edge.
+        if (self.plan.local_declaration) |slot| {
+            if (self.seal()) |sealed| try slot.record(sealed, raw);
+        }
     }
 
     fn checkedQuestion(self: *const ExitCoverage, row: Receipt) ?ExitPlan.Adjacent {
@@ -5034,6 +5062,47 @@ pub fn planLocal(state: *const ledger.Ledger, item: *const isa.Instruction, befo
     if (action) |a| return .{ .action = a };
     if (why != .no_resource) return error.MissingProof;
     return .no_resource;
+}
+
+test "text dispatch: local declaration receipts follow transferred headers, not ordinals" {
+    // Abstract declaration identities. No body is parsed or executed.
+    const issuers = [_]u8{ 0, 0 };
+    const ids = [_]u32{ 17, 17 };
+    const tags: [2]isa.Instruction = @splat(isa.makeInstruction(.return_, 1, 1, null, ""));
+    const decl = sig.FunctionSig{
+        .id = 0,
+        .name = "quote",
+        .params = &.{},
+        .kind = .exported,
+        .return_cap = null,
+        .return_ty = .i64,
+        .entry_inst_idx = 0,
+        .is_ffi_wrapper = false,
+        .reg_ids = ids[0..1],
+    };
+    const worker = ExitPlan.Scope{ .issuer = &issuers[0], .input = &tags, .decl = &decl };
+    var moved = decl;
+    const current = ExitPlan.Scope{ .issuer = worker.issuer, .input = worker.input, .decl = &moved };
+    var receipt: ExitPlan.LocalDeclaration = .{};
+    try testing.expectError(error.MissingTextDeclaration, receipt.require(current));
+    try receipt.record(worker, &tags[1]);
+    try testing.expectError(error.DuplicateTextDeclaration, receipt.record(worker, &tags[1]));
+    try receipt.require(current);
+    moved.return_ty = .u64;
+    try testing.expectError(error.WrongTextDeclaration, receipt.require(current));
+    moved = decl;
+    moved.reg_ids = ids[1..];
+    try testing.expectError(error.WrongTextDeclaration, receipt.require(current));
+    moved = decl;
+    var other = current;
+    other.issuer = &issuers[1];
+    try testing.expectError(error.WrongTextDeclaration, receipt.require(other));
+    other = current;
+    other.input = tags[1..];
+    try testing.expectError(error.WrongTextDeclaration, receipt.require(other));
+    var partial: ExitPlan.LocalDeclaration = .{};
+    try partial.record(worker, &tags[0]);
+    try testing.expectError(error.WrongTextDeclaration, partial.require(current));
 }
 
 test "text dispatch: a numeric operation needs an exact producer and a fresh typed delta" {

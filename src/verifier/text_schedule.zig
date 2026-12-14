@@ -361,6 +361,7 @@ pub const Selection = union(enum) {
         input: []const isa.Instruction,
         plans: []const effects.ExitPlan,
         calls: effects.ExitPlan.CallProof.Plan,
+        local_declarations: []effects.ExitPlan.LocalDeclaration,
         dispositions: []effects.ExitPlan.DirectDisposition,
         values: []effects.ExitPlan.ValueDelta,
         traces: []effects.ExitPlan.SharedTrace,
@@ -371,6 +372,7 @@ pub const Selection = union(enum) {
     pub fn deinit(self: Selection, allocator: std.mem.Allocator) void {
         if (self == .strict) {
             allocator.free(self.strict.calls.slots);
+            allocator.free(self.strict.local_declarations);
             allocator.free(self.strict.dispositions);
             allocator.free(self.strict.values);
             allocator.free(self.strict.traces);
@@ -404,6 +406,7 @@ pub const Selection = union(enum) {
         var loop_count: usize = 0;
         var pairs: usize = 0;
         var receipts: usize = 0;
+        var locals: usize = 0;
         var changes: usize = 0;
         var value_count: usize = 0;
         var joins: usize = 0;
@@ -431,6 +434,7 @@ pub const Selection = union(enum) {
                 pairs += shape.temporary_pairs;
             }
             receipts += goal.receiptCount();
+            if (goal.receiptCount() == 0) locals += 1;
             if (goal.direct) |direct| {
                 changes += direct.count;
                 if (direct.values) |values| value_count += values.count;
@@ -441,6 +445,17 @@ pub const Selection = union(enum) {
             return origin.outside(.{ .call_link = .{ .ordinal = i, .start = starts[i] } });
         };
         if (loop_count != 0 and starts.len > 1) if (try labelGap(allocator, input)) |gap| return origin.outside(gap);
+        // One writer per local declaration. Call endpoints already bind
+        // their own signature during resolution, including scalar leaves.
+        const local_declarations = try allocator.alloc(effects.ExitPlan.LocalDeclaration, locals);
+        errdefer allocator.free(local_declarations);
+        @memset(local_declarations, .{});
+        var next_local: usize = 0;
+        for (plans) |*plan| {
+            if (plan.receiptCount() != 0) continue;
+            plan.local_declaration = &local_declarations[next_local];
+            next_local += 1;
+        }
         const dispositions = try allocator.alloc(effects.ExitPlan.DirectDisposition, changes);
         errdefer allocator.free(dispositions);
         @memset(dispositions, .{});
@@ -488,6 +503,7 @@ pub const Selection = union(enum) {
             .input = input,
             .plans = plans,
             .calls = calls,
+            .local_declarations = local_declarations,
             .dispositions = dispositions,
             .values = value_edits,
             .traces = traces,
@@ -547,11 +563,21 @@ pub const Selection = union(enum) {
                 if (result.annotated.len != plan.input.len or starts.len == 0 or plan.plans.len != starts.len or
                     result.function_sigs.len != starts.len or result.const_decls.len != 0) return error.WrongTextAdmission;
                 var all_straight = true;
+                var remaining_locals = plan.local_declarations;
                 for (result.function_sigs, starts, 0..) |*decl, start, i| {
                     if (decl.id != i or plan.issuer.sig_index_by_name.get(decl.name) != i)
                         return error.WrongTextDeclaration;
                     const end = if (i + 1 < starts.len) starts[i + 1] else plan.input.len;
                     if (start >= end or end > plan.input.len or (i == 0 and start != 0)) return error.WrongTextDeclaration;
+                    // Never follow the old header pointer after toOwnedSlice.
+                    // The live signature must match the worker's final one.
+                    const goal = &plan.plans[i];
+                    if (goal.receiptCount() == 0) {
+                        if (remaining_locals.len == 0 or goal.local_declaration != &remaining_locals[0])
+                            return error.MissingTextDeclaration;
+                        try remaining_locals[0].require(.{ .issuer = plan.issuer, .input = plan.input[start..end], .decl = decl });
+                        remaining_locals = remaining_locals[1..];
+                    } else if (goal.local_declaration != null) return error.WrongTextDeclaration;
                     const direct = plan.plans[i].direct;
                     var pending: []const effects.ExitPlan.DirectDisposition = if (direct) |d| d.slots else &.{};
                     const values = if (direct) |d| d.values else null;
@@ -604,6 +630,7 @@ pub const Selection = union(enum) {
                     try plan.plans[i].requireSharedTrace();
                     try plan.plans[i].requireLoopTrace();
                 }
+                if (remaining_locals.len != 0) return error.WrongTextDeclaration;
                 // Only after the complete source and all typed bodies
                 // match. Follow the pre-bound dependencies, not declaration
                 // order or worker completion order.
