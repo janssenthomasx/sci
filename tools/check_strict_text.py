@@ -4,7 +4,7 @@
     python3 tools/check_strict_text.py --sa ./zig-out/bin/sa
     # Optionally add --baseline /path/to/prior/sa (same toolchain and flags),
     # or --check-only to exercise check without an LLVM backend.
-    # Add --stage2 for the signed-body matrix with matched --jobs 1 and 2.
+    # Add --stage2 for the matched --jobs 1 and 2 admission matrix.
     # Or --normal-exit for a single static observation (Zig 0.17 / GNU
     # readelf, x86-64 Linux, host LLVM 14, no linking or target execution).
 
@@ -45,6 +45,34 @@ ENTRY = """
     return 0
 """
 PRODUCTS = {"build-obj": "orders.o", "build-exe": "orders", "build-lib": "liborders.a"}
+
+# These are local projections, not calls. All are legal in default mode.
+# Keep each uncovered contract in a separate module so the first gap
+# cannot mask another. Locations count the declaration as instruction 0.
+INTEGER_PROJECTIONS = {
+    "project": ("""@export base_price(base: i32, tax: i32) -> i32:
+    return base
+
+@export final_fee(cost: i64, fee: i64) -> i64:
+    return fee
+
+@export middle_order(packed: u16, shipped: u16, due: u16) -> u16:
+    return shipped
+
+@export pick_quantity(packed: u32, shipped: u32, due: u32) -> u32:
+    amount = shipped
+    return amount
+""", None),
+    "different-width": ("""@export small_fee(base: u64, tax: u32) -> u32:
+    return tax
+""", ("scalar_contract", 0)),
+    "different-sign": ("""@export signed_fee(base: u32, tax: i32) -> i32:
+    return tax
+""", ("scalar_contract", 0)),
+    "unrelated-literal": ("""@export set_fee(base: i32, tax: i32) -> i32:
+    return 7
+""", ("result_binding", 1)),
+}
 
 
 # Ordinary positive controls from src/verifier/text_schedule.zig. The CLI
@@ -165,16 +193,18 @@ def outputs(folder, *, metadata=False):
     return result
 
 
-def exercise(folder, args, verb, case, jobs, incremental, *, paired_source=None):
+def exercise(folder, args, verb, case, jobs, incremental, *, paired_source=None, missing=None):
     folder.mkdir()
     (folder / "scratch").mkdir()
     out = folder / "out"
     out.mkdir()
     native = verb != "check"
-    permitted = case == "signed"
     source = paired_source
     if source is None:
         source = CHARGE + BODIES[case] + (ENTRY if verb == "build-exe" else "")
+        if case == "compatible":
+            missing = ("result_binding", 4)
+    permitted = missing is None
     (folder / "orders.sa").write_text(source, encoding="utf-8")
     flags = [verb, "orders.sa", "--json", "--jobs", str(jobs)]
     if verb == "build-lib":
@@ -204,7 +234,7 @@ def exercise(folder, args, verb, case, jobs, incremental, *, paired_source=None)
             err = report["error"]
             require(not p.stdout and report["status"] == "error" and
                     err["name"] == "MissingStrictTextPermit" and
-                    err["reason"] == "result_binding" and err["instruction_index"] == 4,
+                    (err["reason"], err["instruction_index"]) == missing,
                     f"{context}: unexpected refusal: {report}")
             require(outputs(out, metadata=True) == before, f"{context}: refusal changed output")
             return
@@ -252,7 +282,7 @@ def exercise(folder, args, verb, case, jobs, incremental, *, paired_source=None)
         baseline = run(args.baseline, "baseline default", False)
         require(default == baseline, f"{folder.name}: default changed relative to baseline")
     print(f"ok {folder.name}: jobs={jobs}, default accepted, strict cold/warm " +
-          ("matched" if permitted else "refused (result_binding)"), flush=True)
+          ("matched" if permitted else f"refused ({missing[0]} at {missing[1]})"), flush=True)
     return default
 
 
@@ -260,19 +290,24 @@ def acceptance(root, args, modes):
     pairs = 0
     for verb, incremental in modes:
         if verb == "build-exe":
-            cases = {"mixed": FORK + EXPRESS + BASIC + ENTRY}
+            cases = {"mixed": FORK + EXPRESS + BASIC}
         elif incremental or verb == "build-lib":
             cases = {"mixed": MIXED}
         else:
             cases = STAGE2
-        for label, source in cases.items():
+        paired = {key: (body, None) for key, body in cases.items()}
+        if not incremental:
+            paired.update(INTEGER_PROJECTIONS)
+        for label, (source, missing) in paired.items():
+            if verb == "build-exe":
+                source += ENTRY
             name = f"stage2-{verb}-{label}" + ("-incremental" if incremental else "")
             folder = root / name
             # Same absolute source/output paths for both runs; moving the
             # complete project aside gives each a fresh local cache.
-            first = exercise(folder, args, verb, "signed", 1, incremental, paired_source=source)
+            first = exercise(folder, args, verb, label, 1, incremental, paired_source=source, missing=missing)
             folder.rename(root / (name + "-j1"))
-            second = exercise(folder, args, verb, "signed", 2, incremental, paired_source=source)
+            second = exercise(folder, args, verb, label, 2, incremental, paired_source=source, missing=missing)
             require(first == second, f"{name}: jobs=1/2 mismatch")
             detail = "check metrics" if verb == "check" else f"{len(first)} output files"
             print(f"paired {name}: {detail} matched", flush=True)
@@ -387,7 +422,7 @@ def main():
     cli.add_argument("--work-dir", type=Path, default=Path.cwd())
     cli.add_argument("--check-only", action="store_true")
     cli.add_argument("--stage2", action="store_true",
-                     help="also compare signed modules at identical optimization across jobs=1/2")
+                     help="also compare signed and compatibility-only modules at identical optimization across jobs=1/2")
     cli.add_argument("--normal-exit", action="store_true",
                      help="only inspect a known debug object and bitcode (Linux x86-64, Zig 0.17, GNU readelf)")
     args = cli.parse_args()

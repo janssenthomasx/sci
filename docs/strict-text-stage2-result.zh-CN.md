@@ -98,7 +98,7 @@ python3 tools/check_strict_text.py --sa "$SA_OFF" --baseline "$PARENT_OFF" --wor
 
 ## 7. 一次复跑本机准入矩阵（第二阶段，非运行时验收）
 
-编译器基线 [fd2f1f1d](https://github.com/layola13/sci/commit/fd2f1f1dc02d667d05060727492b9a3f721d08e2)，树 `466a3b5e6a0723e1ba55ede51109baef5039e4a6`。本节只增补[随仓验收脚本](../tools/check_strict_text.py)与说明，编译器源码不变。按第 4 节准备同一工具链的可信编译器及空闲工作目录，显式运行：
+下表是编译器基线 [fd2f1f1d](https://github.com/layola13/sci/commit/fd2f1f1dc02d667d05060727492b9a3f721d08e2)，树 `466a3b5e6a0723e1ba55ede51109baef5039e4a6` 的历史结果。复跑旧范围使用[未加多参组的脚本](https://github.com/layola13/sci/blob/8c582e9a327527b27ad138d3dc25063b6d888c41/tools/check_strict_text.py)；[当前脚本](../tools/check_strict_text.py)要求第 7.1 节的编译器。按第 4 节准备同一工具链的可信编译器及空闲工作目录，显式运行：
 
 ```sh
 python3 tools/check_strict_text.py --stage2 --sa "$SA_ON" --baseline "$PARENT_ON" --work-dir "$WORK"
@@ -116,6 +116,23 @@ python3 tools/check_strict_text.py --stage2 --sa "$SA_OFF" --baseline "$PARENT_O
 本机显式回归：LLVM 开 18 对、合计 60 组（原 24 + 36），关时仅 check 7 对、合计 18 组（原 4 + 14）。一组是一份源码、一个入口和一档 jobs 的多次调用，不是缺陷数、程序数或 CI 状态。未执行产物，未触发运行时失败。
 
 **清理处置核对的先后顺序（尚未完成）：** 先区分同根实际释放、仅结束视图和交接给另一持有者，在汇合或调用处保留各路径的真实处置；再看第 5 节所列领取后至首次发射的实际视图能否逐单元对应。该边界现在没有统一消费凭据，不能由产物相等代证。之后才可另核对后端实际记录和退出次序。本文不为第 3 节七类、其它入口、运行时或平台 CI 补签。
+
+### 7.1 同函数多参数整数投影（当前 `--stage2`）
+
+用第 7 节相同命令。被测编译器 `SA_ON` / `SA_OFF` 是 [d301b0df](https://github.com/layola13/sci/commit/d301b0dfc33288284e24b14a28275b0a0e58c58b)，树 `009d0b63189eb2ff908b44f17bd3d4cb277fb0d5`；`PARENT_ON` / `PARENT_OFF` 是直接前版 [8c582e9a](https://github.com/layola13/sci/commit/8c582e9a327527b27ad138d3dc25063b6d888c41)，树 `deeeda632eb763914d7b6f8a6dba423bf0059d25`。前版的 `src/`、`build.zig` 与第 9.1 节的 `d5a17107` 完全相同，本次复用其同工具链二进制。这里不改变编译器或 CI。
+
+同一函数内先[限定按值同型整数](https://github.com/layola13/sci/blob/d301b0dfc33288284e24b14a28275b0a0e58c58b/src/verifier/text_effects.zig#L4198-L4251)，再[冻结所有输入并逐槽核对终值](https://github.com/layola13/sci/blob/d301b0dfc33288284e24b14a28275b0a0e58c58b/src/verifier/text_effects.zig#L4328-L4410)。未返回的输入也要与本次声明、类型和实际状态一致。每个未签对照单独编译，不能让第一个未证点遮住下一个。
+
+|新增模块|默认模式（两版）|当前显式严格模式|
+|---|---|---|
+|`project`：分别取首参、次参、三参中间值或该值的一层新局部副本|通过|整模块通过|
+|`different-width`：`u64, u32` 返回第二个 `u32`|通过|拒证 `scalar_contract`，指令 0|
+|`different-sign`：`u32, i32` 返回第二个 `i32`|通过|拒证 `scalar_contract`，指令 0|
+|`unrelated-literal`：两个 `i32` 输入返回常量 7|通过|拒证 `result_binding`，指令 1|
+
+指令从 0 开始计入声明。拒证必须是 `MissingStrictTextPermit`，严格首编、默认通过后的严格复编都核对；原生构建另核对暖缓存下空输出目录。拒证前后输出目录及成员的文件身份、时间、大小和内容摘要必须不变。前版只作默认模式对照，不要求它签发新范围的凭证。
+
+新增组只测非增量 `check`、本机 obj、exe 和静态库，同一路径、同优化分别对照 jobs=1/2；原增量组不变。实测 LLVM 开新增 16 对，合计 **34 对、92 组**；关时仅 check 新增 4 对，合计 **11 对、26 组**。四组合法源码默认均与前版相符；`project` 的严格冷暖与默认结果一致。检查比较 token/指令数，构建比较输出集合与逐文件 SHA-256。这是纯数值的入口与返回证明，不涉及多参数调用、算术、资源或跨函数别名，也不是目标运行、阶段通过或平台 CI。
 
 ## 8. 处置证明在哪里结束？
 
