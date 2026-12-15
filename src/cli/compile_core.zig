@@ -35,7 +35,161 @@ const proof_elim = @import("../proof_elim/pass.zig");
 const verifyModeByte = @import("compile.zig").verifyModeByte;
 const writeMemoryStageSampleForOptions = @import("compile.zig").writeMemoryStageSampleForOptions;
 
+const CompileOk = @import("types.zig").CompileOk;
+const Source = struct { source_path: []const u8, options: CompileOptions };
+
+const NativeSource = @import("text_unit.zig").NativeSource;
+const EmitKind = @import("text_unit.zig").Product(@import("types.zig").LibContract, @import("types.zig").LibKind, @import("../test_meta.zig").TestSelection);
+const NativeRequest = struct {
+    kind: EmitKind,
+    source: Source,
+    debug: bool,
+    optimization: @import("../driver/zigcc.zig").Optimization,
+    incremental: bool,
+};
+
+// A distinct result type prevents using compileSource or a check-only
+// producer here. The text route can only return .ok after verify succeeds.
+const NativeModule = struct {
+    product: CompileOk,
+    admission: @import("../verifier/text_schedule.zig").Admission,
+
+    fn borrow(self: *const NativeModule, options: *const CompileOptions) !*const CompileOk {
+        try self.admission.requireFor(self.product.flat.instructions, &self.product.verified, options.strict_text);
+        return &self.product;
+    }
+};
+const VerifiedNative = union(enum) { ok: NativeModule, trap: trap.TrapReport };
+fn verifyNative(allocator: std.mem.Allocator, request: NativeRequest) !VerifiedNative {
+    return compileFor(allocator, .text_native, request.source);
+}
+
+pub const NativeJob = @import("text_unit.zig").Job(NativeRequest, VerifiedNative, verifyNative);
+
+// Keep the existing binary route disjoint. Neither a plain CompileResult
+// nor a verdict-shell VerifyOk can be passed to the text lowering seam.
+const NativeInput = union(enum) {
+    text: NativeJob.Unit,
+    binary: CompileOk,
+
+    // Consume once per module, before any sharding. All emit workers
+    // borrow the same checked result, never a separate receipt or flat.
+    pub fn take(self: *NativeInput, allocator: std.mem.Allocator, job: *NativeJob, comptime kind: std.meta.Tag(EmitKind), stderr: anytype) !?*const CompileOk {
+        if (std.meta.activeTag(job.request.kind) != kind) return error.WrongCompilation;
+        const binary = NativeSource.classify(job.request.source.source_path) == .binary;
+        const result: *const CompileOk = switch (self.*) {
+            .text => |*unit| if (!binary) try (try unit.take(job)).borrow(&job.request.source.options) else return error.WrongCompilation,
+            .binary => |*other| if (binary and job.request.source.options.strict_text == null) other else return error.WrongCompilation,
+        };
+        const cmd = switch (kind) {
+            .object => "sa build-obj",
+            .executable => "sa build-exe",
+            .library => "sa build-lib",
+            .test_inspection => "sa test",
+        };
+        @import("compile.zig").rejectNpmBindsUnlessJs(cmd, &result.flat, stderr) catch return null;
+
+        // Keep the original executable memory seam: after the last flat
+        // inspection, drop only the redundant instruction store. Shared
+        // base fields live until all emit workers are joined and deinit
+        // releases them through the checked annotations.
+        if (kind == .executable) switch (self.*) {
+            .text => |*unit| unit.payload.product.releaseFlatInstructions(allocator),
+            .binary => |*other| other.releaseFlatInstructions(allocator),
+        };
+        return result;
+    }
+
+    pub fn deinit(self: *NativeInput, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .text => |*unit| unit.payload.product.deinit(allocator),
+            .binary => |*result| result.deinit(allocator),
+        }
+    }
+};
+
+const NativeResult = union(enum) { ok: NativeInput, trap: trap.TrapReport };
+
+pub fn compileNative(allocator: std.mem.Allocator, job: *NativeJob) !NativeResult {
+    const source = job.request.source;
+    if (NativeSource.classify(source.source_path) == .binary) {
+        return switch (try compileSource(allocator, source.source_path, source.options)) {
+            .ok => |ok| .{ .ok = .{ .binary = ok } },
+            .trap => |report| .{ .trap = report },
+        };
+    }
+    return switch (try job.run(allocator)) {
+        .ok => |unit| .{ .ok = .{ .text = unit } },
+        .trap => |report| .{ .trap = report },
+    };
+}
+
+// A caller chooses its route before consulting project metadata. Keep
+// compatibility products out of NativeInput and never retry a failed
+// inspection via compileSource. Both routes own exactly one result.
+pub const TestCompilation = union(enum) {
+    inspection: NativeJob,
+    existing: Source,
+
+    const Input = union(enum) {
+        inspection: NativeInput,
+        existing: CompileOk,
+
+        pub fn deinit(self: *Input, allocator: std.mem.Allocator) void {
+            switch (self.*) {
+                inline else => |*module| module.deinit(allocator),
+            }
+        }
+
+        pub fn take(self: *Input, allocator: std.mem.Allocator, request: *TestCompilation, stderr: anytype) !?*const CompileOk {
+            switch (self.*) {
+                .inspection => |*unit| {
+                    if (request.* != .inspection) return error.WrongCompilation;
+                    return unit.take(allocator, &request.inspection, .test_inspection, stderr);
+                },
+                .existing => |*product| {
+                    if (request.* != .existing) return error.WrongCompilation;
+                    @import("compile.zig").rejectNpmBindsUnlessJs("sa test", &product.flat, stderr) catch return null;
+                    return product;
+                },
+            }
+        }
+    };
+
+    const Result = union(enum) { ok: Input, trap: trap.TrapReport };
+
+    pub fn run(self: *TestCompilation, allocator: std.mem.Allocator) !Result {
+        switch (self.*) {
+            .inspection => |*job| {
+                if (job.request.kind != .test_inspection or NativeSource.classify(job.request.source.source_path) != .text)
+                    return error.WrongCompilation;
+                return switch (try compileNative(allocator, job)) {
+                    .ok => |unit| .{ .ok = .{ .inspection = unit } },
+                    .trap => |report| .{ .trap = report },
+                };
+            },
+            .existing => |source| return switch (try compileSource(allocator, source.source_path, source.options)) {
+                .ok => |product| .{ .ok = .{ .existing = product } },
+                .trap => |report| .{ .trap = report },
+            },
+        }
+    }
+};
+
 pub fn compileSource(allocator: std.mem.Allocator, source_path: []const u8, options: CompileOptions) !CompileResult {
+    return compileFor(allocator, .general, .{ .source_path = source_path, .options = options });
+}
+
+const Consumer = enum { general, text_native };
+
+fn compileFor(
+    allocator: std.mem.Allocator,
+    comptime consumer: Consumer,
+    source_request: Source,
+) !if (consumer == .text_native) VerifiedNative else CompileResult {
+    const source_path = source_request.source_path;
+    const options = source_request.options;
+    if (consumer != .text_native and options.strict_text != null) return error.UnsupportedStrictTextMode;
     var memory_metrics: ?CompileMemoryMetrics = if (options.mem_report) .{} else null;
     if (memory_metrics) |*memory| {
         memory.recordStart();
@@ -43,7 +197,7 @@ pub fn compileSource(allocator: std.mem.Allocator, source_path: []const u8, opti
     }
 
     const total_start = if (options.profile) std.Io.Clock.awake.now(sio.io()) else null;
-    if (std.mem.endsWith(u8, source_path, ".sab")) {
+    if (consumer == .general and std.mem.endsWith(u8, source_path, ".sab")) {
         const load_flat_start = if (options.profile) std.Io.Clock.awake.now(sio.io()) else null;
         var flat = try loadSabFlat(allocator, source_path);
         errdefer flat.deinit(allocator);
@@ -234,22 +388,17 @@ pub fn compileSource(allocator: std.mem.Allocator, source_path: []const u8, opti
         }
     }
 
-    const content_hash = incr_verify.hashInstructionsMode(flat.instructions, verifyModeByte(options.default_immutable));
-    // Phase B-B hybrid: on verdict hit rebuild a trusted annotated shell from the
-    // current FlattenResult (no dangling VerifyOk reuse). Misses run the referee.
-    if (incr_verify.isVerified(content_hash, "build-exe")) {
-        const trusted = try trustedSabVerifyOk(allocator, &flat);
-        const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
-        if (memory_metrics) |*memory| {
-            memory.recordAfterVerify();
-            try writeMemoryStageSampleForOptions(options, "after_verify", memory.after_verify_rss_bytes, memory.after_flatten_rss_bytes);
-            memory.recordEnd();
-        }
-        var metrics = computeCompileMetrics(&flat, &trusted, if (options.profile) .{ .load_ns = load_ns, .setup_ns = setup_ns, .flatten_ns = flatten_ns, .verify_ns = verify_ns, .total_ns = if (total_start) |start| elapsedNs(start) else null } else null, memory_metrics);
-        metrics.cache = .{ .kind = "verdict", .hit = true };
-        return .{ .ok = .{ .flat = flat, .verified = trusted, .metrics = metrics } };
-    }
-    const verified = try referee.verifyWithOptions(allocator, flat.instructions, flat.const_decls, .{ .jobs = options.jobs, .package_grants = package_grants, .stage_reporter = verifier_stage_reporter, .default_immutable = options.default_immutable });
+    const verifier = @import("compile.zig").SourceVerifier.text;
+    const content_hash = verifier.digest(&flat, options.default_immutable);
+    // All ordinary text consumers need this request's real verification
+    // result. A marker carries neither the current obligations nor their
+    // annotations; use it for metrics and to avoid rewriting the marker.
+    const verdict_hit = incr_verify.isVerified(content_hash, "build-exe");
+    const verify_options: referee.VerifyOptions = .{ .jobs = options.jobs, .package_grants = package_grants, .stage_reporter = verifier_stage_reporter, .default_immutable = options.default_immutable };
+    const verified = if (consumer == .text_native)
+        try @import("../verifier/free_annotated_slice.zig").verifyForEmission(allocator, flat.instructions, flat.const_decls, verify_options)
+    else
+        try verifier.verify(allocator, &flat, verify_options);
     const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
     if (memory_metrics) |*memory| {
         memory.updatePeak(verifier_stage_context.peak_rss_bytes);
@@ -259,19 +408,21 @@ pub fn compileSource(allocator: std.mem.Allocator, source_path: []const u8, opti
     }
 
     return switch (verified) {
-        .ok => |ok| blk: {
-            incr_verify.recordVerified(content_hash, "build-exe");
-            // NOTE: no recordResultFromInstructions call here on purpose
-            // (LINE-OPT-INCR-SNAPSHOT-FIX, R320 opt1_stop). The B-B result
-            // snapshot it built is a write-only cache: hasResult has zero
-            // call sites and its documented consumer restoreMinimal()
-            // does not exist, while recording deep-clones every
-            // instruction through page_allocator (~+1.9 GiB peak on a
-            // 100k cold compile). The verdict-only cache above
-            // (recordVerified) is the live cache and is untouched.
+        .ok => |output| blk: {
+            var ok = if (consumer == .text_native) output.checked else output;
+            // Refuse a missing permit before recording a verdict or
+            // making the job ready. The exact job rechecks the binding
+            // at take(), before releasing any instruction storage.
+            if (consumer == .text_native and options.strict_text != null) {
+                errdefer ok.deinit(allocator);
+                try output.admission.requireFor(flat.instructions, &ok, options.strict_text);
+            }
+            if (!verdict_hit) incr_verify.recordVerified(content_hash, "build-exe");
             var metrics = computeCompileMetrics(&flat, &ok, if (options.profile) .{ .load_ns = load_ns, .setup_ns = setup_ns, .flatten_ns = flatten_ns, .verify_ns = verify_ns, .total_ns = if (total_start) |start| elapsedNs(start) else null } else null, memory_metrics);
-            metrics.cache = .{ .kind = "verdict", .hit = false };
-            break :blk .{ .ok = .{ .flat = flat, .verified = ok, .metrics = metrics } };
+            metrics.cache = .{ .kind = "verdict", .hit = verdict_hit };
+            const product: CompileOk = .{ .flat = flat, .verified = ok, .metrics = metrics };
+            if (consumer == .text_native) break :blk .{ .ok = .{ .product = product, .admission = output.admission } };
+            break :blk .{ .ok = product };
         },
         .trap => |report| {
             var r = report;

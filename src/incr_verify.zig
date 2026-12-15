@@ -9,9 +9,9 @@ const warm_cache_bypass = @import("pkg/warm_cache_bypass.zig");
 
 // Incremental-verification cache.
 //
-// Phase B-A: verdict-only cache keyed by a sound content hash of the instruction
-// stream. A hit means "this exact stream previously verified OK". No owned
-// VerifyOk is stored, so check/audit can skip re-verification safely.
+// Phase B-A: verdict-only cache keyed by the instruction stream. A hit
+// records a previous successful check, not a VerifyOk for this request.
+// Ordinary text checking and compilation still run the verifier on a hit.
 //
 // Phase B-B (fully-owned result snapshot cache) has been removed: its writer
 // lost its last callers at opt1 (LINE-OPT-INCR-SNAPSHOT-FIX) and no reader ever

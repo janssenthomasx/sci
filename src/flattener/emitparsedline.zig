@@ -39,6 +39,56 @@ const takePendingLoc = @import("renderwithtokenreplacements.zig").takePendingLoc
 const unquoteString = @import("expandprintorformat.zig").unquoteString;
 
 
+// Text-only constructor. Never represent this as an ordinary scalar
+// return, a propagated result or a panic. Zero is the existing success
+// status. The native aggregate and the addressable SA view are NOT
+// interchangeable; this front end must not synthesize either as bytes.
+const ExplicitFailure = union(enum) {
+    other,
+    bad_status,
+    wrong_function,
+    unsupported_result,
+    local_failure: struct {
+        declaration: u32,
+        header: u32,
+        at: usize,
+        status: i32,
+        payload: common_signature.PrimType,
+    },
+
+    fn resolve(text: []const u8, declarations: []const FunctionSig, input: []const Instruction, symbols: *SymbolTable) ExplicitFailure {
+        const word = "return!";
+        if (!std.mem.startsWith(u8, text, word)) return .other;
+        const suffix = text[word.len..];
+        if (suffix.len != 0 and suffix[0] != ' ' and suffix[0] != '\t') return .other;
+        const digits = std.mem.trim(u8, suffix, " \t");
+        if (digits.len == 0) return .bad_status;
+        for (digits) |digit| if (!std.ascii.isDigit(digit)) return .bad_status;
+        const status = std.fmt.parseInt(i32, digits, 10) catch return .bad_status;
+        if (status <= 0) return .bad_status;
+
+        if (declarations.len == 0) return .wrong_function;
+        const index = declarations.len - 1;
+        const decl = &declarations[index];
+        if (decl.id != index or decl.kind != .normal or decl.ignored or decl.is_ffi_wrapper or
+            decl.is_variadic or !decl.return_fallible or decl.entry_inst_idx >= input.len)
+            return .wrong_function;
+        const header = &input[decl.entry_inst_idx];
+        const name_id = symbols.findId(decl.name) orelse return .wrong_function;
+        if (header.kind != .func_decl or header.operands[1] != .func or header.operands[1].func != name_id)
+            return .wrong_function;
+        if ((decl.return_cap orelse .by_value) != .by_value or decl.return_nominal != null or
+            (decl.return_ty != .i32 and decl.return_ty != .u64)) return .unsupported_result;
+        return .{ .local_failure = .{
+            .declaration = decl.id,
+            .header = decl.entry_inst_idx,
+            .at = input.len,
+            .status = status,
+            .payload = decl.return_ty,
+        } };
+    }
+};
+
 pub fn emitParsedLine(
     allocator: std.mem.Allocator,
     dict: *DefDict,
@@ -490,6 +540,34 @@ pub fn emitParsedLine(
             try instructions.append(inst);
         },
         .unknown => {
+            // Do not capture an existing statement, assignment, identifier,
+            // macro or ordinary "return" operand. Only this previously
+            // unclassified, punctuated statement can construct a failure.
+            switch (ExplicitFailure.resolve(classified.trimmed, function_sigs.items, instructions.items, symbols)) {
+                .other => {},
+                .bad_status => {
+                    std.debug.print("error[InvalidFailureStatus] at line {d}: return! requires one positive decimal i32 status\n", .{source_line});
+                    return error.InvalidSyntax;
+                },
+                .wrong_function => {
+                    std.debug.print("error[FailureOutsideFallibleBody] at line {d}: return! requires a local fallible function\n", .{source_line});
+                    return error.InvalidSyntax;
+                },
+                .unsupported_result => {
+                    std.debug.print("error[UnsupportedFailureResult] at line {d}: return! requires a plain i32! or u64! declaration\n", .{source_line});
+                    return error.UnsupportedType;
+                },
+                .local_failure => |failure| {
+                    // No end-to-end consumer of a local failure terminal
+                    // exists yet. Reject before appending an instruction or
+                    // consuming a location; never lower to "return status".
+                    std.debug.print("error[UnsupportedFailureLowering] at line {d}: return! {d} in {s}! has no local failure lowering (declaration {d}, header {d}, instruction {d})\n", .{
+                        source_line, failure.status, common_signature.primTypeName(failure.payload),
+                        failure.declaration, failure.header, failure.at,
+                    });
+                    return error.UnsupportedType;
+                },
+            }
             // SEG105: a backend that cannot honour a security primitive must
             // reject loudly with a located diagnostic, never silently emit a
             // weaker shape. These spellings have a lowering only in the x86

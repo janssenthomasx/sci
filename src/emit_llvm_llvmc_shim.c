@@ -2,6 +2,7 @@
 #include <string.h>
 #include <limits.h>
 #include <stdio.h>
+#include "emit_llvm_llvmc/release_undo.h"
 #include <llvm-c/Core.h>
 #include <llvm-c/BitWriter.h>
 #include <llvm-c/Analysis.h>
@@ -53,7 +54,7 @@ typedef enum { SA_F_NORMAL=0, SA_F_EXTERNAL=1, SA_F_EXPORTED=2, SA_F_TEST=3 } Sa
 #define SA_CAP_BORROW 1
 #define SA_CAP_MOVE 2
 #define SA_CAP_RAW 3
-typedef enum { SA_OP_NONE=0, SA_OP_LABEL=1, SA_OP_ALLOC=2, SA_OP_STACK_ALLOC=3, SA_OP_LOAD=4, SA_OP_STORE=5, SA_OP_BINOP=6, SA_OP_PTR_ADD=7, SA_OP_JMP=8, SA_OP_BR=9, SA_OP_CALL=10, SA_OP_RET=11, SA_OP_PANIC=12, SA_OP_PANIC_MSG=13, SA_OP_ATOMIC_LOAD=14, SA_OP_ATOMIC_STORE=15, SA_OP_ATOMIC_RMW=16, SA_OP_CMPXCHG=17, SA_OP_FENCE=18, SA_OP_TRY=19, SA_OP_CALL_INDIRECT=20, SA_OP_ASSIGN=21, SA_OP_RELEASE=22, SA_OP_TAKE=23, SA_OP_VA_START=24, SA_OP_VA_ARG=25, SA_OP_VA_END=26, SA_OP_BITCAST=27, SA_OP_MEMCPY=28, SA_OP_MEMSET=29, SA_OP_MEMMOVE=30 } SaOp;
+typedef enum { SA_OP_NONE=0, SA_OP_LABEL=1, SA_OP_ALLOC=2, SA_OP_STACK_ALLOC=3, SA_OP_LOAD=4, SA_OP_STORE=5, SA_OP_BINOP=6, SA_OP_PTR_ADD=7, SA_OP_JMP=8, SA_OP_BR=9, SA_OP_CALL=10, SA_OP_RET=11, SA_OP_PANIC=12, SA_OP_PANIC_MSG=13, SA_OP_ATOMIC_LOAD=14, SA_OP_ATOMIC_STORE=15, SA_OP_ATOMIC_RMW=16, SA_OP_CMPXCHG=17, SA_OP_FENCE=18, SA_OP_TRY=19, SA_OP_CALL_INDIRECT=20, SA_OP_ASSIGN=21, SA_OP_RELEASE=22, SA_OP_TAKE=23, SA_OP_VA_START=24, SA_OP_VA_ARG=25, SA_OP_VA_END=26, SA_OP_BITCAST=27, SA_OP_MEMCPY=28, SA_OP_MEMSET=29, SA_OP_MEMMOVE=30, SA_OP_TEXT_ZEXT=31, SA_OP_TEXT_SEXT=32, SA_OP_TEXT_SITOFP=33, SA_OP_TEXT_UITOFP=34, SA_OP_TEXT_ORDER=35, SA_OP_TEXT_ALLOC=36, SA_OP_TEXT_RELEASE=37 } SaOp;
 typedef enum { SA_OPER_NONE=0, SA_OPER_REG=1, SA_OPER_IMM_I64=2, SA_OPER_IMM_U64=3, SA_OPER_CONST_PTR=4, SA_OPER_IMM_F64=5 } SaOperandKind;
 typedef enum { SA_BIN_ADD=0, SA_BIN_SUB=1, SA_BIN_MUL=2, SA_BIN_SDIV=3, SA_BIN_UDIV=4, SA_BIN_SREM=5, SA_BIN_UREM=6, SA_BIN_AND=7, SA_BIN_OR=8, SA_BIN_XOR=9, SA_BIN_SHL=10, SA_BIN_LSHR=11, SA_BIN_ASHR=12, SA_BIN_EQ=13, SA_BIN_NE=14, SA_BIN_SLT=15, SA_BIN_SLE=16, SA_BIN_SGT=17, SA_BIN_SGE=18, SA_BIN_ULT=19, SA_BIN_ULE=20, SA_BIN_UGT=21, SA_BIN_UGE=22, SA_BIN_FADD=23, SA_BIN_FSUB=24, SA_BIN_FMUL=25, SA_BIN_FDIV=26, SA_BIN_FCMP_EQ=27, SA_BIN_FCMP_NE=28, SA_BIN_FCMP_LT=29, SA_BIN_FCMP_LE=30, SA_BIN_FCMP_GT=31, SA_BIN_FCMP_GE=32 } SaBinaryOp;
 typedef enum { SA_ATOMIC_RELAXED=0, SA_ATOMIC_ACQUIRE=1, SA_ATOMIC_RELEASE=2, SA_ATOMIC_ACQ_REL=3, SA_ATOMIC_SEQ_CST=4 } SaAtomicOrdering;
@@ -142,10 +143,6 @@ typedef struct {
 
 typedef struct { const char *name; LLVMBasicBlockRef block; long inst_index; unsigned char is_header; long back_edge_max; unsigned char needs_rewind; LLVMValueRef sp_save_slot; LLVMBasicBlockRef rewind_block; } LabelEntry;
 typedef struct { LLVMValueRef slot; LLVMValueRef value; LLVMValueRef fallible_slot; SaType ty; unsigned char fallible; unsigned char initialized; unsigned int indirect_sig_index; unsigned char is_malloc; unsigned int prov_root; } RegValue;
-/* Task 107: one undo-log entry for a flow-insensitive malloc-group clear
- * triggered by SA_OP_RELEASE (see clear_malloc_group_ex). */
-typedef struct { unsigned int slot; unsigned char is_malloc; unsigned int prov_root; } MallocClearUndo;
-typedef struct { MallocClearUndo *entries; size_t count; size_t cap; } MallocUndoLog;
 /* prov_root (task 104): slot of the allocation this register's pointer
  * derives from (UINT_MAX = none). Registers holding the same heap pointer
  * (aliases via assign / pointer add / bitcast) share one root, so freeing
@@ -1042,6 +1039,29 @@ static LLVMValueRef coerce(EmitCtx *e, LLVMValueRef v, SaType from, SaType to) {
     return v;
 }
 
+static int type_is_fixed_int(SaType ty) {
+    return type_is_signed_int(ty) || ty == SA_T_U8 || ty == SA_T_U16 || ty == SA_T_U32 || ty == SA_T_U64;
+}
+
+/* Private text tags preserve explicit source interpretation for integer
+ * widening and integer-to-float casts. Implicit assignment, i1, same-width
+ * integer casts and narrowing still use the existing coercion rules. */
+static LLVMValueRef coerce_assignment(EmitCtx *e, SaOp op, LLVMValueRef v, SaType from, SaType to) {
+    if ((op == SA_OP_TEXT_ZEXT || op == SA_OP_TEXT_SEXT) &&
+        type_is_fixed_int(from) && type_is_fixed_int(to) && type_bits(from) < type_bits(to)) {
+        LLVMTypeRef dst = type_of(e, to);
+        return op == SA_OP_TEXT_ZEXT ? LLVMBuildZExt(e->builder, v, dst, "zext")
+                                     : LLVMBuildSExt(e->builder, v, dst, "sext");
+    }
+    if ((op == SA_OP_TEXT_SITOFP || op == SA_OP_TEXT_UITOFP) &&
+        type_is_fixed_int(from) && (to == SA_T_F32 || to == SA_T_F64)) {
+        LLVMTypeRef dst = type_of(e, to);
+        return op == SA_OP_TEXT_SITOFP ? LLVMBuildSIToFP(e->builder, v, dst, "sitofp")
+                                       : LLVMBuildUIToFP(e->builder, v, dst, "uitofp");
+    }
+    return coerce(e, v, from, to);
+}
+
 /* DEF-12: true bitcast (bit-pattern reinterpretation), the native
  * counterpart of interp's bitcastValue. NOT coerce(): coerce performs
  * numeric conversion (fptosi/sitofp/uitofp/fpext/fptrunc), which is the
@@ -1809,9 +1829,8 @@ static int emit_function_body(EmitCtx *e, const SaFunction *f) {
      * is reused across functions; at most reg_count distinct slots can be
      * pending between two labels (see undo_record_clear). */
     free(e->release_undo.entries);
-    e->release_undo.entries = (MallocClearUndo *)calloc(reg_count, sizeof(MallocClearUndo));
-    e->release_undo.cap = reg_count;
-    e->release_undo.count = 0;
+    MallocClearUndo *undo_entries = (MallocClearUndo *)calloc(reg_count, sizeof(MallocClearUndo));
+    e->release_undo = release_undo_begin(undo_entries, reg_count);
     size_t label_count = 0;
     for (size_t i = 0; i < reg_count; i++) { regs[i].indirect_sig_index = UINT_MAX; regs[i].prov_root = UINT_MAX; }
 
@@ -1953,14 +1972,42 @@ static int emit_function_body(EmitCtx *e, const SaFunction *f) {
                 }
                 break;
             }
-            case SA_OP_ALLOC:
+            case SA_OP_TEXT_ALLOC:
+            case SA_OP_ALLOC: {
                 if (operand_value(e, &in->operand0, regs, reg_count, &v0, &t0)) { free(regs); free(labels); return 1; }
                 v0 = coerce(e, v0, t0, SA_T_I64);
+                if (in->op == SA_OP_TEXT_ALLOC) {
+                    /* Match interp Memory.alloc: reserve at least one physical
+                     * byte, without changing the logical size in the verifier. */
+                    LLVMValueRef empty = LLVMBuildICmp(e->builder, LLVMIntEQ, v0, LLVMConstNull(e->i64_ty), "alloc_empty");
+                    v0 = LLVMBuildSelect(e->builder, empty, LLVMConstInt(e->i64_ty, 1, 0), v0, "alloc_storage");
+                }
                 v0 = coerce_to_size(e, v0, "alloc_size");
-if (reg_store(e, regs, reg_count, in->dst, LLVMBuildCall2(e->builder, LLVMGlobalGetValueType(e->malloc_fn), e->malloc_fn, &v0, 1, "malloced"), SA_T_PTR, 0, UINT_MAX)) { free(regs); free(labels); return 1; }
+                LLVMValueRef mem = LLVMBuildCall2(e->builder, LLVMGlobalGetValueType(e->malloc_fn), e->malloc_fn, &v0, 1, "malloced");
+                if (in->op == SA_OP_TEXT_ALLOC) {
+                    /* alloc binds an active, owned register, not a fallible
+                     * result. Use the heap failure path of sa_mem_realloc
+                     * (also used for first allocation with a null old buffer). */
+                    if (!e->panic_fn) { free(regs); free(labels); return fail_body(e, f, in, i, "missing allocation panic handler"); }
+                    LLVMBasicBlockRef failed = LLVMAppendBasicBlockInContext(e->ctx, fn, "alloc_failed");
+                    LLVMBasicBlockRef ready = LLVMAppendBasicBlockInContext(e->ctx, fn, "alloc_ready");
+                    LLVMValueRef missing = LLVMBuildIsNull(e->builder, mem, "alloc_missing");
+                    LLVMBuildCondBr(e->builder, missing, failed, ready);
+                    LLVMPositionBuilderAtEnd(e->builder, failed);
+                    LLVMValueRef args[] = {
+                        LLVMConstInt(e->i32_ty, 1704, 0),
+                        LLVMConstNull(e->ptr_ty),
+                        LLVMConstInt(e->i64_ty, 0, 0)
+                    };
+                    LLVMBuildCall2(e->builder, LLVMGlobalGetValueType(e->panic_fn), e->panic_fn, args, 3, "");
+                    LLVMBuildUnreachable(e->builder);
+                    LLVMPositionBuilderAtEnd(e->builder, ready);
+                }
+                if (reg_store(e, regs, reg_count, in->dst, mem, SA_T_PTR, 0, UINT_MAX)) { free(regs); free(labels); return 1; }
                 regs[in->dst].is_malloc = 1;
                 regs[in->dst].prov_root = in->dst;
                 break;
+            }
             case SA_OP_STACK_ALLOC:
                 if (operand_value(e, &in->operand0, regs, reg_count, &v0, &t0)) { free(regs); free(labels); return 1; }
                 v0 = coerce(e, v0, t0, SA_T_I64);
@@ -2163,6 +2210,7 @@ if (reg_store(e, regs, reg_count, in->dst, LLVMBuildCall2(e->builder, LLVMGlobal
             case SA_OP_FENCE:
                 LLVMBuildFence(e->builder, atomic_ordering(in->atomic_ordering), 0, "");
                 break;
+            case SA_OP_TEXT_ORDER:
             case SA_OP_BINOP:
                 if (operand_value(e, &in->operand0, regs, reg_count, &v0, &t0) || operand_value(e, &in->operand1, regs, reg_count, &v1, &t1)) { free(regs); free(labels); return 1; }
                 if (binop_is_float(in->binary_op)) {
@@ -2172,7 +2220,17 @@ if (reg_store(e, regs, reg_count, in->dst, LLVMBuildCall2(e->builder, LLVMGlobal
                     SaType result_ty = binop_is_float_cmp(in->binary_op) ? SA_T_I64 : op_ty;
                     if (reg_store(e, regs, reg_count, in->dst, build_binop(e, in->binary_op, v0, v1), result_ty, 0, UINT_MAX)) { free(regs); free(labels); return 1; }
                 } else {
-                    v0 = coerce(e, v0, t0, SA_T_I64); v1 = coerce(e, v1, t1, SA_T_I64);
+                    /* For explicit ordering compare the original equal-width
+                     * bits. Promoting by each declaration first can reverse
+                     * the requested predicate. Keep the i64 result slot. */
+                    int narrow_order = in->op == SA_OP_TEXT_ORDER &&
+                        type_is_fixed_int(t0) && type_is_fixed_int(t1) &&
+                        type_bits(t0) < 64 && type_bits(t0) == type_bits(t1) &&
+                        LLVMTypeOf(v0) == type_of(e, t0) && LLVMTypeOf(v1) == type_of(e, t1);
+                    if (!narrow_order) {
+                        v0 = coerce(e, v0, t0, SA_T_I64);
+                        v1 = coerce(e, v1, t1, SA_T_I64);
+                    }
                     if (reg_store(e, regs, reg_count, in->dst, build_binop(e, in->binary_op, v0, v1), SA_T_I64, 0, UINT_MAX)) { free(regs); free(labels); return 1; }
                 }
                 if (in->operand0.kind == SA_OPER_REG && in->operand0.reg < reg_count && regs[in->operand0.reg].prov_root != UINT_MAX) regs[in->dst].prov_root = regs[in->operand0.reg].prov_root;
@@ -2191,6 +2249,10 @@ if (reg_store(e, regs, reg_count, in->dst, LLVMBuildCall2(e->builder, LLVMGlobal
                 if (in->operand0.kind == SA_OPER_REG && in->operand0.reg < reg_count && regs[in->operand0.reg].prov_root != UINT_MAX) regs[in->dst].prov_root = regs[in->operand0.reg].prov_root;
                 break;
             }
+            case SA_OP_TEXT_ZEXT:
+            case SA_OP_TEXT_SEXT:
+            case SA_OP_TEXT_SITOFP:
+            case SA_OP_TEXT_UITOFP:
             case SA_OP_ASSIGN: {
                 if (in->dst >= reg_count) { free(regs); free(labels); return fail_body(e, f, in, i, "assign destination out of range"); }
                 if (operand_value(e, &in->operand0, regs, reg_count, &v0, &t0)) { free(regs); free(labels); return fail_body(e, f, in, i, "assign operand unavailable"); }
@@ -2206,7 +2268,7 @@ if (reg_store(e, regs, reg_count, in->dst, LLVMBuildCall2(e->builder, LLVMGlobal
                 if (dst_fallible) {
                     if (reg_store(e, regs, reg_count, in->dst, v0, t0, dst_fallible, dst_indirect)) { free(regs); free(labels); return 1; }
                 } else {
-                    if (reg_store(e, regs, reg_count, in->dst, coerce(e, v0, t0, dst_ty), dst_ty, dst_fallible, dst_indirect)) { free(regs); free(labels); return 1; }
+                    if (reg_store(e, regs, reg_count, in->dst, coerce_assignment(e, in->op, v0, t0, dst_ty), dst_ty, dst_fallible, dst_indirect)) { free(regs); free(labels); return 1; }
                 }
                 regs[in->dst].is_malloc = (t0 == SA_T_PTR) ? src_is_malloc : 0;
                 if (regs[in->dst].is_malloc && in->operand0.kind == SA_OPER_REG && in->operand0.reg < reg_count) regs[in->dst].prov_root = regs[in->operand0.reg].prov_root;
@@ -2494,6 +2556,7 @@ if (reg_store(e, regs, reg_count, in->dst, LLVMBuildCall2(e->builder, LLVMGlobal
                 LLVMBuildCall2(e->builder, LLVMGlobalGetValueType(panic_msg_fn), panic_msg_fn, args, 3, "");
                 break;
             }
+            case SA_OP_TEXT_RELEASE:
             case SA_OP_RELEASE: {
                 if (in->operand0.kind == SA_OPER_REG && in->operand0.reg < reg_count && in->ty == SA_T_PTR) {
                     if (regs[in->operand0.reg].is_malloc) {
@@ -2511,6 +2574,14 @@ if (reg_store(e, regs, reg_count, in->dst, LLVMBuildCall2(e->builder, LLVMGlobal
                             if (f->params[pi].slot == in->operand0.reg && f->params[pi].cap == SA_CAP_BORROW) { is_borrow_param = 1; break; }
                         }
                         if (!is_borrow_param) {
+                            /* Only an actual heap release needs the undo log.
+                             * Do not emit a free or clear ownership without a
+                             * complete ledger for subsequent text blocks. */
+                            if (in->op == SA_OP_TEXT_RELEASE && !release_undo_ready(&e->release_undo, reg_count)) {
+                                free(regs);
+                                free(labels);
+                                return fail_body(e, f, in, i, "release bookkeeping unavailable");
+                            }
                             if (operand_value(e, &in->operand0, regs, reg_count, &v0, &t0)) { free(regs); free(labels); return 1; }
                             v0 = coerce(e, v0, t0, SA_T_PTR);
                             LLVMBuildCall2(e->builder, LLVMGlobalGetValueType(e->free_fn), e->free_fn, &v0, 1, "");

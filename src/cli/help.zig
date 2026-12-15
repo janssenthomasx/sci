@@ -57,7 +57,11 @@ pub fn writeBuildOptionsHelp(writer: anytype, artifact: []const u8, include_incr
     try writer.writeAll("  --release-small                Optimize for small release output\n");
     try writer.writeAll("  --release-fast                 Optimize for fast release output\n");
     try writer.writeAll("  --target <triple>              Cross-compile for a zig-style target triple (e.g. aarch64-linux-gnu)\n");
-    if (include_incremental) try writer.print("  --incremental                  Reuse per-function cached objects when building {s}\n", .{artifact});
+    if (include_incremental) {
+        try writer.print("  --incremental                  Build {s} from per-function objects\n", .{artifact});
+        try writer.writeAll("  Native text re-emits each function before linking, including on warm builds.\n");
+        try writer.writeAll("  Native text builds recheck the source and do not restore whole cached products.\n");
+    }
     try writeCompileOptionsHelp(writer);
 }
 
@@ -226,8 +230,9 @@ pub fn printCommandHelp(writer: anytype, cmd: Command, args: []const []const u8)
         },
         .build_exe => {
             try writer.writeAll("usage: sa build-exe <file> [options]\n\n");
-            try writer.writeAll("Build a standalone native executable. This is an alias for `sa build`.\n\n");
+            try writer.writeAll("Build a standalone native executable.\n\n");
             try writer.writeAll("Options:\n");
+            try writer.writeAll("  --strict-text                  Require this build's complete .sa permit (host only)\n");
             try writeBuildOptionsHelp(writer, "the executable", true);
             try writer.writeAll("  -h, --help                     Show this help message\n");
         },
@@ -235,6 +240,7 @@ pub fn printCommandHelp(writer: anytype, cmd: Command, args: []const []const u8)
             try writer.writeAll("usage: sa build-obj <file> [options]\n\n");
             try writer.writeAll("Build a native object file from a .sa source file or .sab binary.\n\n");
             try writer.writeAll("Options:\n");
+            try writer.writeAll("  --strict-text                  Require this build's complete .sa permit (host only)\n");
             try writeBuildOptionsHelp(writer, "the object file", true);
             try writer.writeAll("  -h, --help                     Show this help message\n");
         },
@@ -244,6 +250,7 @@ pub fn printCommandHelp(writer: anytype, cmd: Command, args: []const []const u8)
             try writer.writeAll("Options:\n");
             try writer.writeAll("  --contract <file>              Export contract file (@export declarations; required)\n");
             try writer.writeAll("  --kind shared|static           Select the library kind (default: shared)\n");
+            try writer.writeAll("  --strict-text                  Require this build's complete .sa permit (host, --kind static only)\n");
             try writeBuildOptionsHelp(writer, "the library", false);
             try writer.writeAll("  -h, --help                     Show this help message\n");
         },
@@ -355,10 +362,12 @@ pub fn printCommandHelp(writer: anytype, cmd: Command, args: []const []const u8)
         .check => {
             try writer.writeAll("usage: sa check <file> [options]\n\n");
             try writer.writeAll("Flatten and verify a .sa/.sab file, or expand and check a .sa2 source, without codegen or linking.\n");
-            try writer.writeAll("Uses the process/daemon-scoped verdict cache so unchanged streams skip re-verify.\n\n");
+            try writer.writeAll("Ordinary text is verified on every request, even on a verdict cache hit.\n\n");
             try writer.writeAll("Options:\n");
             try writer.writeAll("  --json                         Emit JSON report\n");
             try writer.writeAll("  --emit-sab <path>              Write the verified program as a .sab binary\n");
+            try writer.writeAll("  --strict-text                  Require a fresh strict permit for the whole .sa input\n");
+            try writer.writeAll("                                 (local only; no frontend, binary or --emit-sab)\n");
             try writeCompileOptionsHelp(writer);
             try writer.writeAll("  -h, --help                     Show this help message\n");
         },
@@ -560,7 +569,8 @@ pub fn printUsage(writer: anytype) !void {
     try writer.writeAll("  The build verb picks its backend by command: build and build-exe use\n");
     try writer.writeAll("  LLVM, build-c emits portable C, and build-asm writes x86-64 assembly\n");
     try writer.writeAll("  directly with no LLVM involved.\n");
-    try writer.writeAll("  Builds are cached by default. Pass --no-incremental to skip the cache\n");
+    try writer.writeAll("  Native text builds record, but do not restore, whole exe/obj products.\n");
+    try writer.writeAll("  Pass --no-incremental to skip the project build cache\n");
     try writer.writeAll("  for one run, run `sa cache clean` to drop expired entries, or set\n");
     try writer.writeAll("  SLA_NO_FRESHNESS_CACHE=1 to force a fresh frontend compile.\n");
     try writer.writeAll("\nProject lifecycle:\n");

@@ -1,27 +1,24 @@
 const std = @import("std");
 const inst = @import("../common/instruction.zig");
 const classifier = @import("../flattener/line_classifier.zig");
+const LabelSnapshot = @import("reg_state_change.zig").LabelSnapshot;
+const mergeFrameAddresses = @import("collect_metadata.zig").mergeFrameAddresses;
 const VerifyBodyResult = @import("reg_state_change.zig").VerifyBodyResult;
 const assignValue = @import("collect_metadata.zig").assignValue;
 const captureLabelSnapshot = @import("const_trap.zig").captureLabelSnapshot;
-const clearBorrow = @import("clear_borrow_ctx.zig").clearBorrow;
-const clearInteriorNode = @import("snapshot_merge_state_in_scope.zig").clearInteriorNode;
+const checkCallerBorrowJoin = @import("clear_borrow_ctx.zig").checkCallerBorrowJoin;
 const constTrap = @import("const_trap.zig").constTrap;
 const consumeAtContractBoundary = @import("clear_borrow_ctx.zig").consumeAtContractBoundary;
-const consumeInteriorValue = @import("snapshot_merge_state_in_scope.zig").consumeInteriorValue;
 const consumeSourceValue = @import("collect_metadata.zig").consumeSourceValue;
-const detachInteriorChild = @import("snapshot_merge_state_in_scope.zig").detachInteriorChild;
-const hasActiveBorrowRefs = @import("const_trap.zig").hasActiveBorrowRefs;
-const hasInteriorTree = @import("const_trap.zig").hasInteriorTree;
 const isConstData = @import("reg_state_change.zig").isConstData;
 const isIdentLike = @import("reg_state_change.zig").isIdentLike;
-const isStackAllocated = @import("collect_metadata.zig").isStackAllocated;
 const markBranchCondition = @import("clear_borrow_ctx.zig").markBranchCondition;
 const maskOf = @import("reg_state_change.zig").maskOf;
 const phiStateConflictReport = @import("snapshot_merge_state_in_scope.zig").phiStateConflictReport;
 const readCheck = @import("collect_metadata.zig").readCheck;
 const regFlagEphemeralScalar = @import("reg_state_change.zig").regFlagEphemeralScalar;
 const regFlagRawPointer = @import("reg_state_change.zig").regFlagRawPointer;
+const releaseSourceValue = @import("collect_metadata.zig").releaseSourceValue;
 const resolveScopedRegId = @import("sax_trap_report.zig").resolveScopedRegId;
 const setBorrowState = @import("collect_metadata.zig").setBorrowState;
 const snapshotFirstMismatch = @import("const_trap.zig").snapshotFirstMismatch;
@@ -35,6 +32,7 @@ const VerifyBodyCtx = @import("verify_body_ctx.zig").VerifyBodyCtx;
 
 pub fn armAssign(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
     const dst_id = item.operands[0].reg;
+    const derived = if (item.operands[1] == .reg) vb.derivedAddress(item.operands[1].reg) else 0;
     const source_is_ephemeral = switch (item.operands[1]) {
         .imm_i64, .imm_u64, .imm_int, .imm_float => true,
         // VERIFIER-BFULL (G4b): an untracked source (op result, raw
@@ -58,71 +56,15 @@ pub fn armAssign(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
     if (source_is_ephemeral) {
         vb.flags[@intCast(dst_id)] = regFlagEphemeralScalar;
     }
+    vb.flags[dst_id] |= derived;
     if (item.operands[1] == .reg and item.operands[1].reg != dst_id) {
-        if (consumeSourceValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[1], item.operands[1].reg, vb.state, vb.flags, vb.origins, vb.locks, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, true, &vb.interior)) |tr| return tr;
+        if (consumeSourceValue(vb, item, classified.parts[1], item.operands[1].reg, .assignment)) |tr| return tr;
     }
     return null;
 }
 
 pub fn armRelease(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
-    const idx: usize = @intCast(item.operands[0].reg);
-    if ((vb.state[idx] & maskOf(.borrow_view)) != 0) {
-        clearBorrow(vb.state, vb.flags, vb.origins, vb.locks, item.operands[0].reg, &vb.interior);
-    } else if ((vb.flags[idx] & (regFlagRawPointer | regFlagEphemeralScalar)) != 0 and
-        vb.state[idx] == maskOf(.active))
-    {
-        // Plain raw pointers and ephemeral scalars carry no
-        // ownership: release is a no-op and must not mark the
-        // register Consumed. Otherwise a `!tp`/`!tn` (e.g. at a
-        // loop back-edge) poisons the phi snapshot for later
-        // redefinitions of the same register name, producing a
-        // false PhiStateConflict (Active vs Consumed).
-        // NOTE: check borrow_view first above: setBorrowState
-        // reuses bit 0x01 for FFI borrows, which collides with
-        // regFlagRawPointer; FFI borrows must still go through
-        // clearBorrow.
-        // NOTE: only apply to PLAIN Active values. A raw ptr
-        // loaded from a borrow view carries InteriorPtr state
-        // (Active|InteriorPtr composite); it is borrow-tracked
-        // and must go through the normal release path so macro
-        // temps (e.g. VEC_AS_SLICE's __vec_ptr_...) are properly
-        // cleared for loop-head phi merges.
-        if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags)) |tr| return tr;
-    } else {
-        if (isConstData(vb.flags, item.operands[0].reg)) {
-            return constTrap(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], vb.state[idx], "immutable registers cannot be released");
-        }
-        if (hasActiveBorrowRefs(vb.locks, item.operands[0].reg)) {
-            return trapReport(.borrow_conflict, item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], maskOf(.active), vb.state[idx], "borrow rules reject this access", null);
-        }
-        if (isStackAllocated(vb.flags, vb.origins, vb.state, item.operands[0].reg)) {
-            return trapReport(.stack_escape, item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], maskOf(.active), vb.state[idx], "stack allocation cannot be released explicitly", null);
-        }
-        if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags)) |tr| return tr;
-        if (hasInteriorTree(vb.state, vb.interior_first_child, item.operands[0].reg)) {
-            if ((vb.flags[idx] & regFlagRawPointer) != 0) {
-                // DEF-D4b: releasing a raw pointer (an address value
-                // loaded from a borrow, e.g. a Vec's data pointer)
-                // must not consume pointers derived from it via
-                // ptr_add. The underlying allocation is owned by the
-                // borrow source, not by this temporary, so the
-                // derived pointers stay valid and may be used after
-                // the base is released (e.g. `&v[mid]` passed to a
-                // fn taking &f64). Detach the children (unlink them
-                // from this base) without consuming them, detach this
-                // base from its own parent, and mark the base itself
-                // consumed so loop-head phi merges still agree.
-                detachInteriorChild(vb.state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, item.operands[0].reg);
-                clearInteriorNode(vb.state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, item.operands[0].reg);
-                vb.state[idx] = maskOf(.consumed);
-            } else {
-                consumeInteriorValue(vb.state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, item.operands[0].reg);
-            }
-        } else {
-            vb.state[idx] = maskOf(.consumed);
-        }
-    }
-    return null;
+    return releaseSourceValue(vb, item, classified.parts[0], item.operands[0].reg);
 }
 
 pub fn armRawCast(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
@@ -175,6 +117,17 @@ pub fn armNative(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
     return null;
 }
 
+/// A forward successor has not been visited yet. Keep the stricter
+/// lifetime if any incoming live address belongs to this frame. Only
+/// the address bit joins: ownership, cleanup and borrow origins do not.
+fn checkTextJoin(vb: *const VerifyBodyCtx, item: inst.Instruction, entry: *LabelSnapshot, target: u32) ?VerifyBodyResult {
+    if (checkCallerBorrowJoin(vb, item, entry)) |tr| return tr;
+    if (vb.isOrdinaryTextBody() and !vb.defined_labels.contains(target)) {
+        mergeFrameAddresses(entry.changes, vb.state, vb.flags);
+    }
+    return null;
+}
+
 pub fn armJmp(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
     _ = classified;
     const target = item.operands[1].label;
@@ -200,6 +153,7 @@ pub fn armJmp(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier
                 return phiStateConflictReport(item, vb.current_function_text, vb.current_is_ffi_wrapper, target, vb.last_seen_label, mismatch, &vb.metadata.symbols);
             }
         }
+        if (checkTextJoin(vb, item, entry, target)) |tr| return tr;
     } else {
         var snapshot = captureLabelSnapshot(vb.allocator, vb.state, vb.origins, vb.locks, vb.flags, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, vb.interior_root, vb.interior_offset, vb.interior_offset_known, vb.alloc_size, vb.alloc_size_known) catch {
             return trapReport(.arena_oom, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "unable to record label state", null);
@@ -235,6 +189,7 @@ pub fn armBr(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.
                     return phiStateConflictReport(item, vb.current_function_text, vb.current_is_ffi_wrapper, target, vb.last_seen_label, mismatch, &vb.metadata.symbols);
                 }
             }
+            if (checkTextJoin(vb, item, entry, target)) |tr| return tr;
         } else {
             var snapshot = captureLabelSnapshot(vb.allocator, vb.state, vb.origins, vb.locks, vb.flags, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, vb.interior_root, vb.interior_offset, vb.interior_offset_known, vb.alloc_size, vb.alloc_size_known) catch {
                 return trapReport(.arena_oom, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "unable to record label state", null);
@@ -275,6 +230,7 @@ pub fn armBrNull(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
                     return phiStateConflictReport(item, vb.current_function_text, vb.current_is_ffi_wrapper, target, vb.last_seen_label, mismatch, &vb.metadata.symbols);
                 }
             }
+            if (checkTextJoin(vb, item, entry, target)) |tr| return tr;
         } else {
             var snapshot = captureLabelSnapshot(vb.allocator, vb.state, vb.origins, vb.locks, vb.flags, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, vb.interior_root, vb.interior_offset, vb.interior_offset_known, vb.alloc_size, vb.alloc_size_known) catch {
                 return trapReport(.arena_oom, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "unable to record label state", null);

@@ -91,7 +91,15 @@ pub fn armLoad(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
     return null;
 }
 
-pub fn armStore(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
+/// The ledger and the typed read must use the very same scoped value.
+pub fn storeValue(vb: *const VerifyBodyCtx, item: *const inst.Instruction) ?u32 {
+    const value = item.operands[2];
+    if (value != .text or !isIdentLike(value.text)) return null;
+    const scope = if (vb.current_scope) |*s| s else return null;
+    return resolveScopedRegId(scope, &vb.metadata.symbols, value.text);
+}
+
+pub fn armStore(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, resolved: ?u32) !?VerifyBodyResult {
     if (vb.sax_context) |ctx| {
         const trimmed = std.mem.trim(u8, item.raw_text, " \t\r");
         if (std.mem.startsWith(u8, trimmed, "store state+") and !vb.current_is_ffi_wrapper) {
@@ -108,11 +116,35 @@ pub fn armStore(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifi
             vb.state[origin_idx] = maskOf(.locked_mut);
         }
     }
-    if (item.operands[2] == .text and isIdentLike(item.operands[2].text)) {
-        if (vb.current_scope) |scope| {
-            if (resolveScopedRegId(&scope, &vb.metadata.symbols, item.operands[2].text)) |value_id| {
-                if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, item.operands[2].text, value_id, vb.state, vb.flags)) |tr| return tr;
-            }
+    if (resolved) |value_id| {
+        if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, item.operands[2].text, value_id, vb.state, vb.flags)) |tr| return tr;
+        if (vb.isOrdinaryTextBody()) {
+            vb.checked_store = @import("text_effects.zig").CheckedStore.capture(&vb.local_owners, &item, value_id, vb.flags);
+        }
+    }
+    return null;
+}
+
+/// Validate the localized operand shape before the existing address arms
+/// use it. The flattener represents a register count and fill value as
+/// .reg, just like the two addresses. Check all scalar reads before any
+/// write-side loan upgrade. This is not a proof of the dynamic byte range.
+fn checkTextBlockInputs(vb: *const VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) ?VerifyBodyResult {
+    if (!vb.isOrdinaryTextBody()) return null;
+    const addresses: usize = if (item.kind == .memset) 1 else 2;
+    for (item.operands[0..addresses], 0..) |op, i| {
+        if (op != .reg or op.reg >= vb.state.len) {
+            return trapReport(.forbidden_syntax, item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[i], null, null, "block operation requires a resolved address register", null);
+        }
+    }
+    for (item.operands[addresses..3], addresses..) |op, i| {
+        switch (op) {
+            .reg => |id| {
+                if (id >= vb.state.len) return trapReport(.unknown_register, item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[i], null, null, "block input is not a local register", null);
+                if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[i], id, vb.state, vb.flags)) |tr| return tr;
+            },
+            .imm_int, .imm_u64, .imm_i64 => {},
+            else => return trapReport(.forbidden_syntax, item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[i], null, null, "block input requires an integer or a register", null),
         }
     }
     return null;
@@ -124,6 +156,7 @@ pub fn armStore(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifi
 /// plus a read of src, including the locked_read -> locked_mut upgrade
 /// that store performs on a borrow-view destination.
 pub fn armMemcpy(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
+    if (checkTextBlockInputs(vb, item, classified)) |tr| return tr;
     if (writeCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags, vb.origins, vb.locks)) |tr| return tr;
     if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[1], item.operands[1].reg, vb.state, vb.flags)) |tr| return tr;
     const dst_idx: usize = @intCast(item.operands[0].reg);
@@ -143,6 +176,7 @@ pub fn armMemcpy(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
 /// that store performs on a borrow-view destination; a register-held val is
 /// read-checked like store's value operand.
 pub fn armMemset(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
+    if (checkTextBlockInputs(vb, item, classified)) |tr| return tr;
     if (writeCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags, vb.origins, vb.locks)) |tr| return tr;
     const dst_idx: usize = @intCast(item.operands[0].reg);
     if ((vb.state[dst_idx] & maskOf(.borrow_view)) != 0) {
@@ -275,6 +309,7 @@ pub fn armPtrAdd(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
         }
     }
     const src_idx: usize = @intCast(item.operands[1].reg);
+    const derived = vb.derivedAddress(item.operands[1].reg);
     const has_field_identity = (vb.state[src_idx] & (maskOf(.active) | maskOf(.borrow_view) | maskOf(.locked_read) | maskOf(.locked_mut) | maskOf(.interior_ptr))) != 0;
     const has_borrow_lifetime = (vb.state[src_idx] & (maskOf(.borrow_view) | maskOf(.ffi_borrow) | maskOf(.interior_ptr))) != 0 or hasInteriorTree(vb.state, vb.interior_first_child, item.operands[1].reg);
     // Static OOB check before linking the child: forming an
@@ -289,7 +324,7 @@ pub fn armPtrAdd(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
     if (has_field_identity) {
         setInteriorOffsetFromBase(&vb.interior, item.operands[1].reg, item.operands[0].reg, staticByteOffset(item.operands[2]));
     }
-    vb.flags[@intCast(item.operands[0].reg)] = 0;
+    vb.flags[@intCast(item.operands[0].reg)] = derived;
     return null;
 }
 
@@ -321,14 +356,15 @@ pub fn armBorrow(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
             return trapReport(.double_mutable_borrow, item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[2], maskOf(.active), vb.state[source_idx], "cannot borrow mut more than once", null);
         }
     }
+    const derived = vb.derivedAddress(source_reg);
     if (assignValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags, maskOf(.active) | maskOf(.borrow_view), &vb.interior)) |tr| return tr;
     setBorrowState(vb.state, vb.flags, vb.origins, vb.locks, item.operands[0].reg, source_reg, is_mut, false);
+    vb.flags[item.operands[0].reg] |= derived;
     return null;
 }
 
 pub fn armMove(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
-    if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags)) |tr| return tr;
-    if (consumeSourceValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags, vb.origins, vb.locks, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, false, &vb.interior)) |tr| return tr;
+    if (consumeSourceValue(vb, item, classified.parts[0], item.operands[0].reg, .explicit)) |tr| return tr;
     return null;
 }
 
@@ -366,8 +402,9 @@ pub fn armTransfer(vb: *VerifyBodyCtx, item: inst.Instruction, classified: class
     // Value retires exactly like a `^` move-out -> Consumed, so
     // the function-exit leak check is satisfied without an
     // opaque emitter-side marker.
-    if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[1], item.operands[1].reg, vb.state, vb.flags)) |tr| return tr;
-    if (consumeSourceValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[1], item.operands[1].reg, vb.state, vb.flags, vb.origins, vb.locks, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, false, &vb.interior)) |tr| return tr;
+    if (consumeSourceValue(vb, item, classified.parts[1], item.operands[1].reg, .explicit)) |tr| return tr;
+    // Separate from the local ledger's exact receiver, retain the
+    // existing register annotation for downstream consumers.
     // Record the obligation on the container with a single
     // `owns_children` bit. This is deliberately a boolean, not a
     // count: deep-drop pairing is NOT implemented and is not

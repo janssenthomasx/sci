@@ -18,6 +18,7 @@ const CDebugVar = @import("sa_llvmc_free.zig").CDebugVar;
 const CFuncKind = @import("sa_llvmc_free.zig").CFuncKind;
 const CFunction = @import("sa_llvmc_free.zig").CFunction;
 const CInstruction = @import("sa_llvmc_free.zig").CInstruction;
+const COp = @import("sa_llvmc_free.zig").COp;
 const COperand = @import("sa_llvmc_free.zig").COperand;
 const CParam = @import("sa_llvmc_free.zig").CParam;
 const CType = @import("sa_llvmc_free.zig").CType;
@@ -71,13 +72,17 @@ pub fn assignOperand(state: *BuildState, base: inst.Instruction) !COperand {
 }
 
 pub fn lowerInstruction(allocator: std.mem.Allocator, state: *BuildState, body_item: referee.AnnotatedInstruction) !?CInstruction {
+    return lowerForInput(allocator, state, body_item, false);
+}
+
+fn lowerForInput(allocator: std.mem.Allocator, state: *BuildState, body_item: referee.AnnotatedInstruction, native_text: bool) !?CInstruction {
     const base = body_item.base;
     const none = COperand{ .kind = .none, .reg = 0, .i64_value = 0, .u64_value = 0, .f64_value = 0, .ty = .void, .name = null };
     const default_ordering: CAtomicOrdering = .seq_cst;
     const default_rmw: CAtomicRmwOp = .add;
     return switch (base.kind) {
         .label => .{ .op = .label, .dst = 0, .operand0 = none, .operand1 = none, .operand2 = none, .ty = .void, .binary_op = .add, .label = try labelNameZ(allocator, state.symbols, base.operands[1]), .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = false, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32) },
-        .alloc, .stack_alloc => |k| .{ .op = if (k == .alloc) .alloc else .stack_alloc, .dst = try state.regSlot(base.operands[0].reg), .operand0 = try state.operand(base.operands[1]), .operand1 = none, .operand2 = none, .ty = .ptr, .binary_op = .add, .label = null, .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = true, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32), .is_malloc = (k == .alloc) },
+        .alloc, .stack_alloc => |k| .{ .op = if (k == .stack_alloc) .stack_alloc else if (native_text) .text_alloc else .alloc, .dst = try state.regSlot(base.operands[0].reg), .operand0 = try state.operand(base.operands[1]), .operand1 = none, .operand2 = none, .ty = .ptr, .binary_op = .add, .label = null, .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = true, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32), .is_malloc = (k == .alloc) },
         .load, .take => |k| blk: {
             const loaded_ty = if (base.operands[3] == .ty) sig.primTypeFromTag(base.operands[3].ty) orelse .i64 else sig.PrimType.i64;
             const indirect_sig_index: u32 = if (loaded_ty == .ptr)
@@ -100,12 +105,28 @@ pub fn lowerInstruction(allocator: std.mem.Allocator, state: *BuildState, body_i
         .op => blk: {
             const opcode = base.op_kind orelse return error.InvalidOperand;
             if (inst.isTypeConversionOpKind(opcode)) {
-                break :blk .{ .op = conversionOp(opcode), .dst = try state.regSlot(base.operands[0].reg), .operand0 = try state.operand(base.operands[1]), .operand1 = none, .operand2 = none, .ty = try opConversionTy(base), .binary_op = .add, .label = null, .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = true, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32) };
+                // Explicit text conversions interpret the source bits by
+                // opcode, independently of the register declaration.
+                const op = if (native_text and base.operands[1] == .reg) switch (opcode) {
+                    .zext => COp.text_zext,
+                    .sext => COp.text_sext,
+                    .sitofp => COp.text_sitofp,
+                    .uitofp => COp.text_uitofp,
+                    else => conversionOp(opcode),
+                } else conversionOp(opcode);
+                break :blk .{ .op = op, .dst = try state.regSlot(base.operands[0].reg), .operand0 = try state.operand(base.operands[1]), .operand1 = none, .operand2 = none, .ty = try opConversionTy(base), .binary_op = .add, .label = null, .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = true, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32) };
             }
             if (opcode == .fneg) {
                 break :blk .{ .op = .op, .dst = try state.regSlot(base.operands[0].reg), .operand0 = .{ .kind = .imm_f64, .reg = 0, .i64_value = 0, .u64_value = 0, .f64_value = 0.0, .ty = .f64, .name = null }, .operand1 = try state.operand(base.operands[1]), .operand2 = none, .ty = .f64, .binary_op = try binaryOp(opcode), .label = null, .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = true, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32) };
             }
-            break :blk .{ .op = .op, .dst = try state.regSlot(base.operands[0].reg), .operand0 = try state.operand(base.operands[1]), .operand1 = try state.operand(base.operands[2]), .operand2 = none, .ty = if (isFloatOp(opcode)) .f64 else .i64, .binary_op = try binaryOp(opcode), .label = null, .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = true, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32) };
+            // Preserve explicit ordering before binaryOp maps the legacy
+            // lt/gt aliases to the same predicates as slt/sgt.
+            const explicit_order = switch (opcode) {
+                .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge => true,
+                else => false,
+            };
+            const compare_regs = native_text and explicit_order and base.operands[1] == .reg and base.operands[2] == .reg;
+            break :blk .{ .op = if (compare_regs) .text_order else .op, .dst = try state.regSlot(base.operands[0].reg), .operand0 = try state.operand(base.operands[1]), .operand1 = try state.operand(base.operands[2]), .operand2 = none, .ty = if (isFloatOp(opcode)) .f64 else .i64, .binary_op = try binaryOp(opcode), .label = null, .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = true, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32) };
         },
         .ptr_add => .{ .op = .ptr_add, .dst = try state.regSlot(base.operands[0].reg), .operand0 = try state.operand(base.operands[1]), .operand1 = try state.operand(base.operands[2]), .operand2 = none, .ty = .ptr, .binary_op = .add, .label = null, .false_label = null, .callee = null, .args = &.{}, .arg_count = 0, .indirect_param_tys = &.{}, .indirect_param_count = 0, .has_dst = true, .atomic_ordering = default_ordering, .atomic_second_ordering = default_ordering, .atomic_rmw_op = default_rmw, .return_fallible = false, .indirect_sig_index = std.math.maxInt(u32) },
         // Bulk byte copy: llvm.memcpy(dst, src, n). No destination register;
@@ -209,7 +230,7 @@ pub fn lowerInstruction(allocator: std.mem.Allocator, state: *BuildState, body_i
         // the bytes; the Referee consumed the semantic fact. No machine code.
         .transfer => null,
         .release => .{
-            .op = .release,
+            .op = if (native_text) .text_release else .release,
             .dst = 0,
             .operand0 = try state.operand(base.operands[0]),
             .operand1 = none,
@@ -288,6 +309,8 @@ pub fn emitJobBackingAllocator(parent_allocator: std.mem.Allocator, worker_count
 
 pub fn emitWorker(comptime VerifiedType: type, context_ptr: *anyopaque) void {
     const context: *ParallelEmitContext(VerifiedType) = @ptrCast(@alignCast(context_ptr));
+    const native_text = std.mem.endsWith(u8, context.source_path, ".sa") and
+        !context.options.wasm_compat and context.options.target_triple == null;
     while (true) {
         const task_idx = context.next_task.fetchAdd(1, .monotonic);
         if (task_idx >= context.tasks.len) return;
@@ -354,7 +377,7 @@ pub fn emitWorker(comptime VerifiedType: type, context_ptr: *anyopaque) void {
             const body = context.verified.annotated[task.start_idx + 1 .. task.end_idx];
             var state = BuildState.init(a, &context.verified.symbols, fsig, functionUsesGlobalRegIds(fsig, body), context.verified.function_sigs, context.function_sig_index, context.shared_tables, context.anon_string_names);
             for (body, task.start_idx + 1..) |body_item, annotated_idx| {
-                if (lowerInstruction(a, &state, body_item) catch |err| {
+                if (lowerForInput(a, &state, body_item, native_text) catch |err| {
                     job.err = err;
                     return;
                 }) |ci| {

@@ -30,14 +30,18 @@ const fn_size_guard = @import("../fn_size_guard.zig");
 const reportPluginImportDiagnostic = @import("compile.zig").reportPluginImportDiagnostic;
 const trapFromFlattenError = @import("trap_errors.zig").trapFromFlattenError;
 const incr_verify = @import("../incr_verify.zig");
-const verifyModeByte = @import("compile.zig").verifyModeByte;
-const trustedSabVerifyOk = @import("compile.zig").trustedSabVerifyOk;
+const SourceVerifier = @import("compile.zig").SourceVerifier;
 const computeCompileMetrics = @import("compile.zig").computeCompileMetrics;
-const referee = @import("../referee.zig");
 const setFile = @import("trap_errors.zig").setFile;
 
-/// Check-oriented compile: flatten + verify, with verdict-cache short circuit.
+/// Check-only result. A cached verdict is telemetry, never an emit unit.
 pub fn compileSourceForCheck(allocator: std.mem.Allocator, source_path: []const u8, options: CompileOptions) !CompileResult {
+    return checkWithVerifier(allocator, source_path, options, .text);
+}
+
+fn checkWithVerifier(allocator: std.mem.Allocator, source_path: []const u8, options: CompileOptions, verifier: SourceVerifier) !CompileResult {
+    if (options.strict_text != null and
+        (verifier != .text or !std.mem.endsWith(u8, source_path, ".sa"))) return error.UnsupportedStrictTextMode;
     var memory_metrics: ?CompileMemoryMetrics = if (options.mem_report) .{} else null;
     if (memory_metrics) |*memory| memory.recordStart();
     const total_start = if (options.profile) std.Io.Clock.awake.now(sio.io()) else null;
@@ -104,27 +108,26 @@ pub fn compileSourceForCheck(allocator: std.mem.Allocator, source_path: []const 
         return .{ .trap = size_trap };
     }
 
-    const content_hash = incr_verify.hashInstructionsMode(flat.instructions, verifyModeByte(options.default_immutable));
+    const content_hash = verifier.digest(&flat, options.default_immutable);
     const verify_start = if (options.profile) std.Io.Clock.awake.now(sio.io()) else null;
-    if (!options.skip_verdict_cache and incr_verify.isVerified(content_hash, "check")) {
-        // Verdict hit: build a trusted shell without re-running the referee.
-        const trusted = try trustedSabVerifyOk(allocator, &flat);
-        const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
-        var metrics = computeCompileMetrics(&flat, &trusted, if (options.profile) .{ .load_ns = load_ns, .setup_ns = setup_ns, .flatten_ns = flatten_ns, .verify_ns = verify_ns, .total_ns = if (total_start) |start| elapsedNs(start) else null } else null, memory_metrics);
-        metrics.cache = .{ .kind = "verdict", .hit = true };
-        return .{ .ok = .{ .flat = flat, .verified = trusted, .metrics = metrics } };
-    }
+    // A marker says nothing about this request's resolved declarations,
+    // grants or verified annotations. Check the current input even on hit.
+    const verdict_hit = !options.skip_verdict_cache and incr_verify.isVerified(content_hash, "check");
 
-    const verified = try referee.verifyWithOptions(allocator, flat.instructions, flat.const_decls, .{
+    const verify_options = @import("../referee.zig").VerifyOptions{
         .jobs = options.jobs,
         .package_grants = package_grants,
         .stage_reporter = null,
         .default_immutable = options.default_immutable,
-    });
+    };
+    const verified = switch (verifier) {
+        .text => try @import("../verifier/free_annotated_slice.zig").verifyForCheckRequest(allocator, flat.instructions, flat.const_decls, verify_options, options.strict_text),
+        .pristine => try verifier.verify(allocator, &flat, verify_options),
+    };
     const verify_ns = if (verify_start) |start| elapsedNs(start) else 0;
     return switch (verified) {
         .ok => |ok| blk: {
-            incr_verify.recordVerified(content_hash, "check");
+            if (!verdict_hit) incr_verify.recordVerified(content_hash, "check");
             // NOTE: no recordResultFromInstructions call here on purpose
             // (LINE-OPT-INCR-SNAPSHOT-FIX, R320 opt1_stop). The B-B result
             // snapshot it built is a write-only cache: hasResult has zero
@@ -134,7 +137,7 @@ pub fn compileSourceForCheck(allocator: std.mem.Allocator, source_path: []const 
             // 100k cold compile). The verdict-only cache above
             // (recordVerified) is the live cache and is untouched.
             var metrics = computeCompileMetrics(&flat, &ok, if (options.profile) .{ .load_ns = load_ns, .setup_ns = setup_ns, .flatten_ns = flatten_ns, .verify_ns = verify_ns, .total_ns = if (total_start) |start| elapsedNs(start) else null } else null, memory_metrics);
-            metrics.cache = .{ .kind = "verdict", .hit = false };
+            metrics.cache = .{ .kind = "verdict", .hit = verdict_hit };
             break :blk .{ .ok = .{ .flat = flat, .verified = ok, .metrics = metrics } };
         },
         .trap => |report| {
@@ -179,15 +182,14 @@ pub fn executeCheck(
     const source_path = source_arg.?;
     configureCompileDiagnostics(&compile_options, json_mode);
 
-    // --emit-sab encodes from the flat itself (encodeSabFromFlat re-verifies
-    // the pristine stream and reads flat.symbols), so the verdict-cache
-    // fast path must not repurpose that flat in place (finding D).
+    // Encoding retains its pristine verifier and skips marker lookup.
     compile_options.skip_verdict_cache = emit_sab_path != null;
 
     const total_start = std.Io.Clock.awake.now(sio.io());
-    // Flatten via compileSource front half by reusing compileSource then discarding codegen.
-    // Fast path: if we already verified this instruction stream, skip verify.
-    const compiled = try compileSourceForCheck(allocator, source_path, compile_options);
+    const compiled = if (emit_sab_path == null)
+        try compileSourceForCheck(allocator, source_path, compile_options)
+    else
+        try checkWithVerifier(allocator, source_path, compile_options, .pristine);
     const wall_ns = elapsedNs(total_start);
     switch (compiled) {
         .trap => |report| {
@@ -220,14 +222,16 @@ pub fn executeCheck(
             if (json_mode) {
                 try stdout.writeAll("{\"status\":\"ok\",\"metrics\":");
                 try writeMetricsJson(stdout, owned.metrics);
+                if (compile_options.strict_text != null) try stdout.writeAll(",\"strict_text\":true");
                 try stdout.print(",\"wall_ms\":{d}", .{wall_ns / 1_000_000});
                 try stdout.writeAll("}\n");
             } else {
                 const cache_hit = if (owned.metrics.cache) |c| c.hit else false;
-                try stdout.print("check ok: instructions={d} compile_tokens={d} verdict_cache={s}\n", .{
+                try stdout.print("check ok: instructions={d} compile_tokens={d} verdict_cache={s}{s}\n", .{
                     owned.metrics.instruction_count,
                     owned.metrics.compile_tokens,
                     if (cache_hit) "hit" else "miss",
+                    if (compile_options.strict_text != null) " strict_text=true" else "",
                 });
             }
             return 0;

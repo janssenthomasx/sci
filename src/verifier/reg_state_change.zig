@@ -107,6 +107,9 @@ pub const SaxValidationContext = struct {
 };
 
 pub const VerifyBodyOk = struct {
+    // Internal only. The caller consumes this before releasing metadata;
+    // neither public VerifyOk nor any annotation carries a borrowed span.
+    schedule: ?@import("text_schedule.zig").Span = null,
     annotated: []AnnotatedInstruction,
     gas: gas.GasReport,
     has_unbounded_loop: bool,
@@ -227,6 +230,21 @@ pub const ParallelVerifyContext = struct {
 };
 
 pub const CollectResult = struct {
+    // Only an ordinary source-text check may rely on a freshly parsed
+    // parameter declaration at a fallible early exit.
+    text_borrow_params: bool = false,
+    // Immutable during native text verification, borrowed by the
+    // existing workers. Never copied into VerifyOk or a cache record.
+    exit_plans: []const @import("text_effects.zig").ExitPlan = &.{},
+    // Transient, declaration-owned worker evidence. Not an annotation,
+    // cached signature, or caller-supplied declaration summary.
+    read_trails: []@import("text_schedule.zig").ReadTrail = &.{},
+    // A bounded, invocation-local observation on explicit check refusals
+    // only. Disjoint declaration writers, never an admission or an ABI.
+    check_read_bodies: []@import("text_schedule.zig").CheckReadBody = &.{},
+    // Frozen only after verification of requested local leaf bodies.
+    // Not persisted or exposed by VerifyOk.
+    checked_receivers: ?*const @import("text_effects.zig").Receivers = null,
     symbols: symbol.SymbolTable,
     sigs: std.array_list.Managed(sig.FunctionSig),
     sig_index_by_name: std.StringHashMap(usize),
@@ -234,6 +252,8 @@ pub const CollectResult = struct {
     function_starts: std.array_list.Managed(usize),
     // Const global ids, built once per verify call (OPTIMIZE-IMPL-1 step 2).
     const_ids: std.AutoHashMap(u32, void),
+    // Attached only to an explicitly sampled test batch after preflight.
+    observed_call: if (builtin.is_test) ?*@import("text_effects.zig").TestValueEdge else void = if (builtin.is_test) null else {},
 };
 
 pub var test_classify_line_count: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
@@ -547,6 +567,13 @@ pub const regFlagStackAlloc: u8 = 0x02;
 pub const regFlagImmutable: u8 = 0x04;
 pub const regFlagBranchCondition: u8 = 0x08;
 pub const regFlagEphemeralScalar: u8 = 0x10;
+/// A derived address has the frame's lifetime, NOT the allocation's
+/// ownership or its local release/exit exemptions. Verifier flags only.
+pub const regFlagFrameAddress: u8 = 0x20;
+
+pub fn derivedFrameFlag(source: u8) u8 {
+    return if (source & (regFlagStackAlloc | regFlagFrameAddress) != 0) regFlagFrameAddress else 0;
+}
 
 pub const InteriorContext = struct {
     state: []u16,

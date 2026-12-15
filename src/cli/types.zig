@@ -5,6 +5,7 @@ const referee = @import("../referee.zig");
 const flattener = @import("../flattener.zig");
 const fn_size_guard = @import("../fn_size_guard.zig");
 const std = @import("std");
+const StrictRequest = @import("../verifier/text_schedule.zig").StrictRequest;
 const DceMode = @import("../emit_options.zig").DceMode;
 const AsmOptMode = @import("../emit_options.zig").AsmOptMode;
 const AsmSecurityFlag = @import("../emit_options.zig").AsmSecurityFlag;
@@ -76,6 +77,7 @@ pub const PackageTrapInfo = struct {
 };
 
 pub const CompileOptions = struct {
+    strict_text: ?*StrictRequest = null,
     jobs: ?usize = null,
     jobs_explicit: bool = false,
     dce: DceMode = .std,
@@ -127,6 +129,14 @@ pub const CompileOptions = struct {
     /// the option parser before any emission happens.
     asm_retpoline: AsmSecurityFlag = .off,
     asm_cet_endbr64: AsmSecurityFlag = .off,
+
+    // Call before any binary/project lookup or language frontend work.
+    // The strict evidence is for this compiler's ordinary host SA input.
+    pub fn requireNativeTextMode(self: *const CompileOptions, path: []const u8, library: ?LibKind) !void {
+        if (self.strict_text == null) return;
+        if (!std.mem.endsWith(u8, path, ".sa") or self.target_triple != null or
+            (library != null and library != .static)) return error.UnsupportedStrictTextMode;
+    }
 };
 
 pub const WasmTarget = struct {
@@ -427,6 +437,7 @@ pub const TestCommandOptions = struct {
 };
 
 pub const ExecuteOptions = struct {
+    strict_text: ?*StrictRequest = null,
     stdin_reader: ?*std.Io.Reader = null,
     stdin_is_tty: ?bool = null,
 };
@@ -437,6 +448,7 @@ pub const LanguageRoute = union(enum) {
 };
 
 pub fn applyExecuteOptions(options: *CompileOptions, exec_options: ExecuteOptions, diagnostic_writer: *std.Io.Writer) void {
+    options.strict_text = exec_options.strict_text;
     options.stdin_reader = exec_options.stdin_reader;
     options.stdin_is_tty = exec_options.stdin_is_tty;
     options.diagnostic_writer = diagnostic_writer;

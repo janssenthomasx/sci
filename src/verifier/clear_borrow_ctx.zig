@@ -20,10 +20,12 @@ const ConstVTable = @import("reg_state_change.zig").ConstVTable;
 const FunctionRegScope = @import("reg_state_change.zig").FunctionRegScope;
 const InteriorContext = @import("reg_state_change.zig").InteriorContext;
 const LabelSnapshot = @import("reg_state_change.zig").LabelSnapshot;
+const LabelStateChange = @import("reg_state_change.zig").LabelStateChange;
 const RegStateChange = @import("reg_state_change.zig").RegStateChange;
 const RegStateDelta = @import("reg_state_change.zig").RegStateDelta;
 const SaxValidationContext = @import("reg_state_change.zig").SaxValidationContext;
 const VerifyBodyResult = @import("reg_state_change.zig").VerifyBodyResult;
+const VerifyBodyCtx = @import("verify_body_ctx.zig").VerifyBodyCtx;
 const captureLabelSnapshot = @import("const_trap.zig").captureLabelSnapshot;
 const consumeInteriorChildren = @import("snapshot_merge_state_in_scope.zig").consumeInteriorChildren;
 const consumeInteriorValue = @import("snapshot_merge_state_in_scope.zig").consumeInteriorValue;
@@ -34,6 +36,7 @@ const hasInteriorTree = @import("const_trap.zig").hasInteriorTree;
 const isConstData = @import("reg_state_change.zig").isConstData;
 const isDecl = @import("const_trap.zig").isDecl;
 const isImmutableConst = @import("reg_state_change.zig").isImmutableConst;
+const isFrameBound = @import("collect_metadata.zig").isFrameBound;
 const isStackAllocated = @import("collect_metadata.zig").isStackAllocated;
 const maskOf = @import("reg_state_change.zig").maskOf;
 const readCheck = @import("collect_metadata.zig").readCheck;
@@ -141,7 +144,7 @@ pub fn consumeAtContractBoundaryCtx(
     if (hasActiveBorrowRefs(locks, id)) {
         return trapReport(.borrow_conflict, item, function_text, is_ffi_wrapper, name, maskOf(.active), state[idx], "borrow rules reject this access", null);
     }
-    if (isStackAllocated(flags, origins, state, id)) {
+    if (isFrameBound(flags, origins, state, id)) {
         return trapReport(.stack_escape, item, function_text, is_ffi_wrapper, name, maskOf(.active), state[idx], "stack allocation cannot cross a native escape boundary", null);
     }
 
@@ -327,6 +330,193 @@ pub const VerifierBufferPool = struct {
     }
 };
 
+/// A slot being its own origin is a claim, not proof that the caller
+/// still owns this view. A function-wide use or branch flag cannot
+/// settle a live obligation on the current path. Other front ends and
+/// nonordinary signatures retain their pre-existing exit policies.
+const CallerBorrow = enum {
+    unrelated,
+    legacy,
+    original,
+    outstanding,
+
+    fn classify(text: bool, signature: ?*const sig.FunctionSig, slot: usize, mask: u16, origin: ?u32, locks: u16, child: ?u32) CallerBorrow {
+        if ((mask & maskOf(.borrow_view)) == 0 or origin == null or origin.? != slot) return .unrelated;
+        if (!text) return .legacy;
+        const decl = signature orelse return .outstanding;
+        if (decl.kind != .normal or decl.is_ffi_wrapper) return .legacy;
+
+        const seeded = maskOf(.active) | maskOf(.borrow_view) | maskOf(.locked_read);
+        if (mask != seeded or locks != 1 or child != null) return .outstanding;
+        // Text collection lays out the formals first, in declaration order.
+        if (decl.params.len != decl.param_ids.len or slot >= decl.params.len or slot >= decl.reg_ids.len) return .outstanding;
+        if (decl.param_ids[slot] != decl.reg_ids[slot] or decl.params[slot].cap != .borrow) return .outstanding;
+        return .original;
+    }
+};
+
+// A snapshot records more than the state mask: taking a read borrow
+// of a caller's view updates the lock count without changing that mask.
+// Compare only a known, live formal view against another such view.
+// Locals, ended views, scalar formals and unknown origins retain the
+// existing join rules. No incoming edge contributes proof to another.
+fn formalViewProof(decl: *const sig.FunctionSig, view: LabelStateChange) ?bool {
+    if (decl.kind != .normal or decl.is_ffi_wrapper) return null;
+    if (decl.params.len != decl.param_ids.len) return null;
+    const live = maskOf(.active) | maskOf(.borrow_view);
+    const mask = view.state orelse return null;
+    if ((mask & live) != live or ((view.flags orelse 0) & ~regFlagBranchCondition) != 0) return null;
+    const origin = view.origins orelse return null;
+    for ([_]u32{ view.reg, origin }) |slot| {
+        if (slot >= decl.params.len or slot >= decl.reg_ids.len or decl.param_ids[slot] != decl.reg_ids[slot]) return null;
+        const param = decl.params[slot];
+        if (param.cap != .borrow or (param.nominal == null and sig.isScalarPrimType(param.ty))) return null;
+    }
+    return CallerBorrow.classify(true, decl, view.reg, mask, origin, view.locks orelse 0, view.interior_first_child) == .original;
+}
+
+pub fn originalReadView(vb: *const VerifyBodyCtx, at: u32) bool {
+    if (!vb.isOrdinaryTextBody() or at >= vb.state.len or vb.flags[at] != 0 or
+        vb.interior_parent[at] != null or vb.interior_root[at] != null or vb.interior_next_sibling[at] != null or
+        vb.interior_offset_known[at] or vb.alloc_size_known[at]) return false;
+    return formalViewProof(&vb.current_sig.?, liveBinding(vb, at)) == true;
+}
+
+fn formalViewConflict(decl: *const sig.FunctionSig, saved: LabelStateChange, incoming: LabelStateChange) bool {
+    if (saved.reg != incoming.reg) return false;
+    const first = formalViewProof(decl, saved) orelse return false;
+    const other = formalViewProof(decl, incoming) orelse return false;
+    return first != other;
+}
+
+// Compare the actual local binding both at a join and at an exit.
+// Never infer identity from a name or the recorded allocation size.
+pub fn liveBinding(vb: *const VerifyBodyCtx, id: u32) LabelStateChange {
+    return .{
+        .reg = id,
+        .state = vb.state[id],
+        .origins = vb.origins[id],
+        .locks = vb.locks[id],
+        .flags = vb.flags[id],
+        .interior_parent = vb.interior_parent[id],
+        .interior_first_child = vb.interior_first_child[id],
+        .interior_root = vb.interior_root[id],
+    };
+}
+
+/// Called only after the usual label-state compatibility check succeeds.
+/// Do not mutate the saved snapshot or choose a proof by predecessor order.
+pub fn checkCallerBorrowJoin(vb: *const VerifyBodyCtx, item: inst.Instruction, entry: *const LabelSnapshot) ?VerifyBodyResult {
+    if (!vb.metadata.text_borrow_params or vb.current_is_ffi_wrapper) return null;
+    const decl = if (vb.current_sig) |*d| d else return null;
+    if (decl.kind != .normal or decl.params.len == 0) return null;
+    for (entry.changes) |change| {
+        const idx = change.reg;
+        if (idx >= decl.params.len or idx >= vb.state.len or decl.params[idx].cap != .borrow) continue;
+        if (formalViewConflict(decl, change, liveBinding(vb, idx))) return trapReport(.phi_state_conflict, item, vb.current_function_text, false, decl.params[idx].name, null, null, "incoming paths disagree on the original caller borrow", "keep the same caller view and end any extra borrows before joining");
+    }
+    return null;
+}
+
+pub const ExitKind = enum { ordinary, early, other_block_end };
+
+fn plainValueExit(exit: ExitKind, decl: *const sig.FunctionSig) bool {
+    if (exit == .other_block_end or (exit == .early and !decl.return_fallible)) return false;
+    return (decl.return_cap orelse .by_value) == .by_value and decl.return_nominal == null and sig.isScalarPrimType(decl.return_ty);
+}
+
+/// Only an actual scalar binding on a complete local path qualifies.
+/// Scanning the legacy register state is still mandatory; a missing
+/// projection cannot certify either a release or an exit.
+pub fn localValueExit(vb: *const VerifyBodyCtx, id: u32, kind: ExitKind) @import("ownership_ledger.zig").Ledger.Exit {
+    if (!vb.isOrdinaryTextBody() or !vb.check_exit_leaks or vb.local_owners.incomplete) return .unverified;
+    if (!plainValueExit(kind, &vb.current_sig.?) or id >= vb.state.len) return .unverified;
+    if (vb.local_owners.current(id) != null or vb.origins[id] != null or vb.locks[id] != 0) return .unverified;
+    if (vb.interior_parent[id] != null or vb.interior_root[id] != null or vb.interior_first_child[id] != null) return .unverified;
+    const mask = if (kind == .early) maskOf(.fallible) else maskOf(.active);
+    if (vb.flags[id] & ~regFlagBranchCondition != regFlagEphemeralScalar or vb.state[id] != mask) return .unverified;
+    return vb.local_owners.exit();
+}
+
+// An allocation that is still owned here must be accounted for on
+// this path (R4/R20). No exact identity means unknown, never consumed.
+fn currentLocalOwner(exit: ExitKind, decl: *const sig.FunctionSig, state: *const @import("ownership_ledger.zig").Ledger, owner: LabelStateChange) bool {
+    return plainValueExit(exit, decl) and @import("text_effects.zig").localOwner(state, decl, owner) != null;
+}
+
+// R4/R5/R18: a scalar return cannot carry either side of a current
+// local loan. A function-wide consumption bit says nothing about when
+// this view was bound. Require evidence from BOTH live slots; the
+// declaration alone does not establish that this is the entry value.
+fn currentOwnerLoan(exit: ExitKind, decl: *const sig.FunctionSig, view: LabelStateChange, owner: LabelStateChange) bool {
+    if (!plainValueExit(exit, decl)) return false;
+    if (decl.params.len != decl.param_ids.len or owner.reg >= decl.params.len or owner.reg >= decl.reg_ids.len) return false;
+    if (view.reg < decl.params.len or view.reg >= decl.reg_ids.len or view.origins != owner.reg) return false;
+    if (decl.param_ids[owner.reg] != decl.reg_ids[owner.reg] or decl.reg_ids[view.reg] == decl.reg_ids[owner.reg]) return false;
+    const param = decl.params[owner.reg];
+    if (param.cap != .move or param.ty != .ptr or param.nominal != null) return false;
+    // Only a plain local view of a singly locked, direct owner.
+    // Nested views, raw/stack values, and derived addresses keep their
+    // separate existing rules; do not infer a proof across aliases.
+    for ([_]LabelStateChange{ view, owner }) |binding| {
+        if (binding.flags != 0 or binding.interior_parent != null or binding.interior_root != null or binding.interior_first_child != null) return false;
+    }
+    if (view.state != (maskOf(.active) | maskOf(.borrow_view)) or view.locks != 0) return false;
+    if (owner.origins != null or owner.locks != 1) return false;
+    return owner.state == maskOf(.locked_read) or owner.state == maskOf(.locked_mut);
+}
+
+/// Use the same live register, declaration, lock count and child links
+/// at both exits. Keep the existing path-specific exceptions explicit.
+pub fn exitRegisterSettled(vb: *const VerifyBodyCtx, idx: usize, exit: ExitKind) bool {
+    const mask = vb.state[idx];
+    if (mask == 0 or mask == maskOf(.consumed) or mask == maskOf(.untracked)) return true;
+    if (exit == .early and (mask & (maskOf(.active) | maskOf(.locked_read) | maskOf(.locked_mut))) == 0) return true;
+
+    // Hard const data, ephemeral scalars and raw pointers carry no
+    // ownership. An immutable binding is NOT necessarily hard const.
+    const flags = vb.flags[idx];
+    if ((flags & (regFlagImmutable | regFlagEphemeralScalar | regFlagRawPointer)) != 0) return true;
+    if ((mask & maskOf(.borrow_view)) != 0) {
+        const origin = vb.origins[idx];
+        if (origin) |id| {
+            if (isConstData(vb.flags, id)) return true;
+            if (id < vb.flags.len and (vb.flags[id] & regFlagEphemeralScalar) != 0) return true;
+        }
+        // DEF-1012-BORROW-REBIND: a store can read a caller parameter
+        // without consuming it. Only its original state qualifies; a
+        // separate local borrow of an owner remains subject to the scan.
+        const proof = CallerBorrow.classify(
+            vb.metadata.text_borrow_params,
+            if (vb.current_sig) |*decl| decl else null,
+            idx,
+            mask,
+            origin,
+            vb.locks[idx],
+            vb.interior_first_child[idx],
+        );
+        switch (proof) {
+            .outstanding => return false,
+            .original => if (exit != .early or flags == 0) return true,
+            .legacy => if (exit != .early) return true,
+            .unrelated => {},
+        }
+    }
+    if (exit != .early and (flags & regFlagBranchCondition) != 0) return true;
+    if (isStackAllocated(vb.flags, vb.origins, vb.state, @intCast(idx))) return true;
+    if (idx >= vb.consumed_in_function.len or !vb.consumed_in_function[idx]) return false;
+    // Only narrow the legacy fallback. A settled or exempt register
+    // above must never acquire an obligation from function history.
+    if (!vb.isOrdinaryTextBody()) return true;
+    if (currentLocalOwner(exit, &vb.current_sig.?, &vb.local_owners, liveBinding(vb, @intCast(idx)))) return false;
+    if ((mask & maskOf(.borrow_view)) != 0) {
+        if (vb.origins[idx]) |origin| {
+            if (origin < vb.state.len and currentOwnerLoan(exit, &vb.current_sig.?, liveBinding(vb, @intCast(idx)), liveBinding(vb, origin))) return false;
+        }
+    }
+    return true;
+}
+
 /// Scan one finished function's exit state for live owned registers.
 ///
 /// HOST-VERIFIER-SCOPE: this used to run only once, at the end of
@@ -336,70 +526,18 @@ pub const VerifierBufferPool = struct {
 /// parallel path). It is now called at every function boundary (see
 /// the `isDecl` arm) and at end of stream, so every function is
 /// checked. Returns the trap result on the first live register, or
-/// null when the function exits clean. `scope` is optional only so
-/// the check stays a no-op on streams without a scope; callers pass
-/// the finished function's scope.
-pub fn checkExitLeaks(
-    state: []const u16,
-    flags: []const u8,
-    origins: []const ?u32,
-    consumed_in_function: []const bool,
-    scope: ?*const FunctionRegScope,
-    metadata: *const CollectResult,
-    sax_context: ?SaxValidationContext,
-    location: inst.Instruction,
-    function_text: ?[]const u8,
-    is_ffi_wrapper: bool,
-) ?VerifyBodyResult {
-    for (state, 0..) |mask, idx| {
-        if (mask == 0 or mask == maskOf(.consumed) or mask == maskOf(.untracked)) continue;
-        // Only const data is exempt from the leak check; an immutable
-        // binding still owns its allocation and must be released.
-        if ((flags[idx] & regFlagImmutable) != 0) continue;
-        if ((flags[idx] & regFlagEphemeralScalar) != 0) continue;
-        // Raw pointers carry no ownership (release is a no-op for them);
-        // a live raw-pointer temp is never a leak, same as an ephemeral
-        // scalar temp.
-        if ((flags[idx] & regFlagRawPointer) != 0) continue;
-        // A borrow view of hard const data (@const) carries no ownership
-        // and its referent can never be retired while borrowed (const
-        // data is never locked, moved, or released); a live borrow of
-        // const data at function exit is never a leak, same as a live
-        // raw-pointer temp. A borrow view of an owned value is NOT
-        // exempted: the move path does not check borrow locks, so the
-        // exit scan on the view is the backstop that catches
-        // move-while-borrowed.
-        if ((mask & maskOf(.borrow_view)) != 0) {
-            const origin = origins[idx];
-            if (origin != null and isConstData(flags, origin.?)) continue;
-            // VERIFIER-BFULL (G6): a borrow view of a scalar origin
-            // owes nothing — the origin itself is freely droppable, so
-            // the view needs no explicit end. A view of an owned value
-            // is still scanned: the exit scan on the view is the
-            // backstop that catches move-while-borrowed.
-            if (origin != null and origin.? < flags.len and (flags[origin.?] & regFlagEphemeralScalar) != 0) continue;
-            // DEF-1012-BORROW-REBIND: a borrow parameter is a borrow view
-            // whose origin is itself — verify_body.zig seeds `origins[reg]
-            // = reg` and `locks[reg] = 1` for every cap=.borrow param. It
-            // borrows caller-owned data and holds no ownership of its own,
-            // so a live borrow param at function exit is not a MemoryLeak.
-            //
-            // The trigger shape (`let use_opts = opts; use_opts = opts;`)
-            // lowers to `store local+0, opts as ptr` twice. armAssign
-            // consumes the source borrow when it aliases, but `store` only
-            // reads it, so the original param register stays live (state
-            // Composite, actual_mask 19 = Active|Locked_Read|BorrowView)
-            // at exit and used to trap 1012. Retire just that self-origin
-            // borrow view here; owned registers (alloc / move params / `&x`
-            // views of owned values) keep their exit obligations and still
-            // trap. This is the accounting fix, not a corpus/gen-side dodge.
-            if (origin != null and origin.? == @as(u32, @intCast(idx))) continue;
-        }
-        if ((flags[idx] & regFlagBranchCondition) != 0) continue;
-        if (isStackAllocated(flags, origins, state, @intCast(idx))) continue;
-        if (idx < consumed_in_function.len and consumed_in_function[idx]) continue;
-        const leak_name = scope.?.nameOf(&metadata.symbols, @intCast(idx)) orelse metadata.symbols.lookupName(scope.?.globalId(@intCast(idx)));
-        if (sax_context) |ctx| {
+/// null when the function exits clean.
+pub fn checkExitLeaks(vb: *const VerifyBodyCtx, location: inst.Instruction) ?VerifyBodyResult {
+    // A trailing jump/loop boundary is not an actual scalar return.
+    const exit: ExitKind = if (location.kind == .return_) .ordinary else .other_block_end;
+    for (vb.state, 0..) |mask, idx| {
+        if (exitRegisterSettled(vb, idx, exit)) continue;
+        const scope = &vb.current_scope.?;
+        const metadata = vb.metadata;
+        const function_text = vb.current_function_text;
+        const is_ffi_wrapper = vb.current_is_ffi_wrapper;
+        const leak_name = scope.nameOf(&metadata.symbols, @intCast(idx)) orelse metadata.symbols.lookupName(scope.globalId(@intCast(idx)));
+        if (vb.sax_context) |ctx| {
             if (is_ffi_wrapper and function_text != null and std.mem.containsAtLeast(u8, function_text.?, 1, "destroy")) {
                 return saxReport(ctx, .sax_state_leak, location, leak_name, null, mask, "live state remains at component teardown", null);
             }
@@ -415,4 +553,173 @@ pub fn checkExitLeaks(
 /// reports, so the trap kind alone classifies it.
 pub fn isExitLeakReport(report: trap.TrapReport) bool {
     return report.trap == .memory_leak or report.trap == .sax_state_leak;
+}
+
+test "text exit: current owner loan needs two agreeing live bindings" {
+    const expect = std.testing.expect;
+    var params = [_]sig.ParamSpec{.{ .name = "parcel", .ty = .ptr, .cap = .move }};
+    var decl: sig.FunctionSig = .{
+        .id = 0,
+        .name = "quote",
+        .kind = .normal,
+        .params = &params,
+        .return_cap = null,
+        .return_ty = .u64,
+        .return_fallible = true,
+        .entry_inst_idx = 0,
+        .is_ffi_wrapper = false,
+        .param_ids = &.{11},
+        .reg_ids = &.{ 11, 14, 19 },
+    };
+    var local = LabelStateChange{ .reg = 2, .state = maskOf(.active), .flags = 0, .locks = 0 };
+    const ledger = @import("ownership_ledger.zig");
+    var session: ledger.Session = .{};
+    var state = session.start(std.testing.allocator);
+    defer state.deinit();
+    try expect(!currentLocalOwner(.ordinary, &decl, &state, local));
+    const root = (try state.apply(.{ .acquire = .{ .at = local.reg, .origin = .heap } })).?;
+    try expect(currentLocalOwner(.ordinary, &decl, &state, local));
+    try expect(!currentLocalOwner(.other_block_end, &decl, &state, local));
+    local.state = maskOf(.active) | maskOf(.immutable);
+    try expect(currentLocalOwner(.early, &decl, &state, local));
+    local.state = maskOf(.active) | maskOf(.owns_children);
+    try expect(!currentLocalOwner(.ordinary, &decl, &state, local));
+    const child = (try state.apply(.{ .acquire = .{ .at = 1, .origin = .heap } })).?;
+    _ = try state.apply(.{ .handoff = .{ .from = child, .recipient = .{ .container = root } } });
+    try expect(currentLocalOwner(.ordinary, &decl, &state, local));
+    try expect(currentLocalOwner(.early, &decl, &state, local));
+    local.state = maskOf(.consumed);
+    try expect(!currentLocalOwner(.ordinary, &decl, &state, local));
+
+    const view = LabelStateChange{ .reg = 1, .state = maskOf(.active) | maskOf(.borrow_view), .flags = 0, .origins = 0, .locks = 0 };
+    var owner = LabelStateChange{ .reg = 0, .state = maskOf(.locked_read), .flags = 0, .locks = 1 };
+    for ([_]ExitKind{ .ordinary, .early }) |exit| {
+        try expect(currentOwnerLoan(exit, &decl, view, owner));
+        var other = view;
+        other.origins = 2;
+        try expect(!currentOwnerLoan(exit, &decl, other, owner));
+        other = view;
+        other.state = 0;
+        try expect(!currentOwnerLoan(exit, &decl, other, owner));
+        var released = owner;
+        released.locks = 0;
+        try expect(!currentOwnerLoan(exit, &decl, view, released));
+        released = owner;
+        released.state = maskOf(.active);
+        try expect(!currentOwnerLoan(exit, &decl, view, released));
+    }
+    owner.state = maskOf(.locked_mut);
+    try expect(currentOwnerLoan(.ordinary, &decl, view, owner));
+    try expect(!currentOwnerLoan(.other_block_end, &decl, view, owner));
+    for ([_]u8{ regFlagRawPointer, regFlagEphemeralScalar, regFlagImmutable, regFlagBranchCondition, @import("reg_state_change.zig").regFlagStackAlloc }) |flag| {
+        owner.flags = flag;
+        try expect(!currentOwnerLoan(.ordinary, &decl, view, owner));
+    }
+    owner.flags = 0;
+    owner.interior_root = 2;
+    try expect(!currentOwnerLoan(.ordinary, &decl, view, owner));
+    owner.interior_root = null;
+    decl.return_fallible = false;
+    try expect(!currentOwnerLoan(.early, &decl, view, owner));
+    params[0].cap = .borrow;
+    try expect(!currentOwnerLoan(.ordinary, &decl, view, owner));
+    params[0].cap = .move;
+    decl.param_ids = &.{19};
+    try expect(!currentOwnerLoan(.ordinary, &decl, view, owner));
+    decl.param_ids = &.{11};
+    decl.return_cap = .move;
+    decl.return_ty = .ptr;
+    try expect(!currentOwnerLoan(.ordinary, &decl, view, owner));
+}
+
+test "text try: only the declared caller borrow in its entry state qualifies" {
+    const expect = std.testing.expect;
+    const seeded = maskOf(.active) | maskOf(.locked_read) | maskOf(.borrow_view);
+    var params = [_]sig.ParamSpec{.{ .name = "catalog", .ty = .i32, .nominal = "Catalog", .cap = .borrow }};
+    var decl: sig.FunctionSig = .{
+        .id = 0,
+        .name = "quote",
+        .kind = .normal,
+        .params = &params,
+        .return_cap = null,
+        .return_ty = .i64,
+        .entry_inst_idx = 0,
+        .is_ffi_wrapper = false,
+        .param_ids = &.{11},
+        .reg_ids = &.{ 11, 12 },
+    };
+    const check = CallerBorrow.classify;
+    try expect(check(true, &decl, 0, seeded, 0, 1, null) == .original);
+    try expect(check(true, &decl, 0, maskOf(.active), 0, 1, null) == .unrelated);
+    try expect(check(true, &decl, 0, seeded | maskOf(.owns_children), 0, 1, null) == .outstanding);
+    try expect(check(true, &decl, 0, seeded, 1, 1, null) == .unrelated);
+    try expect(check(true, &decl, 0, seeded, null, 1, null) == .unrelated);
+    try expect(check(true, &decl, 0, seeded, 0, 2, null) == .outstanding);
+    try expect(check(true, &decl, 0, seeded, 0, 1, 1) == .outstanding);
+    try expect(check(true, &decl, 1, seeded, 1, 1, null) == .outstanding);
+    try expect(check(true, null, 0, seeded, 0, 1, null) == .outstanding);
+    decl.param_ids = &.{12};
+    try expect(check(true, &decl, 0, seeded, 0, 1, null) == .outstanding);
+    decl.param_ids = &.{11};
+    params[0].cap = .move;
+    try expect(check(true, &decl, 0, seeded, 0, 1, null) == .outstanding);
+    params[0].cap = .by_value;
+    try expect(check(true, &decl, 0, seeded, 0, 1, null) == .outstanding);
+}
+
+test "text try: both incoming known formal views must agree on original status" {
+    const expect = std.testing.expect;
+    const catalog = sig.ParamSpec{ .name = "catalog", .ty = .i32, .nominal = "Catalog", .cap = .borrow };
+    var params = [_]sig.ParamSpec{ catalog, catalog };
+    params[1].name = "second";
+    var decl: sig.FunctionSig = .{
+        .id = 0,
+        .name = "quote",
+        .kind = .normal,
+        .params = &params,
+        .return_cap = null,
+        .return_ty = .i64,
+        .entry_inst_idx = 0,
+        .is_ffi_wrapper = false,
+        .param_ids = &.{ 11, 12 },
+        .reg_ids = &.{ 11, 12, 25 },
+    };
+    const original = LabelStateChange{
+        .reg = 0,
+        .state = maskOf(.active) | maskOf(.locked_read) | maskOf(.borrow_view),
+        .origins = 0,
+        .locks = 1,
+    };
+    var second = original;
+    second.origins = 1;
+    var nested = original;
+    nested.locks = 2;
+    var child = original;
+    child.interior_first_child = 2;
+    for ([_]LabelStateChange{ second, nested, child }) |other| {
+        try expect(formalViewConflict(&decl, original, other));
+        try expect(formalViewConflict(&decl, other, original));
+        try expect(!formalViewConflict(&decl, other, other));
+    }
+    try expect(!formalViewConflict(&decl, original, original));
+    var branch = original;
+    branch.flags = regFlagBranchCondition;
+    try expect(!formalViewConflict(&decl, branch, original));
+    // This predicate does not decide the generic join.
+    var local = original;
+    local.origins = 2;
+    try expect(formalViewProof(&decl, local) == null);
+    local.origins = null;
+    try expect(formalViewProof(&decl, local) == null);
+    local.reg = 2;
+    local.origins = 0;
+    try expect(formalViewProof(&decl, local) == null);
+    var ended = original;
+    ended.state = maskOf(.consumed);
+    try expect(formalViewProof(&decl, ended) == null);
+    params[0].nominal = null;
+    try expect(formalViewProof(&decl, original) == null);
+    params[0] = catalog;
+    decl.param_ids = &.{ 12, 11 };
+    try expect(formalViewProof(&decl, original) == null);
 }

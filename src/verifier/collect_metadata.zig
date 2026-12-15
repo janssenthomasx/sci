@@ -15,7 +15,10 @@ const classifier = @import("../flattener/line_classifier.zig");
 const symbol = @import("../flattener/symbol.zig");
 
 const CollectResult = @import("reg_state_change.zig").CollectResult;
+const derivedFrameFlag = @import("reg_state_change.zig").derivedFrameFlag;
+const LabelStateChange = @import("reg_state_change.zig").LabelStateChange;
 const InteriorContext = @import("reg_state_change.zig").InteriorContext;
+const VerifyBodyCtx = @import("verify_body_ctx.zig").VerifyBodyCtx;
 const VerifyBodyResult = @import("reg_state_change.zig").VerifyBodyResult;
 const addScopeReg = @import("sax_trap_report.zig").addScopeReg;
 const addTextReferencedConsts = @import("sax_trap_report.zig").addTextReferencedConsts;
@@ -26,8 +29,10 @@ const clearInteriorOffsetMeta = @import("snapshot_merge_state_in_scope.zig").cle
 const collectConstVtables = @import("const_trap.zig").collectConstVtables;
 const constTrap = @import("const_trap.zig").constTrap;
 const consumeInteriorValue = @import("snapshot_merge_state_in_scope.zig").consumeInteriorValue;
+const detachInteriorChild = @import("snapshot_merge_state_in_scope.zig").detachInteriorChild;
 const finalizeFunctionScope = @import("sax_trap_report.zig").finalizeFunctionScope;
 const freeSigs = @import("clear_borrow_ctx.zig").freeSigs;
+const hasActiveBorrowRefs = @import("const_trap.zig").hasActiveBorrowRefs;
 const hasInteriorPtr = @import("const_trap.zig").hasInteriorPtr;
 const hasInteriorTree = @import("const_trap.zig").hasInteriorTree;
 const isConstData = @import("reg_state_change.zig").isConstData;
@@ -40,6 +45,7 @@ const parseInstructionCallForVerifier = @import("sax_trap_report.zig").parseInst
 const regFlagBranchCondition = @import("reg_state_change.zig").regFlagBranchCondition;
 const regFlagEphemeralScalar = @import("reg_state_change.zig").regFlagEphemeralScalar;
 const regFlagRawPointer = @import("reg_state_change.zig").regFlagRawPointer;
+const regFlagFrameAddress = @import("reg_state_change.zig").regFlagFrameAddress;
 const regFlagStackAlloc = @import("reg_state_change.zig").regFlagStackAlloc;
 const trapReport = @import("snapshot_merge_state_in_scope.zig").trapReport;
 
@@ -48,6 +54,7 @@ pub fn collectMetadata(
     instructions: []const inst.Instruction,
     classified_lines: []const classifier.ClassifiedLine,
     const_decls: []const const_decl.ConstDecl,
+    requests: ?*@import("text_effects.zig").Receivers,
 ) !CollectResult {
     std.debug.assert(classified_lines.len == instructions.len);
     var symbols = symbol.SymbolTable.init(allocator);
@@ -153,6 +160,15 @@ pub fn collectMetadata(
         if (parseInstructionCallForVerifier(allocator, &symbols, item)) |parsed0| {
             var parsed = parsed0;
             defer parsed.deinit(allocator);
+            // Keep the parser's spelling for the compatibility route only.
+            // A planned pass has not selected its route at this point.
+            if (requests) |set| {
+                if (item.kind == .call and !parsed.is_indirect and parsed.args.len == 1) {
+                    const prefix = parsed.args[0].prefix;
+                    const question = prefix == .by_value and parsed.dest != null and inst_idx + 1 < instructions.len and @import("text_effects.zig").rule(instructions[inst_idx + 1].kind) == .success_or_early_exit;
+                    if (prefix == .move or question) try set.remember(allocator, &parsed);
+                }
+            }
             if (parsed.dest) |dest| {
                 if (isIdentLike(dest)) {
                     if (symbols.findId(dest)) |id| {
@@ -160,7 +176,9 @@ pub fn collectMetadata(
                     }
                 }
             }
-        } else |_| {}
+        } else |err| {
+            if (requests != null and item.kind == .call and err == error.OutOfMemory) return err;
+        }
 
         switch (item.kind) {
             .label => {
@@ -454,6 +472,12 @@ pub fn isStackAllocated(flags: []const u8, origins: []const ?u32, state: []const
     return false;
 }
 
+/// Only use this stronger predicate for ownership crossing a boundary.
+/// Releasing a temporary view is not the same as freeing its allocation.
+pub fn isFrameBound(flags: []const u8, origins: []const ?u32, state: []const u16, id: u32) bool {
+    return (flags[id] & regFlagFrameAddress) != 0 or isStackAllocated(flags, origins, state, id);
+}
+
 pub fn readCheck(
     item: inst.Instruction,
     function_text: ?[]const u8,
@@ -540,7 +564,7 @@ pub fn assignValueCtx(
     clearInteriorOffsetMeta(interior, id);
     clearAllocSizeMeta(interior, id);
     state[idx] = mask;
-    flags[idx] &= ~(regFlagBranchCondition | regFlagEphemeralScalar);
+    flags[idx] &= ~(regFlagBranchCondition | regFlagEphemeralScalar | regFlagFrameAddress);
     return null;
 }
 
@@ -558,68 +582,230 @@ pub fn assignValue(
     return assignValueCtx(item, function_text, is_ffi_wrapper, name, id, state, flags, mask, interior);
 }
 
-pub fn consumeSourceValueCtx(
+const SourceDisposition = enum { copy, end_view, borrowed_owner, consume };
+
+/// All direct source uses and moved call arguments share the same
+/// disposition. A shared lock permits reading a value, not retiring
+/// its owner (R5). Consult only the live local slot, not a spelling or
+/// a use of a different binding elsewhere in the function.
+fn sourceDisposition(text_body: bool, state: u16, flags: u8, has_borrows: bool) SourceDisposition {
+    if (flags & (regFlagRawPointer | regFlagEphemeralScalar) != 0 or state & maskOf(.untracked) != 0) return .copy;
+    if (state & maskOf(.borrow_view) != 0) return .end_view;
+    const live_owner = state & (maskOf(.active) | maskOf(.locked_read) | maskOf(.locked_mut)) != 0 and
+        state & (maskOf(.interior_ptr) | maskOf(.ffi_borrow)) == 0;
+    if (text_body and live_owner and has_borrows) return .borrowed_owner;
+    return .consume;
+}
+
+/// Assignments already checked the read before binding the destination.
+/// Keep diagnostic precedence for arguments (hard const before read)
+/// and explicit move / transfer (read before hard const).
+pub fn consumeSourceValue(
+    vb: *VerifyBodyCtx,
     item: inst.Instruction,
-    function_text: ?[]const u8,
-    is_ffi_wrapper: bool,
     name: []const u8,
     id: u32,
-    state: []u16,
-    flags: []u8,
-    origins: []?u32,
-    locks: []u16,
-    interior_parent: []?u32,
-    interior_first_child: []?u32,
-    interior_next_sibling: []?u32,
-    allow_const_copy: bool,
-    interior: *InteriorContext,
+    use: enum { assignment, explicit, argument },
 ) ?VerifyBodyResult {
-    const idx: usize = @intCast(id);
-    if (allow_const_copy and isImmutableConst(state, flags, id)) return null;
+    const state = vb.state;
+    const flags = vb.flags;
+    const text = vb.current_function_text;
+    const wrapper = vb.current_is_ffi_wrapper;
+    if (use == .explicit) {
+        if (readCheck(item, text, wrapper, name, id, state, flags)) |tr| return tr;
+    }
+    if (use == .assignment and isImmutableConst(state, flags, id)) return null;
     if (isConstData(flags, id)) {
-        return constTrap(item, function_text, is_ffi_wrapper, name, state[idx], "immutable registers cannot be moved");
+        return constTrap(item, text, wrapper, name, state[id], "immutable registers cannot be moved");
     }
-    if (isStackAllocated(flags, origins, state, id)) {
-        return trapReport(.stack_escape, item, function_text, is_ffi_wrapper, name, maskOf(.active), state[idx], "stack allocation cannot be moved out of its function", null);
+    if (use == .argument) {
+        if (readCheck(item, text, wrapper, name, id, state, flags)) |tr| return tr;
     }
-    if ((flags[idx] & regFlagRawPointer) != 0) return null;
-    // VERIFIER-BFULL (G4): scalars are freely copyable — assigning,
-    // moving or transferring a scalar must not consume the source
-    // (`y = x; z = x` and `f(x); g(x)` stay legal). Untracked values
-    // (op results, raw casts) carry no obligation either and are
-    // equally copyable. Borrow views never carry the ephemeral flag
-    // (setBorrowState clears flags), so this cannot swallow a borrow.
-    if ((flags[idx] & regFlagEphemeralScalar) != 0) return null;
-    if ((state[idx] & maskOf(.untracked)) != 0) return null;
-    if ((state[idx] & maskOf(.borrow_view)) != 0) {
-        clearBorrowCtx(state, flags, origins, locks, id, interior);
-    } else {
-        if (hasInteriorTree(state, interior_first_child, id)) {
-            consumeInteriorValue(state, interior_parent, interior_first_child, interior_next_sibling, id);
-        } else {
-            state[idx] = maskOf(.consumed);
+
+    // Local assignments preserve derived provenance on their destination.
+    const frame_bound = if (use == .assignment)
+        isStackAllocated(flags, vb.origins, state, id)
+    else
+        isFrameBound(flags, vb.origins, state, id);
+    if (frame_bound) {
+        const reason: []const u8 = if (use == .argument) "stack allocation cannot be passed by move" else "stack allocation cannot be moved out of its function";
+        return trapReport(.stack_escape, item, text, wrapper, name, maskOf(.active), state[id], reason, null);
+    }
+
+    const action = sourceDisposition(vb.isOrdinaryTextBody(), state[id], flags[id], hasActiveBorrowRefs(vb.locks, id));
+    return applySourceDisposition(vb, item, name, id, action);
+}
+
+// Keep the named operand's existing const check in every mode. In a
+// normal text body, R5's explicit ownership return cannot move @const
+// data either, regardless of when the flattener interned the operand.
+// A non-writable local binding is NOT hard const data.
+fn rejectsReturnConst(flags: []const u8, id: u32, named: bool, ordinary_text: bool, cap_prefix: ?inst.CapPrefix) bool {
+    return isConstData(flags, id) and (named or (ordinary_text and cap_prefix == .move));
+}
+
+// A return ends the register's lifetime, unlike a local copy. Check
+// outstanding locks even on scalars and raw pointers, as before.
+fn returnDisposition(mask: u16, flags: u8, held: bool, tree: bool) SourceDisposition {
+    const view = mask & maskOf(.borrow_view) != 0;
+    if (!view and held) return .borrowed_owner;
+    if (flags & regFlagRawPointer != 0) return .copy;
+    if (view) return .end_view;
+    if (!tree and mask & maskOf(.untracked) != 0) return .copy;
+    return .consume;
+}
+
+pub fn consumeReturnValue(vb: *VerifyBodyCtx, item: inst.Instruction, name: []const u8, id: u32) ?VerifyBodyResult {
+    const text = vb.current_function_text;
+    const wrapper = vb.current_is_ffi_wrapper;
+    const mask = vb.state[id];
+    if (readCheck(item, text, wrapper, name, id, vb.state, vb.flags)) |tr| return tr;
+    const return_cap = if (vb.current_sig) |*decl| decl.return_cap else null;
+    if (rejectsReturnConst(vb.flags, id, item.operands[0] == .text, vb.isOrdinaryTextBody(), return_cap)) {
+        return constTrap(item, text, wrapper, name, mask, "immutable registers cannot be returned by move");
+    }
+    if (mask & maskOf(.fallible) != 0) {
+        if (vb.current_sig == null or !vb.current_sig.?.return_fallible) {
+            return trapReport(.fallible_contract_mismatch, item, text, wrapper, name, maskOf(.fallible), mask, "fallible values must be propagated with ? or returned from a fallible function", null);
         }
+        return applySourceDisposition(vb, item, name, id, .consume);
+    }
+
+    const action = returnDisposition(mask, vb.flags[id], hasActiveBorrowRefs(vb.locks, id), hasInteriorTree(vb.state, vb.interior_first_child, id));
+    // Preserve the lock diagnostic ahead of the frame test. Neither
+    // a raw result nor a returned borrow gets to skip the latter.
+    if (action != .borrowed_owner and isFrameBound(vb.flags, vb.origins, vb.state, id)) {
+        return trapReport(.stack_escape, item, text, wrapper, name, maskOf(.active), mask, "stack allocation cannot be returned", null);
+    }
+    return applySourceDisposition(vb, item, name, id, action);
+}
+
+const ReleaseRoute = enum { end_view, read_only, checked_raw, checked_value };
+
+// R4: ending a view follows its origin, not the ownership rules of
+// the value it points at. Test this first: FFI borrows share the raw
+// flag. A plain non-owner stays live so loop joins see no new state.
+fn releaseRoute(mask: u16, flags: u8) ReleaseRoute {
+    if (mask & maskOf(.borrow_view) != 0) return .end_view;
+    if (mask == maskOf(.active) and flags & (regFlagRawPointer | regFlagEphemeralScalar) != 0) return .read_only;
+    if (flags & regFlagRawPointer != 0) return .checked_raw;
+    return .checked_value;
+}
+
+/// Release has its own permission checks, not the move policy. Only
+/// the final state transition is shared with move and return.
+pub fn releaseSourceValue(vb: *VerifyBodyCtx, item: inst.Instruction, name: []const u8, id: u32) ?VerifyBodyResult {
+    const text = vb.current_function_text;
+    const wrapper = vb.current_is_ffi_wrapper;
+    const route = releaseRoute(vb.state[id], vb.flags[id]);
+    switch (route) {
+        .end_view => return applySourceDisposition(vb, item, name, id, .end_view),
+        .read_only => return readCheck(item, text, wrapper, name, id, vb.state, vb.flags),
+        .checked_raw, .checked_value => {},
+    }
+    if (isConstData(vb.flags, id)) {
+        return constTrap(item, text, wrapper, name, vb.state[id], "immutable registers cannot be released");
+    }
+    if (hasActiveBorrowRefs(vb.locks, id)) {
+        return applySourceDisposition(vb, item, name, id, .borrowed_owner);
+    }
+    if (isStackAllocated(vb.flags, vb.origins, vb.state, id)) {
+        return trapReport(.stack_escape, item, text, wrapper, name, maskOf(.active), vb.state[id], "stack allocation cannot be released explicitly", null);
+    }
+    if (readCheck(item, text, wrapper, name, id, vb.state, vb.flags)) |tr| return tr;
+    if (route == .checked_raw and hasInteriorTree(vb.state, vb.interior_first_child, id)) {
+        // DEF-D4b: a temporary raw address does not own its derived
+        // pointers. Unlink the base and its children without retiring
+        // those children; only the base changes state.
+        detachInteriorChild(vb.state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, id);
+        clearInteriorNode(vb.state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, id);
+        vb.state[id] = maskOf(.consumed);
+        return null;
+    }
+    return applySourceDisposition(vb, item, name, id, .consume);
+}
+
+fn applySourceDisposition(vb: *VerifyBodyCtx, item: inst.Instruction, name: []const u8, id: u32, action: SourceDisposition) ?VerifyBodyResult {
+    const state = vb.state;
+    const flags = vb.flags;
+    const text = vb.current_function_text;
+    const wrapper = vb.current_is_ffi_wrapper;
+    switch (action) {
+        .copy => return null,
+        .end_view => clearBorrowCtx(state, flags, vb.origins, vb.locks, id, &vb.interior),
+        .borrowed_owner => return trapReport(.borrow_conflict, item, text, wrapper, name, maskOf(.active), state[id], "borrow rules reject this access", null),
+        .consume => {
+            if (hasInteriorTree(state, vb.interior_first_child, id)) {
+                consumeInteriorValue(state, vb.interior_parent, vb.interior_first_child, vb.interior_next_sibling, id);
+            } else {
+                state[id] = maskOf(.consumed);
+            }
+        },
     }
     return null;
 }
 
-pub fn consumeSourceValue(
-    item: inst.Instruction,
-    function_text: ?[]const u8,
-    is_ffi_wrapper: bool,
-    name: []const u8,
-    id: u32,
-    state: []u16,
-    flags: []u8,
-    origins: []?u32,
-    locks: []u16,
-    interior_parent: []?u32,
-    interior_first_child: []?u32,
-    interior_next_sibling: []?u32,
-    allow_const_copy: bool,
-    interior: *InteriorContext,
-) ?VerifyBodyResult {
-    return consumeSourceValueCtx(item, function_text, is_ffi_wrapper, name, id, state, flags, origins, locks, interior_parent, interior_first_child, interior_next_sibling, allow_const_copy, interior);
+test "text release: classify the view before flags and only skip plain non-owners" {
+    const expect = std.testing.expect;
+    const active = maskOf(.active);
+    const view = active | maskOf(.borrow_view);
+    try expect(releaseRoute(view, 0) == .end_view);
+    try expect(releaseRoute(view | maskOf(.ffi_borrow), regFlagRawPointer) == .end_view);
+    try expect(releaseRoute(active, regFlagRawPointer) == .read_only);
+    try expect(releaseRoute(active, regFlagEphemeralScalar) == .read_only);
+    try expect(releaseRoute(active | maskOf(.interior_ptr), regFlagRawPointer) == .checked_raw);
+    try expect(releaseRoute(active | maskOf(.interior_ptr), 0) == .checked_value);
+    try expect(releaseRoute(active | maskOf(.immutable), 0) == .checked_value);
+    try expect(releaseRoute(maskOf(.locked_read), regFlagEphemeralScalar) == .checked_value);
+    try expect(releaseRoute(active, 0) == .checked_value);
+}
+
+test "text return: explicit owned results check constant data in either encoding" {
+    const expect = std.testing.expect;
+    const flags = [_]u8{ @import("reg_state_change.zig").regFlagImmutable, 0 };
+    inline for (.{ true, false }) |named| {
+        try expect(rejectsReturnConst(&flags, 0, named, true, .move));
+        try expect(!rejectsReturnConst(&flags, 1, named, true, .move));
+        try expect(rejectsReturnConst(&flags, 0, named, false, .move) == named);
+        try expect(rejectsReturnConst(&flags, 0, named, true, .borrow) == named);
+        try expect(rejectsReturnConst(&flags, 0, named, true, null) == named);
+    }
+}
+
+test "text return: final use is distinct from local copying" {
+    const expect = std.testing.expect;
+    const active = maskOf(.active);
+    try expect(returnDisposition(active | maskOf(.immutable), 0, false, false) == .consume);
+    try expect(returnDisposition(active, regFlagEphemeralScalar, false, false) == .consume);
+    try expect(returnDisposition(maskOf(.locked_read), 0, true, false) == .borrowed_owner);
+    try expect(returnDisposition(active, regFlagEphemeralScalar, true, false) == .borrowed_owner);
+    try expect(returnDisposition(active | maskOf(.borrow_view), 0, false, false) == .end_view);
+    try expect(returnDisposition(active, regFlagRawPointer, false, false) == .copy);
+    try expect(returnDisposition(maskOf(.untracked), 0, false, false) == .copy);
+    try expect(returnDisposition(maskOf(.untracked), 0, false, true) == .consume);
+}
+
+test "text ownership: a held owner cannot retire, a released owner can" {
+    const expect = std.testing.expect;
+    const active = maskOf(.active);
+    const shared = maskOf(.locked_read);
+    try expect(sourceDisposition(true, shared, 0, true) == .borrowed_owner);
+    try expect(sourceDisposition(true, shared | maskOf(.immutable), 0, true) == .borrowed_owner);
+    try expect(sourceDisposition(true, active | maskOf(.owns_children), 0, true) == .borrowed_owner);
+    try expect(sourceDisposition(true, active, 0, false) == .consume);
+    try expect(sourceDisposition(true, active | maskOf(.owns_children), 0, false) == .consume);
+    try expect(sourceDisposition(false, shared, 0, true) == .consume);
+}
+
+test "text ownership: source copies and view cleanup stay distinct" {
+    const expect = std.testing.expect;
+    const active = maskOf(.active);
+    for ([_]bool{ false, true }) |held| {
+        try expect(sourceDisposition(true, active, regFlagEphemeralScalar, held) == .copy);
+        try expect(sourceDisposition(true, active, regFlagRawPointer, held) == .copy);
+        try expect(sourceDisposition(true, maskOf(.untracked), 0, held) == .copy);
+        try expect(sourceDisposition(true, active | maskOf(.borrow_view), 0, held) == .end_view);
+    }
 }
 
 pub fn setBorrowState(state: []u16, flags: []u8, origins: []?u32, locks: []u16, dst: u32, src: u32, is_mut: bool, is_ffi: bool) void {
@@ -635,4 +821,51 @@ pub fn setBorrowState(state: []u16, flags: []u8, origins: []?u32, locks: []u16, 
     const src_immutable = if (isConstData(flags, src)) 0 else (state[src_idx] & maskOf(.immutable));
     if (src_immutable == 0 and state[src_idx] != maskOf(.active)) return;
     state[src_idx] = (if (is_mut) maskOf(.locked_mut) else maskOf(.locked_read)) | src_immutable;
+}
+
+pub fn mergeFrameAddresses(changes: []LabelStateChange, state: []const u16, flags: []const u8) void {
+    const live = maskOf(.active) | maskOf(.locked_read) | maskOf(.locked_mut);
+    for (changes) |*change| {
+        if ((change.state orelse 0) & live == 0 or state[change.reg] & live == 0) continue;
+        const address = derivedFrameFlag(flags[change.reg]);
+        if (address != 0) change.flags = (change.flags orelse 0) | address;
+    }
+}
+
+test "text frame: address provenance and local cleanup are independent" {
+    const expect = std.testing.expect;
+    const active = maskOf(.active);
+    const view = active | maskOf(.borrow_view);
+    const first = derivedFrameFlag(regFlagStackAlloc);
+    const next = derivedFrameFlag(first | regFlagBranchCondition);
+    try expect(first == regFlagFrameAddress and next == first);
+    const flags = [_]u8{ regFlagStackAlloc, first, next, 0, 0, regFlagEphemeralScalar, regFlagRawPointer };
+    const state = [_]u16{ maskOf(.locked_read), view, view, active, view | maskOf(.locked_read), active, active };
+    const origins = [_]?u32{ null, 0, 1, null, 4, null, null };
+    for (0..3) |i| try expect(isFrameBound(&flags, &origins, &state, @intCast(i)));
+    // The nested view is frame-bound, but not a stack allocation.
+    try expect(!isStackAllocated(&flags, &origins, &state, 2));
+    // Heap owner, caller self-borrow, loaded scalar and independent pointer.
+    for (3..flags.len) |i| {
+        try expect(!isFrameBound(&flags, &origins, &state, @intCast(i)));
+        try expect(derivedFrameFlag(flags[i]) == 0);
+    }
+}
+
+test "text frame: a forward join carries lifetime but not allocation ownership" {
+    const expect = std.testing.expect;
+    const active = maskOf(.active);
+    const consumed = maskOf(.consumed);
+    var changes = [_]LabelStateChange{
+        .{ .reg = 0, .state = active, .flags = regFlagBranchCondition },
+        .{ .reg = 1, .state = active, .flags = regFlagFrameAddress },
+        .{ .reg = 2, .state = consumed },
+        .{ .reg = 3, .state = active },
+    };
+    const incoming = [_]u8{ regFlagStackAlloc, 0, regFlagFrameAddress, regFlagFrameAddress };
+    mergeFrameAddresses(&changes, &.{ active, active, active, consumed }, &incoming);
+    try expect(changes[0].flags == regFlagBranchCondition | regFlagFrameAddress);
+    try expect(changes[1].flags == regFlagFrameAddress);
+    try expect(changes[2].flags == null and changes[3].flags == null);
+    try expect(changes[0].state == active and changes[0].origins == null and changes[0].locks == null);
 }

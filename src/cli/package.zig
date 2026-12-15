@@ -2,6 +2,7 @@ const std = @import("std");
 const sio = @import("sio");
 const CompileOptions = @import("types.zig").CompileOptions;
 const manifest = @import("../pkg/manifest.zig");
+const cache_ref = @import("../pkg/cache_ref.zig");
 const pkg_audit = @import("../pkg/audit.zig");
 const pkg_mirror = @import("../pkg/mirror.zig");
 const pkg_ci = @import("../pkg/ci.zig");
@@ -80,6 +81,7 @@ pub fn resolvePackageAuditRoot(
     entry: manifest.RequireEntry,
     offline: bool,
 ) ![]u8 {
+    if (!cache_ref.valid(entry.ref)) return error.InvalidImportPath;
     const local_root = try std.fs.path.join(allocator, &.{ project_root, "sa_vendor", entry.url });
     errdefer allocator.free(local_root);
     if (dirExists(local_root)) return local_root;
@@ -154,6 +156,7 @@ pub fn pathExists(path: []const u8) !bool {
 }
 
 pub fn globalCacheRoot(allocator: std.mem.Allocator, identity: []const u8, ref: []const u8) ![]u8 {
+    if (!cache_ref.valid(ref)) return error.InvalidImportPath;
     const home = sio.getEnvVarOwned(allocator, "HOME") catch {
         return error.PackageNotResolved;
     };

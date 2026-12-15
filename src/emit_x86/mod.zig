@@ -1956,6 +1956,11 @@ fn parseFuncs(allocator: std.mem.Allocator, source: []const u8) !std.array_list.
     while (lines.next()) |raw| {
         const line = stripComment(raw);
         if (line.len == 0) continue;
+        // This text reader does not consume a checked failure terminator.
+        // Reject the whole keyword (including missing or invalid arguments)
+        // before an unscoped line can be dropped or an inline pass can
+        // interpret it as an ordinary return. Leave other names untouched.
+        if (hasHeadWord(line, "return!")) return error.UnsupportedFailureLowering;
         // An extern has no emitted body but carries the same result type as
         // a definition. Gather it even when declared after the call.
         if (std.mem.startsWith(u8, line, "@extern ") and !std.mem.endsWith(u8, line, ":")) {

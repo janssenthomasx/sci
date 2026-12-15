@@ -325,6 +325,25 @@ pub fn verifyModeByte(default_immutable: bool) u8 {
     return if (default_immutable) 1 else 0;
 }
 
+/// Couple the verifier contract to its cache key. Ordinary source checks
+/// may use the declaration's borrow capability; consumers requiring a
+/// pristine stream retain the original verifier and verdict namespace.
+pub const SourceVerifier = enum {
+    text,
+    pristine,
+
+    pub fn digest(self: SourceVerifier, flat: *const flattener.FlattenResult, default_immutable: bool) [32]u8 {
+        // Older text verdicts could stand in for live object verification.
+        // Keep bit zero for the immutability mode.
+        const domain: u8 = if (self == .text) 40 else 0;
+        return incr_verify.hashInstructionsMode(flat.instructions, verifyModeByte(default_immutable) | domain);
+    }
+
+    pub fn verify(self: SourceVerifier, allocator: std.mem.Allocator, flat: *const flattener.FlattenResult, options: referee.VerifyOptions) !referee.VerifyResult {
+        return @import("../verifier/free_annotated_slice.zig").verifyInput(allocator, flat.instructions, flat.const_decls, options, self == .text);
+    }
+};
+
 /// `#npm_bind` bindings only lower under `sa build-js`. Every other
 /// emit/run path rejects them here with a targeted diagnostic instead of
 /// a confusing missing-symbol failure downstream (JS target only; the

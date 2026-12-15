@@ -23,6 +23,56 @@ const commandFromName = @import("cli/help.zig").commandFromName;
 
 const ExecuteOptions = @import("cli/types.zig").ExecuteOptions;
 
+// This option belongs to the local compiler, not a delegated frontend or
+// a potentially older daemon. Leave arguments after '--' to the program.
+fn strictTextIndex(argv: []const []const u8) ?usize {
+    for (argv, 0..) |arg, i| {
+        if (i == 0) continue;
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (std.mem.eql(u8, arg, "--strict-text")) return i;
+    }
+    return null;
+}
+
+fn executeStrictText(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    at: usize,
+    stdout: anytype,
+    stderr: anytype,
+    exec_options: ExecuteOptions,
+) !u8 {
+    if (at < 2) return error.UnsupportedStrictTextMode;
+    const command = commandFromName(argv[1]) orelse return error.UnsupportedStrictTextMode;
+    switch (command) {
+        .check, .build_obj, .build_exe, .build_lib => {},
+        else => return error.UnsupportedStrictTextMode,
+    }
+    const args = try allocator.alloc([]const u8, argv.len - 1);
+    defer allocator.free(args);
+    @memcpy(args[0..at], argv[0..at]);
+    @memcpy(args[at..], argv[at + 1 ..]);
+    if (strictTextIndex(args) != null) return error.UnexpectedArgument;
+
+    var request = @import("verifier/text_schedule.zig").StrictRequest{};
+    var local = exec_options;
+    local.strict_text = &request;
+    return executeWithWritersAndOptionsImpl(allocator, args, stdout, stderr, local) catch |err| {
+        if (err != error.MissingStrictTextPermit) return err;
+        const missing = request.missing orelse return err;
+        if (hasJsonFlag(args)) {
+            try stderr.print("{{\"status\":\"error\",\"error\":{{\"name\":\"MissingStrictTextPermit\",\"message\":\"--strict-text requires a current whole-module permit\",\"reason\":\"{s}\"", .{missing.reason});
+            if (missing.instruction) |i| try stderr.print(",\"instruction_index\":{d}", .{i});
+            try stderr.writeAll("}}\n");
+        } else {
+            try stderr.print("error: MissingStrictTextPermit: --strict-text requires a current whole-module permit ({s}", .{missing.reason});
+            if (missing.instruction) |i| try stderr.print(", flattened instruction index {d}", .{i});
+            try stderr.writeAll(")\n");
+        }
+        return 1;
+    };
+}
+
 pub fn defaultExecutableSuffix() []const u8 {
     return if (builtin.os.tag == .windows) ".exe" else "";
 }
@@ -73,6 +123,7 @@ pub fn executeWithWritersAndOptions(
     stderr: anytype,
     exec_options: ExecuteOptions,
 ) !u8 {
+    if (strictTextIndex(argv)) |at| return executeStrictText(allocator, argv, at, stdout, stderr, exec_options);
     // Language-frontend routing (sala 05_plugins/20_system_redesign):
     // when a file-consuming verb names a source file whose extension is
     // owned by an installed kind=language plugin, the frontend compiles
@@ -122,7 +173,9 @@ pub fn execute(allocator: std.mem.Allocator, argv: []const []const u8) !u8 {
     var stdout_stream = sio.getStdOut().writer(&stdout_buf);
     var stderr_buf: [8192]u8 = undefined;
     var stderr_stream = sio.getStdErr().writer(&stderr_buf);
-    const code: u8 = if (try daemon_client.tryDaemonClient(allocator, argv, &stdout_stream.interface)) |c|
+    const code: u8 = if (strictTextIndex(argv) != null)
+        try executeWithWriters(allocator, argv, &stdout_stream.interface, &stderr_stream.interface)
+    else if (try daemon_client.tryDaemonClient(allocator, argv, &stdout_stream.interface)) |c|
         c
     else
         try executeWithWriters(allocator, argv, &stdout_stream.interface, &stderr_stream.interface);
