@@ -251,6 +251,9 @@ pub fn armCallWithReadArgument(
                         .by_value => {
                             if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
                             if (plain) |site| try site.argument(vb, arg_idx, arg_id);
+                            if (vb.metadata.check_read_bodies.len != 0 and item.kind == .call and
+                                !parsed.is_indirect and builtin_spec == null and parsed.args.len == 1)
+                                @import("text_schedule.zig").CheckReadBody.scalarArgument(vb, raw_site, sig_match, arg_id, destination);
                             if (is_test) if (vb.observed_frame) |*frame| {
                                 if (item.kind == .call and !parsed.is_indirect and builtin_spec == null and parsed.args.len == 2)
                                     frame.argument(vb, sig_match, arg_idx, arg_id, destination);

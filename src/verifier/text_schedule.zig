@@ -1122,9 +1122,31 @@ pub const CheckReadBody = struct {
     const Formal = @import("ownership_ledger.zig").Formal;
     const max_bodies = 4;
     const max_steps = 6;
+    const ScalarRead = struct {
+        original: View,
+        value: Operand,
+        ty: sig.PrimType,
+    };
+    // Captured only by the typed by-value arm. A scalar argument is not
+    // a loan, nor is its callee's signature a statement about retention.
+    const ScalarInput = struct {
+        site: *const isa.Instruction,
+        load_site: *const isa.Instruction,
+        actual: Operand,
+        target_header: *const isa.Instruction,
+        formal: Formal,
+        dest: u32,
+        symbol: u32,
+    };
+    const ScalarCall = struct {
+        source: ScalarInput,
+        result: Operand,
+    };
+
     const Effect = union(enum) {
         unknown,
-        scalar_read,
+        scalar_read: ScalarRead,
+        scalar_argument: ScalarCall,
         forward: Formal,
         local_handoff,
         payload_write,
@@ -1150,6 +1172,7 @@ pub const CheckReadBody = struct {
     input: []const isa.Instruction,
     formal: u32,
     steps: [max_steps]Step = undefined,
+    pending_scalar: ?ScalarInput = null,
     used: usize = 0,
     early: ?Early = null,
     terminal: ?usize = null,
@@ -1213,6 +1236,49 @@ pub const CheckReadBody = struct {
         };
     }
 
+    fn valueTarget(d: *const sig.FunctionSig, ty: sig.PrimType, result_ty: sig.PrimType) bool {
+        return d.kind == .normal and !d.is_ffi_wrapper and !d.ignored and !d.is_variadic and
+            d.params.len == 1 and d.param_ids.len == 1 and d.params[0].cap == .by_value and
+            d.params[0].nominal == null and d.params[0].ty == ty and sig.isScalarPrimType(ty) and
+            d.return_fallible and d.return_nominal == null and (d.return_cap orelse .by_value) == .by_value and
+            d.return_ty == result_ty and sig.isScalarPrimType(result_ty);
+    }
+
+    // Only the immediately preceding checked load can supply this input.
+    // Observe it after readCheck, before the call writes its result slot.
+    pub fn scalarArgument(vb: *const Context, raw: ?*const isa.Instruction, resolved: ?*const sig.FunctionSig, arg: u32, destination: ?u32) void {
+        const row = current(vb) orelse return;
+        const site = raw orelse return;
+        const target = resolved orelse return;
+        const caller = if (vb.current_sig) |*d| d else return;
+        const dest = destination orelse return;
+        if (row.gap or row.used == 0 or row.used + 2 >= row.input.len or row.pending_scalar != null or
+            site != &row.input[row.used + 1] or site.kind != .call or
+            effects.rule(row.input[row.used + 2].kind) != .success_or_early_exit) return;
+        const load = &row.steps[row.used - 1];
+        if (load.effect != .scalar_read) return;
+        const read = load.effect.scalar_read;
+        const actual = Operand.take(vb, arg, regs.maskOf(.active)) orelse return;
+        const starts = row.issuer.function_starts.items;
+        if (!std.meta.eql(actual, read.value) or target.id == row.declaration or
+            target.id >= row.issuer.sigs.items.len or target != &row.issuer.sigs.items[target.id] or
+            target.id >= starts.len or starts[target.id] >= vb.instructions.len or
+            !valueTarget(target, read.ty, caller.return_ty) or dest == arg or dest == read.original.slot or
+            dest >= caller.reg_ids.len or dest >= vb.state.len or vb.state[dest] != 0 or
+            vb.flags[dest] != 0 or vb.origins[dest] != null or vb.locks[dest] != 0 or
+            vb.interior_parent[dest] != null or vb.interior_root[dest] != null or
+            vb.interior_first_child[dest] != null or vb.local_owners.current(dest) != null) return;
+        row.pending_scalar = .{
+            .site = site,
+            .load_site = load.instruction,
+            .actual = actual,
+            .target_header = &vb.instructions[starts[target.id]],
+            .formal = .{ .declaration = target.id, .symbol = target.param_ids[0] },
+            .dest = dest,
+            .symbol = caller.reg_ids[dest],
+        };
+    }
+
     // Called at the original checked early exit, before assignValue.
     fn earlyExit(vb: *const Context, raw: *const isa.Instruction, src: u32, dst: u32) void {
         const row = current(vb) orelse return;
@@ -1242,6 +1308,8 @@ pub const CheckReadBody = struct {
             const row = self.row;
             if (row.gap) return;
             const raw = &row.input[row.used + 1];
+            const scalar = row.pending_scalar;
+            row.pending_scalar = null;
             const one = if (edits.len == 1) edits[0] else null;
             const effect: Effect = known: {
                 // An actual ledger handoff is not an inspection, irrespective
@@ -1268,10 +1336,27 @@ pub const CheckReadBody = struct {
                     std.meta.eql(attempt.bound.view, before) and attempt.bound.dest == edit.reg and
                     edit.after & regs.maskOf(.fallible) != 0)
                     break :known .{ .forward = attempt.bound.formal };
+                if (scalar) |source| {
+                    if (source.site != raw or source.dest != edit.reg or item.kind != .call or row.used == 0)
+                        break :known .unknown;
+                    const previous = &row.steps[row.used - 1];
+                    if (previous.instruction != source.load_site or previous.effect != .scalar_read or
+                        !std.meta.eql(previous.effect.scalar_read.original, before)) break :known .unknown;
+                    const still_live = Operand.take(vb, source.actual.slot, regs.maskOf(.active)) orelse break :known .unknown;
+                    const result = Operand.take(vb, edit.reg, regs.maskOf(.fallible)) orelse break :known .unknown;
+                    if (!std.meta.eql(still_live, source.actual) or result.symbol != source.symbol)
+                        break :known .unknown;
+                    break :known .{ .scalar_argument = .{ .source = source, .result = result } };
+                }
                 if (edit.after != regs.maskOf(.active)) break :known .unknown;
                 if (item.kind == .load and item.operands[1] == .reg and item.operands[1].reg == before.slot and
-                    item.operands[0] == .reg and item.operands[0].reg == edit.reg)
-                    break :known .scalar_read;
+                    item.operands[0] == .reg and item.operands[0].reg == edit.reg and item.operands[3] == .ty)
+                {
+                    const ty = sig.primTypeFromTag(item.operands[3].ty) orelse break :known .unknown;
+                    if (!sig.isScalarPrimType(ty)) break :known .unknown;
+                    const value = Operand.take(vb, edit.reg, regs.maskOf(.active)) orelse break :known .unknown;
+                    break :known .{ .scalar_read = .{ .original = before, .value = value, .ty = ty } };
+                }
                 if (row.early) |cut| {
                     if (cut.instruction == raw and cut.through == row.used and cut.destination == edit.reg and
                         std.meta.eql(cut.original, before)) break :known .payload_write;
@@ -1297,6 +1382,28 @@ pub const CheckReadBody = struct {
             const annotation = &result.annotated[row.first + i];
             if (step.instruction != &row.input[i]) return false;
             requireTypedSite(d, step.instruction, annotation, false) catch return false;
+            if (step.effect == .scalar_argument) {
+                const link = step.effect.scalar_argument;
+                const source = link.source;
+                const target_id = source.formal.declaration;
+                const starts = issuer.function_starts.items;
+                // i is one-based here. The early cut must see exactly
+                // this call result before the payload becomes active.
+                if (i < 2 or i != early.through or step.instruction != source.site or
+                    !std.meta.eql(link.result, early.source) or target_id == row.declaration or
+                    target_id >= starts.len or target_id >= result.function_sigs.len or starts[target_id] >= input.len or
+                    source.target_header != &input[starts[target_id]]) return false;
+                const prior = &row.steps[i - 2];
+                if (prior.instruction != source.load_site or prior.effect != .scalar_read) return false;
+                const read = prior.effect.scalar_read;
+                const callee = &result.function_sigs[target_id];
+                if (callee.id != target_id or !valueTarget(callee, read.ty, d.return_ty) or
+                    callee.param_ids[0] != source.formal.symbol or !std.meta.eql(read.value, source.actual) or
+                    !std.meta.eql(early.original, read.original) or source.actual.slot >= d.reg_ids.len or
+                    d.reg_ids[source.actual.slot] != source.actual.symbol or source.dest >= d.reg_ids.len or
+                    d.reg_ids[source.dest] != source.symbol) return false;
+                requireTypedSite(callee, source.target_header, &result.annotated[starts[target_id]], true) catch return false;
+            }
             if (step.edit) |edit| {
                 if (annotation.delta.changes.len != 1 or !std.meta.eql(annotation.delta.changes[0], edit)) return false;
             }
