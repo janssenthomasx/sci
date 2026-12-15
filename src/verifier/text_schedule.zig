@@ -547,7 +547,8 @@ pub const ReadTrail = struct {
                 self.instruction != &input[self.offset] or self.instruction.kind != .call or
                 self.place >= decl.reg_ids.len or decl.reg_ids[self.place] != self.symbol or
                 self.destination >= decl.reg_ids.len or decl.reg_ids[self.destination] != self.result_symbol or
-                edge.caller != id or edge.ordinal != ordinal or edge.relay != null or !std.meta.eql(edge.target, self.formal))
+                (edge.caller orelse return error.WrongTextReadArgument) != id or
+                edge.ordinal != ordinal or edge.relay != null or !std.meta.eql(edge.target, self.formal))
                 return error.WrongTextReadArgument;
             const point = edge.point orelse return error.MissingTextReadArgument;
             if (point.call != self.offset or point.root != self.place) return error.WrongTextReadArgument;
