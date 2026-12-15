@@ -577,11 +577,12 @@ const ReceiverPass = struct {
         const receiver = if (goal.receive) |*edge| edge else return error.MissingTextReceiver;
         if (receiver.relay != null) return false;
         const starts = self.metadata.function_starts.items;
+        const issuer: *const anyopaque = self.metadata;
         if (starts.len != plans.len or decl.id != i or receiver.target.declaration != i or
             decl.param_ids.len != 1 or receiver.target.symbol != decl.param_ids[0] or
             start != starts[i] or start >= end or end > self.instructions.len or
             end != (if (i + 1 < starts.len) starts[i + 1] else self.instructions.len) or
-            goal.scope.issuer != self.metadata or !std.meta.eql(goal.scope.input, self.instructions[start..end]))
+            goal.scope.issuer != issuer or !std.meta.eql(goal.scope.input, self.instructions[start..end]))
             return error.WrongTextReceiver;
         return true;
     }
