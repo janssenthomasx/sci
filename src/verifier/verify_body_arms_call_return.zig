@@ -102,6 +102,20 @@ const DirectDelivery = struct {
     const ledger = @import("ownership_ledger.zig");
     place: u32,
     formal: ledger.Formal,
+    origin: ledger.Origin = .heap,
+    exact_writes: bool = false,
+
+    fn releaseSink(vb: *const VerifyBodyCtx, formal: ledger.Formal) bool {
+        const plans = vb.metadata.exit_plans;
+        if (formal.declaration >= plans.len) return false;
+        const sink = &plans[formal.declaration];
+        const receiver = if (sink.receive) |*edge| edge else return false;
+        const input = sink.scope.input;
+        return sink.receivesParameter() and !sink.readOnly() and sink.send == null and receiver.relay == null and
+            std.meta.eql(receiver.target, formal) and input.len == 3 and input[0].kind == .func_decl and
+            input[1].kind == .release and input[1].operands[0] == .reg and input[1].operands[0].reg == formal.symbol and
+            input[2].kind == .return_;
+    }
 
     fn select(vb: *const VerifyBodyCtx, raw: ?*const inst.Instruction, resolved: ?*const sig.FunctionSig) !?DirectDelivery {
         const plans = vb.metadata.exit_plans;
@@ -109,8 +123,19 @@ const DirectDelivery = struct {
         const caller = if (vb.current_sig) |*s| s else return error.MissingTextSender;
         if (caller.id >= plans.len) return error.WrongTextSender;
         const plan = &plans[caller.id];
-        const first = if (plan.send) |*edge| edge else return null;
-        if (plan.readOnly() or plan.receivesParameter() or first.relay != null) return null;
+        if (plan.readOnly()) return null;
+        const input = plan.scope.input;
+        const forwarding = plan.receivesParameter();
+        const direct = if (plan.send) |*edge| edge else null;
+        if (forwarding) {
+            // Check only the already selected transparent body. This is
+            // not a new plan or evidence for the outer caller's heap.
+            if (input.len != 3 or input[0].kind != .func_decl or input[1].kind != .call or input[2].kind != .return_ or
+                caller.kind != .normal or caller.params.len != 1 or caller.param_ids.len != 1 or
+                caller.params[0].cap != .move or caller.params[0].ty != .ptr or caller.params[0].nominal != null or
+                caller.return_fallible or caller.return_nominal != null or
+                (caller.return_cap orelse .by_value) != .by_value) return null;
+        } else if (direct == null or direct.?.relay != null) return null;
         const target = resolved orelse return error.MissingTextReceiver;
         // Do not interpret result ownership, forwarding or a fallible call
         // as a by-value return from a direct receiving leaf.
@@ -120,10 +145,20 @@ const DirectDelivery = struct {
             target.params.len != 1 or target.param_ids.len != 1 or
             target.params[0].cap != .move or target.params[0].ty != .ptr) return error.WrongTextReceiver;
         const site = raw orelse return error.MissingTextSender;
-        const input = plan.scope.input;
         if (site.kind != .call or input.len == 0 or &input[0] != &vb.instructions[vb.current_function_start])
             return error.WrongTextSender;
 
+        if (forwarding) {
+            if (site != &input[1] or target.id == caller.id or target.id >= plans.len or
+                target.kind != .normal or target.return_ty != caller.return_ty) return error.WrongTextSender;
+            const formal = ledger.Formal{ .declaration = target.id, .symbol = target.param_ids[0] };
+            if (!releaseSink(vb, formal)) return error.WrongTextReceiver;
+            const scope = if (vb.current_scope) |*value| value else return error.MissingTextSender;
+            const place = scope.slotOf(caller.param_ids[0]) orelse return error.MissingTextSender;
+            return .{ .place = place, .formal = formal, .origin = .owned_parameter, .exact_writes = true };
+        }
+
+        const first = direct orelse return error.MissingTextSender;
         var selected: ?DirectDelivery = null;
         const second = if (plan.following) |*edge| edge else null;
         for ([2]?@TypeOf(first){ first, second }, 0..) |candidate, ordinal| {
@@ -134,7 +169,10 @@ const DirectDelivery = struct {
             if (selected != null or edge.caller != caller.id or edge.ordinal != ordinal or
                 edge.relay != null or edge.target.declaration != target.id or
                 edge.target.symbol != target.param_ids[0]) return error.WrongTextSender;
-            selected = .{ .place = point.root, .formal = edge.target };
+            // Keep the older handoff contract when this actual receiver
+            // forwards. The exact-write guard needs a checked release leaf,
+            // not the absence of a marker on the outgoing edge.
+            selected = .{ .place = point.root, .formal = edge.target, .exact_writes = releaseSink(vb, edge.target) };
         }
         if (selected == null) return error.MissingTextSender;
         return selected;
@@ -145,7 +183,7 @@ const DirectDelivery = struct {
         const decl = if (vb.current_sig) |*s| s else return error.MissingTextSender;
         if (actual != self.place or actual >= decl.reg_ids.len or scope.slotOf(decl.reg_ids[actual]) != actual)
             return error.WrongTextSender;
-        return ledger.Ledger.Single.captureAt(&vb.local_owners, .heap, actual) orelse return error.MissingTextSender;
+        return ledger.Ledger.Single.captureAt(&vb.local_owners, self.origin, actual) orelse return error.MissingTextSender;
     }
 };
 
@@ -319,8 +357,8 @@ pub fn armCallWithReadArgument(
                                 };
                                 if (delivery) |edge| {
                                     const owner = opening orelse return error.MissingTextSender;
-                                    if (delivered or returned.* != null or vb.state[arg_reg_idx] != maskOf(.consumed) or
-                                        !owner.handedTo(&vb.local_owners, edge.formal))
+                                    if (delivered or returned.* != null or !owner.handedTo(&vb.local_owners, edge.formal) or
+                                        (edge.exact_writes and vb.state[arg_reg_idx] != maskOf(.consumed)))
                                         return error.WrongTextSender;
                                     delivered = true;
                                 }
@@ -444,9 +482,11 @@ pub fn armCallWithReadArgument(
     }
 
     if (delivery) |edge| {
-        const result = destination orelse return error.MissingTextSender;
-        const out = write_set orelse return error.MissingTextSender;
-        out.* = .{ .source = edge.place, .result = result };
+        if (edge.exact_writes) {
+            const result = destination orelse return error.MissingTextSender;
+            const out = write_set orelse return error.MissingTextSender;
+            out.* = .{ .source = edge.place, .result = result };
+        }
     }
 
     if (item.kind == .panic or item.kind == .panic_msg) {
