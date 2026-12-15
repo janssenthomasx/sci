@@ -1006,6 +1006,9 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     else
         null;
 
+    // Same container slot handed to two owning parameters (P0-A/B).
+    if (@import("slot_double_move.zig").check(vb, item, inst_idx)) |r| return r;
+
     switch (item.kind) {
         .alloc => {
             if (try armAlloc(vb, item, classified)) |r| return r;

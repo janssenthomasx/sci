@@ -219,3 +219,7 @@ test "text dispatch: ordinary block reads and writes reach checked executable st
         try std.testing.expectEqual(expected.len, count);
     }
 }
+
+test {
+    _ = @import("verifier/slot_double_move.zig");
+}
