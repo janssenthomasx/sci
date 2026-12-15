@@ -348,6 +348,134 @@ fn requireMergedSite(site: effects.Site, header: bool, edits: usize, cost: u32) 
     }
 }
 
+/// Ephemeral evidence for the existing synchronous read leaf only.
+/// A receiver preflight, a compatible body, and a local owner loan never
+/// get a row. Each declaration has exactly one writer, even when several
+/// callers share its resolved leaf. No row outlives Selection.finish.
+pub const ReadTrail = struct {
+    declaration: usize,
+    events: [2]?Transition = .{ null, null },
+
+    const borrow = @import("clear_borrow_ctx.zig");
+    const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
+    const View = struct {
+        symbol: u32,
+        slot: u32,
+        origin: u32,
+        state: u16,
+        readers: u16,
+        child: ?u32,
+
+        fn snapshot(vb: *const Context) !View {
+            const decl = if (vb.current_sig) |*d| d else return error.MissingTextReadView;
+            const scope = if (vb.current_scope) |*s| s else return error.MissingTextReadView;
+            if (decl.return_fallible or decl.param_ids.len != 1) return error.WrongTextReadView;
+            const symbol = decl.param_ids[0];
+            const slot = scope.slotOf(symbol) orelse return error.MissingTextReadView;
+            if (!borrow.originalReadView(vb, slot)) return error.WrongTextReadView;
+            // Copy values, never slices into the worker's mutable register buffers.
+            const live = borrow.liveBinding(vb, slot);
+            return .{
+                .symbol = symbol,
+                .slot = live.reg,
+                .origin = live.origins orelse return error.MissingTextReadView,
+                .state = live.state orelse return error.MissingTextReadView,
+                .readers = live.locks orelse return error.MissingTextReadView,
+                .child = live.interior_first_child,
+            };
+        }
+    };
+
+    const Transition = struct {
+        issuer: *const regs.CollectResult,
+        header: *const isa.Instruction,
+        instruction: *const isa.Instruction,
+        before: View,
+        after: View,
+    };
+
+    fn applies(goal: *const effects.ExitPlan) bool {
+        return goal.receivesParameter() and goal.readOnly();
+    }
+
+    pub fn allocate(allocator: std.mem.Allocator, plans: []const effects.ExitPlan) ![]ReadTrail {
+        var count: usize = 0;
+        for (plans) |*goal| {
+            if (applies(goal)) count += 1;
+        }
+        if (count == 0) return &.{};
+        const rows = try allocator.alloc(ReadTrail, count);
+        var next: usize = 0;
+        for (plans, 0..) |*goal, i| {
+            if (!applies(goal)) continue;
+            rows[next] = .{ .declaration = i };
+            next += 1;
+        }
+        return rows;
+    }
+
+    const Pending = struct {
+        row: *ReadTrail,
+        raw: *const isa.Instruction,
+        before: View,
+
+        // Publish only after the typed action, ledger commit and real
+        // endpoint check all succeeded. A read is not a transfer.
+        pub fn committed(self: Pending, vb: *const Context, action: effects.LocalPlan, event: Event) !void {
+            const index: usize = switch (self.raw.kind) {
+                .load => if (event == .step and action == .inspect and action.inspect.field == null) 0 else return error.WrongTextReadView,
+                .return_ => if (event == .settled and action == .scalar_result) 1 else return error.WrongTextReadView,
+                else => return error.WrongTextReadView,
+            };
+            if (self.row.events[index] != null or (index == 1 and self.row.events[0] == null))
+                return error.WrongTextReadView;
+            self.row.events[index] = .{
+                .issuer = vb.metadata,
+                .header = &vb.instructions[vb.current_function_start],
+                .instruction = self.raw,
+                .before = self.before,
+                .after = try View.snapshot(vb),
+            };
+        }
+    };
+
+    pub fn begin(vb: *const Context, goal: *const effects.ExitPlan, raw: *const isa.Instruction) !?Pending {
+        if (!applies(goal)) return null;
+        const id = if (vb.current_sig) |*decl| decl.id else return error.MissingTextReadView;
+        if (id >= vb.metadata.exit_plans.len or goal != &vb.metadata.exit_plans[id]) return error.WrongTextReadView;
+        // Only immutable declaration indices are shared across workers.
+        var range = vb.metadata.read_trails;
+        while (range.len != 0) {
+            const mid = range.len / 2;
+            const row = &range[mid];
+            if (row.declaration == id) return .{ .row = row, .raw = raw, .before = try View.snapshot(vb) };
+            range = if (row.declaration < id) range[mid + 1 ..] else range[0..mid];
+        }
+        return error.MissingTextReadView;
+    }
+
+    /// The outer merge checks every localized operand against its original
+    /// instruction. Match both real sites and their unchanged formal here;
+    /// an empty edit list by itself cannot establish the lock or its origin.
+    fn requireMerged(self: *const ReadTrail, issuer: *const regs.CollectResult, decl: *const sig.FunctionSig, input: []const isa.Instruction, annotated: []const regs.AnnotatedInstruction) !void {
+        if (self.declaration != decl.id or decl.return_fallible or decl.params.len != 1 or decl.param_ids.len != 1 or
+            decl.params[0].cap != .borrow or input.len != 3 or annotated.len != input.len) return error.WrongTextReadView;
+        var previous: ?View = null;
+        for (&self.events, 1..) |entry, j| {
+            const row = entry orelse return error.MissingTextReadView;
+            if (row.issuer != issuer or row.header != &input[0] or row.instruction != &input[j] or
+                annotated[j].base.kind != row.instruction.kind) return error.WrongTextReadView;
+            const view = row.before;
+            if (view.symbol != decl.param_ids[0] or view.slot >= decl.reg_ids.len or decl.reg_ids[view.slot] != view.symbol or
+                view.origin != view.slot or view.readers != 1 or view.child != null or !std.meta.eql(view, row.after))
+                return error.WrongTextReadView;
+            if (previous) |prior| if (!std.meta.eql(prior, view)) return error.WrongTextReadView;
+            for (annotated[j].delta.changes) |edit| if (edit.reg == view.slot) return error.WrongTextReadView;
+            previous = row.after;
+        }
+    }
+};
+
 /// Fixed after the declaration pass, before any body is checked. Admit
 /// only entire modules of local fixed-integer leaves with every
 /// scheduled exit individually discharged. Other
@@ -563,6 +691,7 @@ pub const Selection = union(enum) {
                     result.function_sigs.len != starts.len or result.const_decls.len != 0) return error.WrongTextAdmission;
                 var all_straight = true;
                 var remaining_locals = plan.local_declarations;
+                var remaining_reads: []const ReadTrail = plan.issuer.read_trails;
                 for (result.function_sigs, starts, 0..) |*decl, start, i| {
                     if (decl.id != i or plan.issuer.sig_index_by_name.get(decl.name) != i)
                         return error.WrongTextDeclaration;
@@ -635,8 +764,14 @@ pub const Selection = union(enum) {
                     if (!edits.complete()) return error.WrongTextValueDelta;
                     try plan.plans[i].requireSharedTrace();
                     try plan.plans[i].requireLoopTrace();
+                    if (ReadTrail.applies(goal)) {
+                        if (remaining_reads.len == 0) return error.MissingTextReadView;
+                        try remaining_reads[0].requireMerged(plan.issuer, decl, plan.input[start..end], result.annotated[start..end]);
+                        remaining_reads = remaining_reads[1..];
+                    }
                 }
                 if (remaining_locals.len != 0) return error.WrongTextDeclaration;
+                if (remaining_reads.len != 0) return error.WrongTextReadView;
                 // Only after the complete source and all typed bodies
                 // match. Follow the pre-bound dependencies, not declaration
                 // order or worker completion order.

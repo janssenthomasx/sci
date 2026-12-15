@@ -236,6 +236,9 @@ pub const CollectResult = struct {
     // Immutable during native text verification, borrowed by the
     // existing workers. Never copied into VerifyOk or a cache record.
     exit_plans: []const @import("text_effects.zig").ExitPlan = &.{},
+    // Transient, declaration-owned worker evidence. Not an annotation,
+    // cached signature, or caller-supplied declaration summary.
+    read_trails: []@import("text_schedule.zig").ReadTrail = &.{},
     // Frozen only after verification of requested local leaf bodies.
     // Not persisted or exposed by VerifyOk.
     checked_receivers: ?*const @import("text_effects.zig").Receivers = null,

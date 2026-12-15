@@ -762,6 +762,7 @@ fn verifyCore(
 
     const selection = if (planned) try schedule.Selection.choose(&metadata, instructions, const_decls, options.default_immutable) else {};
     defer if (planned) selection.deinit(allocator);
+    defer allocator.free(metadata.read_trails);
     const pass = ReceiverPass{
         .allocator = allocator,
         .instructions = instructions,
@@ -777,6 +778,7 @@ fn verifyCore(
         if (selected.calls.slots.len != 0) metadata.checked_receivers = &receivers;
         // Preflight cannot discharge a single final body obligation.
         metadata.exit_plans = selected.plans;
+        metadata.read_trails = try schedule.ReadTrail.allocate(allocator, selected.plans);
     } else {
         try pass.compatibility(&receivers);
         if (receivers.entries.count() != 0) metadata.checked_receivers = &receivers;

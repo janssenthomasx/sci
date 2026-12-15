@@ -825,6 +825,12 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     else
         null;
 
+    // Capture before the typed arm mutates any live register metadata.
+    const original_view = if (joins.exits) |*gate|
+        try schedule.ReadTrail.begin(vb, gate.plan, &vb.instructions[inst_idx])
+    else
+        null;
+
     switch (item.kind) {
         .alloc => {
             if (try armAlloc(vb, item, classified)) |r| return r;
@@ -963,6 +969,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             frame.committed(vb.metadata.observed_call.?, vb, &vb.instructions[inst_idx], step, delta.changes, if (operand == .binding) operand.binding.id else null);
         };
         event.* = try joins.step(vb, &vb.instructions[inst_idx], &item, step, previous_field);
+        if (original_view) |pending| try pending.committed(vb, step, event.*);
     }
     try vb.annotated.append(.{
         .base = item,
