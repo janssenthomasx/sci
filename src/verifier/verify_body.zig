@@ -946,6 +946,10 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         null;
 
     // Capture before the typed arm mutates any live register metadata.
+    const checked_body = if (vb.metadata.check_read_bodies.len != 0)
+        schedule.CheckReadBody.begin(vb, inst_idx, if (operand == .binding) operand.binding.id else null)
+    else
+        null;
     var formal_release: ?FormalRelease = null;
     var borrowed_argument: ?schedule.ReadTrail.Argument = null;
     var pending_input: schedule.PendingReadExits.Attempt = .none;
@@ -1119,6 +1123,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         if (original_view) |pending| try pending.committed(vb, step, event.*);
         if (borrowed_argument) |arg| try arg.committed(vb, inst_idx, step, event.*);
     }
+    if (checked_body) |cursor| cursor.committed(vb, &item, plan, pending_input, delta.changes);
     if (pending_input != .none) walk.readCall(vb, inst_idx, pending_input, delta.changes);
     if (read_exits.* == .observed)
         read_exits.afterAction(vb, inst_idx, if (operand == .binding) operand.binding.id else null, delta.changes);

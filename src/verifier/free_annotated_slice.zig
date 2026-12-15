@@ -648,7 +648,7 @@ pub fn verifyInput(
     options: VerifyOptions,
     ordinary_text: bool,
 ) !VerifyResult {
-    return verifyCore(allocator, instructions, const_decls, options, ordinary_text, false, no_samples);
+    return verifyCore(allocator, instructions, const_decls, options, ordinary_text, false, no_samples, null);
 }
 
 const VerifyOk = @import("reg_state_change.zig").VerifyOk;
@@ -676,7 +676,7 @@ pub fn verifyForCheckRequest(
     options: VerifyOptions,
     request: ?*schedule.StrictRequest,
 ) !VerifyResult {
-    switch (try verifyPlanned(allocator, instructions, const_decls, options, no_samples)) {
+    switch (try verifyPlannedRequest(allocator, instructions, const_decls, options, no_samples, request)) {
         .trap => |report| return .{ .trap = report },
         .ok => |current| {
             var checked = current.checked;
@@ -709,6 +709,19 @@ fn verifyPlanned(
     options: VerifyOptions,
     samples: Samples,
 ) !NativeResult {
+    return verifyPlannedRequest(allocator, instructions, const_decls, options, samples, null);
+}
+
+// One planned verifier. Only the existing explicit check request can
+// supply a non-null observer key; emission and implicit checks cannot.
+fn verifyPlannedRequest(
+    allocator: std.mem.Allocator,
+    instructions: []const inst.Instruction,
+    const_decls: []const const_decl.ConstDecl,
+    options: VerifyOptions,
+    samples: Samples,
+    request: ?*const schedule.StrictRequest,
+) !NativeResult {
     if (builtin.is_test) for (samples) |*sample| {
         // Only the query survives reuse, never a previous batch's answers.
         sample.* = .{ .declaration = sample.declaration, .offset = sample.offset, .observe_call = sample.observe_call };
@@ -716,7 +729,7 @@ fn verifyPlanned(
     if (!options.check_exit_leaks or options.sax_context != null or
         options.predecoded_symbol_names.len != 0 or options.predecoded_function_sigs.len != 0)
         return error.WrongTextVerificationMode;
-    return verifyCore(allocator, instructions, const_decls, options, true, true, samples);
+    return verifyCore(allocator, instructions, const_decls, options, true, true, samples, request);
 }
 
 fn verifyCore(
@@ -727,6 +740,7 @@ fn verifyCore(
     ordinary_text: bool,
     comptime planned: bool,
     samples: Samples,
+    request: ?*const schedule.StrictRequest,
 ) !if (planned) NativeResult else VerifyResult {
     if (options.stage_reporter) |reporter| reporter.report("start", 0, instructions.len);
 
@@ -813,6 +827,12 @@ fn verifyCore(
         try pass.compatibility(&receivers);
         if (receivers.entries.count() != 0) metadata.checked_receivers = &receivers;
     }
+    // The independently selected route is final before collecting any
+    // negative evidence. No observer runs during a receiver preflight.
+    if (planned and request != null and selection == .compatibility) {
+        metadata.check_read_bodies = schedule.CheckReadBody.reserve(allocator, &metadata, instructions);
+    }
+    defer if (metadata.check_read_bodies.len != 0) allocator.free(metadata.check_read_bodies);
     // Never attach a sample during receiver preflight or strict signing.
     // Only a test may ask for coordinates within this one compatible call.
     if (comptime builtin.is_test and planned) {

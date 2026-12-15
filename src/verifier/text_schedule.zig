@@ -857,6 +857,7 @@ pub const PendingReadExits = union(enum) {
 
     pub fn beforePayload(self: *PendingReadExits, vb: *const Context, raw: *const isa.Instruction, src: u32, dst: u32) void {
         if (!eligible(vb)) return;
+        if (vb.metadata.check_read_bodies.len != 0) CheckReadBody.earlyExit(vb, raw, src, dst);
         const decl = &vb.current_sig.?;
         const candidate = self.*;
         self.* = .incomplete;
@@ -1030,6 +1031,221 @@ const ReadWindows = union(enum) {
             .early = Effect.local(target, target.early),
             .normal = Effect.local(target, target.returned.?),
         } };
+    }
+};
+
+/// Check-only, bounded evidence for a fallible borrowed declaration. Rows
+/// are owned by the actual worker visiting the declaration, not by callers
+/// requesting a property of it. Nothing here can discharge a path or issue a
+/// permit. An unsupported operation is a position with unknown effect.
+pub const CheckReadBody = struct {
+    const Context = PendingReadExits.Context;
+    const View = ReadTrail.View;
+    const Operand = PendingReadExits.Operand;
+    const Formal = @import("ownership_ledger.zig").Formal;
+    const max_bodies = 4;
+    const max_steps = 6;
+    const Effect = union(enum) {
+        unknown,
+        scalar_read,
+        forward: Formal,
+        local_handoff,
+        payload_write,
+        scalar_return,
+    };
+    const Step = struct {
+        instruction: *const isa.Instruction,
+        effect: Effect,
+        edit: ?regs.RegStateChange,
+    };
+    const Early = struct {
+        instruction: *const isa.Instruction,
+        source: Operand,
+        destination: u32,
+        original: View,
+        // Half-open prefix of actions complete before any payload write.
+        through: usize,
+    };
+
+    issuer: *const regs.CollectResult,
+    declaration: usize,
+    first: usize,
+    input: []const isa.Instruction,
+    formal: u32,
+    steps: [max_steps]Step = undefined,
+    used: usize = 0,
+    early: ?Early = null,
+    terminal: ?usize = null,
+    gap: bool = false,
+    // A positional link only. This is never a non-retention claim.
+    incoming: ?*const isa.Instruction = null,
+
+    fn candidate(d: *const sig.FunctionSig) bool {
+        return d.kind == .normal and !d.is_ffi_wrapper and !d.ignored and !d.is_variadic and
+            d.return_fallible and d.params.len == 1 and d.param_ids.len == 1 and
+            d.params[0].cap == .borrow and d.params[0].ty == .ptr and d.params[0].nominal == null and
+            (d.return_cap orelse .by_value) == .by_value and d.return_nominal == null and sig.isScalarPrimType(d.return_ty);
+    }
+
+    pub fn reserve(a: std.mem.Allocator, issuer: *const regs.CollectResult, input: []const isa.Instruction) []CheckReadBody {
+        const starts = issuer.function_starts.items;
+        const sigs = issuer.sigs.items;
+        if (issuer.exit_plans.len != 0 or starts.len != sigs.len) return &.{};
+        var rows: [max_bodies]CheckReadBody = undefined;
+        var count: usize = 0;
+        for (sigs, starts, 0..) |*d, first, i| {
+            if (!candidate(d)) continue;
+            const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
+            if (count == max_bodies or d.id != i or first >= end or end > input.len or
+                end - first > max_steps + 1) return &.{};
+            rows[count] = .{ .issuer = issuer, .declaration = i, .first = first, .input = input[first..end], .formal = d.param_ids[0] };
+            count += 1;
+        }
+        if (count == 0) return &.{};
+        // Recording is optional; even lack of space cannot replace or
+        // mask the ordinary MissingStrictTextPermit result.
+        return a.dupe(CheckReadBody, rows[0..count]) catch return &.{};
+    }
+
+    fn current(vb: *const Context) ?*CheckReadBody {
+        if (!PendingReadExits.eligible(vb) or !vb.check_exit_leaks) return null;
+        const id = vb.current_sig.?.id;
+        for (vb.metadata.check_read_bodies) |*row| {
+            // Other workers may be updating their own mutable fields.
+            // Search immutable coordinates only.
+            if (row.declaration != id) continue;
+            if (row.issuer != vb.metadata or &row.input[0] != &vb.instructions[vb.current_function_start]) return null;
+            return row;
+        }
+        return null;
+    }
+
+    pub fn begin(vb: *const Context, index: usize, returned: ?u32) ?Cursor {
+        const row = current(vb) orelse return null;
+        if (row.gap) return null;
+        if (row.used == max_steps or row.terminal != null or row.used + 1 >= row.input.len or
+            &vb.instructions[index] != &row.input[row.used + 1])
+        {
+            row.gap = true;
+            return null;
+        }
+        return .{
+            .row = row,
+            .before = View.snapshotFor(vb, true) catch null,
+            .returned = if (returned) |id| Operand.take(vb, id, regs.maskOf(.active)) else null,
+        };
+    }
+
+    // Called at the original checked early exit, before assignValue.
+    fn earlyExit(vb: *const Context, raw: *const isa.Instruction, src: u32, dst: u32) void {
+        const row = current(vb) orelse return;
+        if (row.gap) return;
+        row.gap = true;
+        if (row.early != null or row.used + 1 >= row.input.len or &row.input[row.used + 1] != raw or
+            src == dst or src >= vb.state.len or dst >= vb.state.len or vb.state[dst] != 0 or
+            vb.state[src] & regs.maskOf(.fallible) == 0) return;
+        const view = View.snapshotFor(vb, true) catch return;
+        if (view.symbol != row.formal or view.slot == src or view.slot == dst) return;
+        row.early = .{
+            .instruction = raw,
+            .source = Operand.take(vb, src, vb.state[src]) orelse return,
+            .destination = dst,
+            .original = view,
+            .through = row.used,
+        };
+        row.gap = false;
+    }
+
+    pub const Cursor = struct {
+        row: *CheckReadBody,
+        before: ?View,
+        returned: ?Operand,
+
+        pub fn committed(self: Cursor, vb: *const Context, item: *const isa.Instruction, plan: ?effects.LocalPlan, attempt: PendingReadExits.Attempt, edits: []const regs.RegStateChange) void {
+            const row = self.row;
+            if (row.gap) return;
+            const raw = &row.input[row.used + 1];
+            const one = if (edits.len == 1) edits[0] else null;
+            const effect: Effect = known: {
+                // An actual ledger handoff is not an inspection, irrespective
+                // of what the surviving formal looks like afterwards.
+                if (plan) |step| if (step == .action and step.action == .handoff)
+                    break :known .local_handoff;
+                const before = self.before orelse break :known .unknown;
+                const after = View.snapshotFor(vb, true) catch break :known .unknown;
+                if (before.symbol != row.formal or !std.meta.eql(before, after)) break :known .unknown;
+                const edit = one orelse break :known .unknown;
+                if (edit.reg == before.slot or edit.reg >= vb.state.len or edit.after != vb.state[edit.reg])
+                    break :known .unknown;
+                if (item.kind == .return_) {
+                    const value = self.returned orelse break :known .unknown;
+                    if (!vb.terminated or vb.fatal_terminated or edit.reg != value.slot or
+                        value.symbol == before.symbol or edit.before != value.state or edit.after != regs.maskOf(.consumed))
+                        break :known .unknown;
+                    row.terminal = row.used;
+                    break :known .scalar_return;
+                }
+                if (edit.before != 0 or vb.flags[edit.reg] != regs.regFlagEphemeralScalar) break :known .unknown;
+                if (item.kind == .call and attempt == .bound and attempt.bound.issuer == row.issuer and
+                    attempt.bound.declaration == row.declaration and attempt.bound.argument_use == .checked_loan and
+                    std.meta.eql(attempt.bound.view, before) and attempt.bound.dest == edit.reg and
+                    edit.after & regs.maskOf(.fallible) != 0)
+                    break :known .{ .forward = attempt.bound.formal };
+                if (edit.after != regs.maskOf(.active)) break :known .unknown;
+                if (item.kind == .load and item.operands[1] == .reg and item.operands[1].reg == before.slot and
+                    item.operands[0] == .reg and item.operands[0].reg == edit.reg)
+                    break :known .scalar_read;
+                if (row.early) |cut| {
+                    if (cut.instruction == raw and cut.through == row.used and cut.destination == edit.reg and
+                        std.meta.eql(cut.original, before)) break :known .payload_write;
+                }
+                break :known .unknown;
+            };
+            row.steps[row.used] = .{ .instruction = raw, .effect = effect, .edit = one };
+            row.used += 1;
+        }
+    };
+
+    fn positions(row: *const CheckReadBody, issuer: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) bool {
+        const early = row.early orelse return false;
+        const end = row.terminal orelse return false;
+        if (row.gap or row.issuer != issuer or row.declaration >= result.function_sigs.len or
+            row.first >= input.len or &input[row.first] != &row.input[0] or result.annotated.len != input.len or
+            row.input.len > input.len - row.first or row.used + 1 != row.input.len or end + 1 != row.used or
+            early.through >= end or row.steps[early.through].instruction != early.instruction or
+            row.steps[early.through].effect != .payload_write or row.steps[end].effect != .scalar_return) return false;
+        const d = &result.function_sigs[row.declaration];
+        if (d.id != row.declaration or !candidate(d) or d.param_ids[0] != row.formal) return false;
+        for (row.steps[0..row.used], 1..) |*step, i| {
+            const annotation = &result.annotated[row.first + i];
+            if (step.instruction != &row.input[i]) return false;
+            requireTypedSite(d, step.instruction, annotation, false) catch return false;
+            if (step.edit) |edit| {
+                if (annotation.delta.changes.len != 1 or !std.meta.eql(annotation.delta.changes[0], edit)) return false;
+            }
+        }
+        return true;
+    }
+
+    fn join(issuer: *const regs.CollectResult, input: []const isa.Instruction, result: *const regs.VerifyOk) void {
+        const rows = issuer.check_read_bodies;
+        for (rows) |*row| if (!row.positions(issuer, input, result)) {
+            row.gap = true;
+        };
+        for (rows) |*target| {
+            if (target.gap) continue;
+            for (rows) |*sender| {
+                if (sender == target or sender.gap or sender.used == 0) continue;
+                const call = &sender.steps[0];
+                if (call.effect != .forward or call.effect.forward.declaration != target.declaration or
+                    call.effect.forward.symbol != target.formal) continue;
+                if (target.incoming != null) {
+                    target.incoming = null;
+                    break;
+                }
+                target.incoming = call.instruction;
+            }
+        }
     }
 };
 
@@ -1252,6 +1468,10 @@ pub const Selection = union(enum) {
                     .declaration, .constants, .label_owner => {},
                     .empty => return error.WrongTextCompatibility, // No walk exists for an empty module.
                 }
+                // Account for actual local sites after every worker has
+                // finished. No observation can change this refusal.
+                if (origin.issuer.check_read_bodies.len != 0)
+                    CheckReadBody.join(origin.issuer, origin.input, result);
                 return .{ .compatibility = Admission.Compatibility.bind(chosen.reason, origin.input, result) };
             },
             .strict => |plan| {

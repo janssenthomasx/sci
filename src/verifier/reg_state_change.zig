@@ -239,6 +239,9 @@ pub const CollectResult = struct {
     // Transient, declaration-owned worker evidence. Not an annotation,
     // cached signature, or caller-supplied declaration summary.
     read_trails: []@import("text_schedule.zig").ReadTrail = &.{},
+    // A bounded, invocation-local observation on explicit check refusals
+    // only. Disjoint declaration writers, never an admission or an ABI.
+    check_read_bodies: []@import("text_schedule.zig").CheckReadBody = &.{},
     // Frozen only after verification of requested local leaf bodies.
     // Not persisted or exposed by VerifyOk.
     checked_receivers: ?*const @import("text_effects.zig").Receivers = null,
