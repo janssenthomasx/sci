@@ -1,6 +1,7 @@
 # sci 第二阶段（strict-text）诊断 — 2026-12-15
 
-- 作者：Hark（代 janssenthomasx 执行），写于 2026-12-15 23:15 CST 起，数值在 2026-12-16 00:00 CST 前后补齐（见各节「读数时间」）。
+- 作者：Hark（代 janssenthomasx 执行），写于 2026-12-15 23:15 CST 起，数值在 2026-12-16 00:00 CST 前后补齐（见各节「读数时间」）；2026-12-16 02:4x CST 按第二轮结果更新 §1.3、§1.4、新增 §1.6、§2、§5、§8（第二轮逐项读数见结果文档 §0）。
+  - 第二轮提交：`f5e3f23e`（项 1）、`51397067`（项 3）、`324ee4b8`（项 4）；sa_plugin_sla `f679695e`（G2）。
 - 载体：本仓分支 `stage2-hark-candidate-20261215`（fork `janssenthomasx/sci`）。
   - `ac1f9f29` = 上游 `layola13/sci` main 头（2026-12-15 读取）。
   - `d6d895b2` = dot 分支头 `dot-sci-read-trajectory`（最后提交 2026-12-15 19:38:28 CST）。
@@ -72,7 +73,9 @@ dot 分支规模（`git log 5af05ba3..d6d895b2`，merge-base `5af05ba3`）：
 | `build-exe perm.sa`（CGU 1 / 2 分片） | 0 | 产物 `x.sa.bc` / `x_cgu_0.o x_cgu_1.o` |
 | `build-exe compat.sa`（CGU 1 / 2） | 1 | `MissingStrictTextPermit … (result_binding, flattened instruction index 4)` |
 
-### 1.3 首次发射未验凭证（两族）
+### 1.3 首次发射未验凭证（两族）——第二轮已关（`f5e3f23e`）
+
+> **状态（2026-12-16）：已关。** 两个发射入口改取 `EmitCredential` + 具体 `VerifyOk`；strict 下需本模块许可在 `take()` 时铸的封印（活切片身份 + 值摘要），默认令牌在 strict 下被拒。新测试 3 个旧码失败、新码通过；单元四套失败集 ∅；默认语料 1935/57 新拒 ∅。残留：`build-lib --kind static` 走同一发射入口但未单独写凭证测试（部分）。以下为第一轮原始诊断，保留。
 
 `src/emit_llvm_llvmc/emit_llvmc_internal.zig:44`
 ```zig
@@ -84,7 +87,11 @@ pub fn emitLlvmcToArtifacts(allocator: std.mem.Allocator, verified: anytype, def
 ```
 `verified: anytype` 意味着发射端在类型上不要求「本轮许可」；dot 自己的结果文档 `docs/strict-text-stage2-result.zh-CN.md:428` 也写「两族实际首次发射必须各自验证本轮凭证，此节未接」。即 strict 的「拒」只在 `NativeModule.borrow` 一处兑现，发射函数本身不检查。
 
-### 1.4 可失败借用未签发
+### 1.4 可失败借用未签发——仍开放；`?` 错误路径泄漏（项 4）已关
+
+> **状态（2026-12-16）：**
+> - **项 4（`?` 早返回泄漏）已关**，`324ee4b8`。第一轮复现 `E/repro/p0a_fallible_borrow.sa` 本身在 `?` 之后才 `!parcel`，失败后继直接 `ret`，所有者仍 Active——是泄漏程序。运行证据：原生目标文件 + 失败 extern + malloc/free 计数，1000 次调用 malloc 1000 / free 0（`E/logs/item4-fb1-runtime-before.log`）。修复后默认与 strict 均报 `EarlyReturnLeak`，check / build-obj / build-exe / cgu2 / run / test / build-c 全拒（`E/logs/entry2-item4.txt`）；合法形「先 `!` 后 `?`」仍收，运行 1000/1000 释放（`E/logs/item4-fb5-runtime-after.log`）；单元 577 过 1 败 → 578/19/579/579 全过；默认语料 1935/57、新拒 ∅（vs main、vs 项 3 逐文件差异 0）。
+> - **项 2（可失败借用的 strict 签发）仍开放**，未提交代码。目标形状改为 `E/entry/fbok.sa`（先 `!` 后 `?`：默认收、运行无泄漏、strict 仍 `fallible_contract` 拒）。缺的四件（receive plan、`?` 两后继各证恰好一次释放、被调者只读不保留收据、commit 期证据对齐）见结果文档 §0.4。以下为第一轮原始诊断。
 
 - `src/verifier/text_effects.zig:3916-3919`：`fallibleDomain` 注释「This selects a domain; no proof comes from parsing.」
 - `src/verifier/text_schedule.zig:1178-1181`：`CheckReadBody` 注释「Nothing here can discharge a path or issue a permit. An unsupported operation is a position with unknown effect.」
@@ -114,6 +121,12 @@ p0a_take_to_sink_twice run_rc=134
 ```
 同一输入 strict 下被拒，但原因是 `local_producer` / `direct_call` 未证（与 ctl_ok 同一原因），**不是**因为识别出双释。即 strict 拒掉的是「没证过的一切」，合法与非法同拒；默认生产路照旧放过 double free。这条是本诊断最关键的一点。
 
+### 1.6 第二轮新发现（默认模式，均开放）
+
+1. **C 后端丢掉 `?` 错误路径。** `sa build-c fb1.sa` 生成的 C 中 `?quoted` 被降为直接取值，失败值从不向上传播（`E/item4/` 探针）。项 4 后 fb1 在 check 期即拒，但合法形（先 `!` 后 `?`）`build-c` 仍 rc=0，其 C 产物同样没有错误分支。这是独立于项 4 的语义缺陷：C 后端与 llvmc 后端对同一已验证程序给出不同语义。
+2. **`E/entry/constuse.sa` 后端不一致。** 模块内 `load HELLO+0 as u8` 后不使用：默认 `check ok`，llvmc `emit body failed … op 4`（build 失败），而 `run` rc=0。违反「check 通过即能构建」，且三条路径（check / llvmc / run）对同一输入三种结论。
+3. 工具侧（非编译器缺陷，记录在案）：沙箱重启会重置 `/usr`，`libLLVM-14.so.1` 链接丢失后 `sa` 全部 rc=127；任何语料/运行脚本必须先 source `/workspace/tools/sa-env.sh`，并检查结果中没有 rc=127 行（`E/logs/item4-corpus-rerun-note.txt`）。
+
 ---
 
 ## 2. 漏洞 / 正确性（与性能分开）
@@ -128,7 +141,13 @@ p0a_take_to_sink_twice run_rc=134
 | P1-A Vec map→collect | sa_plugin_sla | **本分支已关（该面）** | `c37d1ba4`，before rc=1 CodegenError / after 4/4 |
 | P1-B const String 打印空 | sa_plugin_sla | **本分支已关（该面）** `b059b539` | 前：`c1_const_string` 输出 ` 0`（期望 `abc 3`）；根因 `src/codegen.zig:6286`（上游 master `0679f0f5` 行号）发 `@const NAME = utf8:"abc"`（原始字节），使用点 `EXPAND STRING_BUF_AS_STR tmp_0, NAME` 把原始字节当 Vec 头读。后：`abc 3` |
 | P1-B 新发现：String `==/!=` 比较头指针 | sa_plugin_sla | **本分支已关（该面）** `81bfd37b` | 前：两局部 `"abc"` 比较打印 `ne`（`ne a, b`）；后 4/4 |
-| strict 可失败借用 / 两族首次发射 | sci strict | 开放（dot 自述） | §1.3、§1.4 |
+| strict 两族首次发射凭证（项 1） | sci strict | **已关** `f5e3f23e` | §1.3 |
+| strict 惰性常量前置门（项 3） | sci strict | **已关** `51397067`（点名常量仍 `constant_use` 拒） | 结果文档 §0.1 |
+| `?` 早返回所有者仍 Active（项 4，默认模式泄漏） | sci verifier | **已关** `324ee4b8` | §1.4 |
+| strict 可失败借用签发（项 2） | sci strict | **开放** | §1.4，结果文档 §0.4 |
+| SLA 前端 move：宏按值形参 / `unwrap` / 模块 const（G2） | sa_plugin_sla | **本面已关** `f679695e` | 结果文档 §0.3 |
+| C 后端丢 `?` 错误路径 | sci build-c | **开放（新）** | §1.6 |
+| `constuse.sa` check ok / llvmc 失败 / run rc=0 | sci 后端 | **开放（新）** | §1.6 |
 
 ---
 
@@ -197,6 +216,19 @@ p0a_take_to_sink_twice run_rc=134
 5. strict 语料准入率（§3.3：0/1935）与入口表（§1.2）写进发布说明，strict 标为实验性：除 `check/build-obj/build-exe/build-lib(static)` 本机外全部 `UnsupportedStrictTextMode`；发射端未收票（§1.3）。
 6. 分支推送 + `git ls-remote` 核头；不直接动 main。
 
+### 5.1 第二轮验收门禁清单（读于 2026-12-16 02:4x CST）
+
+| 门禁 | 项 1 `f5e3f23e` | 项 3 `51397067` | 项 4 `324ee4b8` | G2 `f679695e` | 项 2 |
+|---|---|---|---|---|---|
+| 1. ReleaseFast 构建 rc=0 | ✅ 397 s | ✅ 1021 s | ✅ 893 s | Debug ✅ 79 s | — |
+| 2. 单元四套失败集 ∅ | ✅ 576/19/577/577 | ✅ 577/19/578/578 | ✅ 578/19/579/579 | 不适用；G2 诊断块 9/9 | — |
+| 回归测试 fail-before / pass-after | ✅ | ✅ | ✅ | ✅ | — |
+| 3. 默认语料新拒名集 ∅（1935/57） | ✅ | ✅ | ✅ | 不适用；203 文件 check 0 差异 | — |
+| 4. slot_double_move 钩子开/关 | 第一轮 ✅（未改动） | 同 | 同 | 不适用 | — |
+| 5. strict 准入率与入口表写入 | 0/1935 | 0/1935 | 0/1935（分布 declaration 1500 / explicit_terminator 434 / empty 1） | 不适用 | strict 仍拒（安全侧） |
+| 6. 推送 + `ls-remote` 核头 | ✅ | ✅ | ✅ | ✅ | — |
+| 结论 | 已关 | 已关 | 已关 | 本面已关 | **开放** |
+
 ## 6. 最快编制
 
 **混合**：
@@ -214,3 +246,14 @@ p0a_take_to_sink_twice run_rc=134
 | 候选修复后 `f48ab381` | 1935 | 57 | `E/slacorpus/check-fix2.tsv` |
 
 逐文件 join（`rc` 与首条错误文本）：main vs `f48ab381` 差异 0 行（`E/slacorpus/diff-main-vs-fix2.tsv` 为空）；`86be567b` vs `f48ab381` 差异 0 行。拒绝名集三者相同（`comm -3` 输出 0 行），新拒名集 = ∅。
+
+## 8. 如实开放清单（2026-12-16 第二轮后）
+
+1. **项 2 可失败借用 strict 签发**：未提交代码；`E/entry/fbok.sa` strict 仍 `fallible_contract` 拒（结果文档 §0.4）。
+2. **C 后端丢 `?` 错误路径**（§1.6-1）。
+3. **`constuse.sa` 后端不一致**：check ok / llvmc emit 失败 / run rc=0（§1.6-2）。
+4. **P0-C 浅克隆**：SA 层（memcpy + transfer + 双 `!`）与 SLA clone 深拷贝均未改。
+5. **P0-E channel/defer**：合法单发送运行 `PANIC: code=60911`，根因未定位（阻塞）。
+6. **strict 准入率 0 / 1935**：首拒因 declaration 1500 / explicit_terminator 434 / empty 1（`E/slacorpus/strict-dist-item4.txt`）；越过 declaration 后多数文件还会落在 `constant_use`。
+7. **sa_plugin_sla `tests/test_unit_async_thread_pool.sla` 运行挂起**：`81bfd37b` 与 `f679695e` 两侧均 300 s 超时（测试二进制 0% CPU，疑似线程池死锁），既有问题、非 G2 引入（`E/logs/g2-rt-{before,after}.txt`）；根因未查。
+8. 其余：SLA 前端提取链/闭包/`unwrap_or` 组合子、P1-C/P1-D/P2-*、minims 90 份不在沙箱、上游 main 在 Zig 0.17 不能构建、宿主 aarch64 不能复现 x86-64 读数。
