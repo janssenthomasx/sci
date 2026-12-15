@@ -1799,12 +1799,13 @@ pub const Selection = union(enum) {
         const batch = &self.strict;
         const permit = &admission.strict;
         const starts = batch.issuer.function_starts.items;
+        const issuer: *const anyopaque = batch.issuer;
         if (!std.meta.eql(batch.input, permit.input) or batch.input.len != permit.annotated.len or
             starts.len != batch.plans.len or starts.len != permit.signatures.len) return;
         for (batch.plans, starts, permit.signatures, 0..) |*goal, first, *decl, i| {
             const proof = goal.scalar_proof orelse continue;
             const finished = if (proof.finished) |*row| row else continue;
-            if (finished.* != .scalar or goal.scope.issuer != batch.issuer or decl.id != i) continue;
+            if (finished.* != .scalar or goal.scope.issuer != issuer or decl.id != i) continue;
             const end = &finished.scalar;
             const limit = if (i + 1 < starts.len) starts[i + 1] else batch.input.len;
             if (limit > batch.input.len or first >= limit or limit - first < 2 or
