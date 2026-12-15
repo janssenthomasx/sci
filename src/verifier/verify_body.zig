@@ -592,6 +592,46 @@ const ContainerStore = struct {
     }
 };
 
+// A selected plain-value write still needs live metadata evidence.
+// The existing commit and dependency proof own the exact typed delta,
+// source type and eventual return. This adds no signature or result.
+const PlainIntegerWrite = struct {
+    result: u32,
+    copy_source: ?u32 = null,
+
+    fn begin(vb: *const VerifyBodyCtx, item: *const inst.Instruction, plan: ?text_effects.LocalPlan) !?PlainIntegerWrite {
+        const step = plan orelse return null;
+        const write: PlainIntegerWrite = switch (step) {
+            .plain_call => |call| .{ .result = call.result.at },
+            .scalar_access => |access| copy: {
+                if (access.op != .copy) return null;
+                if (item.kind != .assign or item.operands[0] != .reg or
+                    item.operands[0].reg != access.scalar.at or item.operands[1] != .reg) return error.WrongTextPlainScalarWrite;
+                break :copy .{ .result = access.scalar.at, .copy_source = item.operands[1].reg };
+            },
+            else => return null,
+        };
+        try write.require(vb, .vacant);
+        return write;
+    }
+
+    fn confirm(self: PlainIntegerWrite, vb: *const VerifyBodyCtx, step: text_effects.LocalPlan) !void {
+        const matches = if (self.copy_source != null)
+            step == .scalar_access and step.scalar_access.op == .copy and step.scalar_access.scalar.at == self.result
+        else
+            step == .plain_call and step.plain_call.result.at == self.result;
+        if (!matches) return error.WrongTextPlainScalarWrite;
+        try self.require(vb, .value);
+    }
+
+    fn require(self: PlainIntegerWrite, vb: *const VerifyBodyCtx, state: schedule.ScalarUse) !void {
+        if (!schedule.independentScalar(vb, self.result, state)) return error.WrongTextPlainScalarWrite;
+        if (self.copy_source) |source| {
+            if (!schedule.independentScalar(vb, source, .value)) return error.WrongTextPlainScalarWrite;
+        }
+    }
+};
+
 fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Instruction, inst_idx: usize, event: *schedule.Event, walk: *schedule.Walk, next_container_store: *?ContainerStore) !?VerifyBodyResult {
     const read_exits = &walk.read_window;
     var item = raw_item;
@@ -945,6 +985,13 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     else
         null;
 
+    // Only the already selected non-fallible plain-value caller uses
+    // this check. Never infer a plan from a scalar result after writing.
+    const plain_write = if (joins.exits != null and joins.exits.?.plan.plain != null)
+        try PlainIntegerWrite.begin(vb, &item, plan)
+    else
+        null;
+
     // Capture before the typed arm mutates any live register metadata.
     const checked_body = if (vb.metadata.check_read_bodies.len != 0)
         schedule.CheckReadBody.begin(vb, inst_idx, if (operand == .binding) operand.binding.id else null)
@@ -1117,6 +1164,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
                 }
             }
         }
+        if (plain_write) |write| try write.confirm(vb, step);
         if (joins.exits) |*gate| try gate.committedEndpoint(vb, &vb.instructions[inst_idx], step, snapshot_before, delta.changes);
         if (@import("builtin").is_test) if (vb.observed_frame) |*frame| {
             frame.committed(vb.metadata.observed_call.?, vb, &vb.instructions[inst_idx], step, delta.changes, if (operand == .binding) operand.binding.id else null);
