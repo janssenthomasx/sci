@@ -136,23 +136,34 @@ const DirectDelivery = struct {
                 caller.return_fallible or caller.return_nominal != null or
                 (caller.return_cap orelse .by_value) != .by_value) return null;
         } else if (direct == null or direct.?.relay != null) return null;
-        const target = resolved orelse return error.MissingTextReceiver;
+        const target = resolved orelse {
+            if (forwarding) return null;
+            return error.MissingTextReceiver;
+        };
         // Do not interpret result ownership, forwarding or a fallible call
         // as a by-value return from a direct receiving leaf.
         if (target.return_fallible or target.return_nominal != null or
             (target.return_cap orelse .by_value) != .by_value or !sig.isScalarPrimType(target.return_ty)) return null;
         if (target.id >= vb.metadata.sigs.items.len or &vb.metadata.sigs.items[target.id] != target or
             target.params.len != 1 or target.param_ids.len != 1 or
-            target.params[0].cap != .move or target.params[0].ty != .ptr) return error.WrongTextReceiver;
+            target.params[0].cap != .move or target.params[0].ty != .ptr)
+        {
+            if (forwarding) return null;
+            return error.WrongTextReceiver;
+        }
         const site = raw orelse return error.MissingTextSender;
         if (site.kind != .call or input.len == 0 or &input[0] != &vb.instructions[vb.current_function_start])
             return error.WrongTextSender;
 
         if (forwarding) {
+            // Select the additional check only for a positively identified
+            // local hop. Otherwise the existing plan must still resolve;
+            // nothing here certifies that edge. After selection a failure
+            // of the typed handoff or write set cannot fall back.
             if (site != &input[1] or target.id == caller.id or target.id >= plans.len or
-                target.kind != .normal or target.return_ty != caller.return_ty) return error.WrongTextSender;
+                target.kind != .normal or target.return_ty != caller.return_ty) return null;
             const formal = ledger.Formal{ .declaration = target.id, .symbol = target.param_ids[0] };
-            if (!releaseSink(vb, formal)) return error.WrongTextReceiver;
+            if (!releaseSink(vb, formal)) return null;
             const scope = if (vb.current_scope) |*value| value else return error.MissingTextSender;
             const place = scope.slotOf(caller.param_ids[0]) orelse return error.MissingTextSender;
             return .{ .place = place, .formal = formal, .origin = .owned_parameter, .exact_writes = true };
