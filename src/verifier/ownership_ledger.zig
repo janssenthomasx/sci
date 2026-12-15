@@ -236,6 +236,51 @@ pub const Ledger = struct {
         }
     };
 
+    /// Identity of the two live owners at an already checked, local store.
+    /// This is NOT a Single: a pointer store can leave the projection
+    /// incomplete. It cannot supply a final receipt or an exit proof.
+    pub const StoredOwners = struct {
+        receiver: Ref,
+        child: Ref,
+        parent_root: ResourceId,
+        child_root: ResourceId,
+
+        pub fn capture(state: *const Ledger, parent: Place, value: Place) ?StoredOwners {
+            if (state.trial != null or parent == value) return null;
+            const parent_root = state.localHeap(parent) orelse return null;
+            const child_root = state.localHeap(value) orelse return null;
+            if (parent_root == child_root) return null;
+            return .{
+                .receiver = (state.current(parent) orelse return null).ref,
+                .child = (state.current(value) orelse return null).ref,
+                .parent_root = parent_root,
+                .child_root = child_root,
+            };
+        }
+
+        /// Compare the actual action and its local outcome, not just
+        /// received=true (which could refer to a different child).
+        pub fn committed(self: StoredOwners, state: *const Ledger, action: Action) bool {
+            if (action != .handoff or state.trial != null or self.receiver.domain != state.session or
+                self.child.domain != state.session or !self.child.same(action.handoff.from)) return false;
+            const to = action.handoff.recipient orelse return false;
+            if (to != .container or !self.receiver.same(to.container)) return false;
+            const current_parent = state.current(self.receiver.place) orelse return false;
+            if (!current_parent.ref.same(self.receiver) or state.localHeap(self.receiver.place) != self.parent_root or
+                !state.receivedAt(self.receiver.place)) return false;
+            const old = state.bindings.get(self.child.place) orelse return false;
+            if (old != .spent) return false;
+            // Incomplete projections intentionally leave spent empty.
+            // Do not manufacture a settlement from that vacancy.
+            if (old.spent) |ended| {
+                if (ended.root != self.child_root or ended.generation != self.child.generation) return false;
+            }
+            const child_resource = state.resources.get(self.child_root) orelse return false;
+            return child_resource.duty == .handed and child_resource.duty.handed == .container and
+                child_resource.duty.handed.container == self.parent_root;
+        }
+    };
+
     /// The external owns_children bit alone is not a receipt.
     pub fn receivedAt(self: *const Ledger, at: Place) bool {
         const id = self.localHeap(at) orelse return false;

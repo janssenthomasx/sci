@@ -203,11 +203,12 @@ pub fn verifyBody(
     defer joins.deinit(allocator);
     const call_depth: u16 = 0;
     var walk = schedule.Walk.start(metadata, instructions);
+    var next_container_store: ?ContainerStore = null;
     for (vb.instructions, 0..) |*raw_item, inst_idx| {
         if (metadata.text_borrow_params and text_effects.site(raw_item.kind) == .declaration)
             walk.endBody(joins.closed(), joins.seal());
         var event: schedule.Event = .boundary;
-        if (try verifyBodyStep(&vb, &joins, raw_item.*, inst_idx, &event, &walk)) |r| return r;
+        if (try verifyBodyStep(&vb, &joins, raw_item.*, inst_idx, &event, &walk, &next_container_store)) |r| return r;
         if (metadata.text_borrow_params) walk.accept(raw_item, event);
     }
     if (metadata.text_borrow_params) walk.endBody(joins.closed(), joins.seal());
@@ -475,7 +476,58 @@ test "text try: collect ordinary return state before a new block, not twice at t
     try expect(!returnBeforeBlock(true, null, false, .label));
 }
 
-fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Instruction, inst_idx: usize, event: *schedule.Event, walk: *schedule.Walk) !?VerifyBodyResult {
+/// Worker-local, adjacent store -> transfer consistency. Only a real
+/// checked store with a known local field start can supply this record.
+/// Neither a full field width nor container cleanup is inferred here.
+const ContainerStore = struct {
+    const ledger = @import("ownership_ledger.zig");
+    const byteOffset = @import("snapshot_merge_state_in_scope.zig").staticByteOffset;
+    const storeValue = @import("verify_body_arms_alloc_borrow.zig").storeValue;
+
+    header: *const inst.Instruction,
+    raw: *const inst.Instruction,
+    annotation: usize,
+    offset: u64,
+    size: u64,
+    owners: ledger.Ledger.StoredOwners,
+
+    fn capture(vb: *const VerifyBodyCtx, item: *const inst.Instruction, index: usize, stored: ?u32) ?ContainerStore {
+        if (vb.checked_store == null or item.operands[0] != .reg) return null;
+        const parent = item.operands[0].reg;
+        const field = byteOffset(item.operands[1]) orelse return null;
+        if (parent >= vb.interior.alloc_size_known.len or !vb.interior.alloc_size_known[parent] or
+            parent >= vb.interior.alloc_size.len or field >= vb.interior.alloc_size[parent]) return null;
+        const owners = ledger.Ledger.StoredOwners.capture(&vb.local_owners, parent, stored orelse return null) orelse return null;
+        return .{
+            .header = &vb.instructions[vb.current_function_start],
+            .raw = &vb.instructions[index],
+            .annotation = vb.annotated.items.len,
+            .offset = field,
+            .size = vb.interior.alloc_size[parent],
+            .owners = owners,
+        };
+    }
+
+    fn committed(self: ContainerStore, vb: *const VerifyBodyCtx, item: *const inst.Instruction, index: usize, action: ledger.Action) bool {
+        if (index == 0 or self.header != &vb.instructions[vb.current_function_start] or
+            self.raw != &vb.instructions[index - 1] or self.raw.kind != .store or
+            vb.annotated.items.len == 0 or self.annotation != vb.annotated.items.len - 1) return false;
+        // The prior append may have grown the annotation array. Locate it
+        // by its original index instead of retaining a pointer across it.
+        const saved = &vb.annotated.items[self.annotation].base;
+        const parent = self.owners.receiver.place;
+        const value = self.owners.child.place;
+        if (saved.kind != .store or saved.operands[0] != .reg or saved.operands[0].reg != parent or
+            byteOffset(saved.operands[1]) != self.offset or storeValue(vb, saved) != value or
+            item.operands[0] != .reg or item.operands[0].reg != parent or
+            item.operands[1] != .reg or item.operands[1].reg != value or
+            parent >= vb.interior.alloc_size_known.len or !vb.interior.alloc_size_known[parent] or
+            parent >= vb.interior.alloc_size.len or vb.interior.alloc_size[parent] != self.size) return false;
+        return self.owners.committed(&vb.local_owners, action);
+    }
+};
+
+fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Instruction, inst_idx: usize, event: *schedule.Event, walk: *schedule.Walk, next_container_store: *?ContainerStore) !?VerifyBodyResult {
     const read_exits = &walk.read_window;
     var item = raw_item;
     // Consume all adjacent evidence even on skipped or non-body steps.
@@ -488,6 +540,8 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     joins.next_field = null;
     const previous_store = vb.checked_store;
     vb.checked_store = null;
+    const container_store = next_container_store.*;
+    next_container_store.* = null;
     const classified = vb.classified_lines[inst_idx];
 
     const site = if (vb.metadata.text_borrow_params) text_effects.site(item.kind) else null;
@@ -846,6 +900,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         },
         .store => {
             if (try armStore(vb, item, classified, stored)) |r| return r;
+            if (vb.checked_store != null) next_container_store.* = ContainerStore.capture(vb, &item, inst_idx, stored);
         },
         .memcpy => {
             if (try armMemcpy(vb, item, classified)) |r| return r;
@@ -973,6 +1028,16 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
                 else => trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "local ownership transition lacks matching evidence", null),
             };
         };
+        // Only check a selected, already committed local handoff. Missing
+        // field evidence and all container actions remain unsignable.
+        if (item.kind == .transfer and step == .action and step.action == .handoff) {
+            if (container_store) |field| {
+                if (previous_store == null or !field.committed(vb, &item, inst_idx, step.action)) {
+                    delta.deinit(vb.allocator);
+                    return trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "local transfer does not match its checked store and receiver", null);
+                }
+            }
+        }
         if (joins.exits) |*gate| try gate.committedEndpoint(vb, &vb.instructions[inst_idx], step, snapshot_before, delta.changes);
         if (@import("builtin").is_test) if (vb.observed_frame) |*frame| {
             frame.committed(vb.metadata.observed_call.?, vb, &vb.instructions[inst_idx], step, delta.changes, if (operand == .binding) operand.binding.id else null);
