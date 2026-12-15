@@ -1179,6 +1179,54 @@ pub const CheckReadBody = struct {
     gap: bool = false,
     // A positional link only. This is never a non-retention claim.
     incoming: ?*const isa.Instruction = null,
+    multiple_senders: bool = false,
+
+    // Kept only during this check. There is no "complete" state: a
+    // positionally complete row still says nothing about remote effects.
+    pub const Observation = struct {
+        rows: []CheckReadBody = &.{},
+        omitted: ?Unproved = null,
+
+        const Unproved = enum {
+            declaration_limit,
+            action_limit,
+            unavailable,
+            missing_position,
+            unknown_action,
+            ambiguous_sender,
+            unlinked_loan,
+            local_only,
+        };
+
+        fn reason(self: Observation) ?Unproved {
+            if (self.omitted) |why| return why;
+            if (self.rows.len == 0) return null;
+            for (self.rows) |*row| if (row.gap) return .missing_position;
+            for (self.rows) |*row| if (row.unknownAction()) return .unknown_action;
+            for (self.rows) |*row| if (row.multiple_senders) return .ambiguous_sender;
+            for (self.rows) |*row| {
+                for (row.steps[0..row.used]) |*step| {
+                    if (step.effect != .forward) continue;
+                    for (self.rows) |*receiver| {
+                        if (receiver.incoming == step.instruction) break;
+                    } else return .unlinked_loan;
+                }
+            }
+            return .local_only;
+        }
+
+        pub fn report(self: Observation, reporter: regs.VerifyStageReporter, length: usize) void {
+            const why = self.reason() orelse return;
+            switch (why) {
+                inline else => |kind| reporter.report("text_read_unproved_" ++ @tagName(kind), 0, length),
+            }
+        }
+    };
+
+    fn unknownAction(row: *const CheckReadBody) bool {
+        for (row.steps[0..row.used]) |*step| if (step.effect == .unknown) return true;
+        return false;
+    }
 
     fn candidate(d: *const sig.FunctionSig) bool {
         return d.kind == .normal and !d.is_ffi_wrapper and !d.ignored and !d.is_variadic and
@@ -1187,24 +1235,28 @@ pub const CheckReadBody = struct {
             (d.return_cap orelse .by_value) == .by_value and d.return_nominal == null and sig.isScalarPrimType(d.return_ty);
     }
 
-    pub fn reserve(a: std.mem.Allocator, issuer: *const regs.CollectResult, input: []const isa.Instruction) []CheckReadBody {
+    pub fn reserve(a: std.mem.Allocator, issuer: *const regs.CollectResult, input: []const isa.Instruction) Observation {
         const starts = issuer.function_starts.items;
         const sigs = issuer.sigs.items;
-        if (issuer.exit_plans.len != 0 or starts.len != sigs.len) return &.{};
+        if (issuer.exit_plans.len != 0 or starts.len != sigs.len) return .{ .omitted = .unavailable };
         var rows: [max_bodies]CheckReadBody = undefined;
         var count: usize = 0;
         for (sigs, starts, 0..) |*d, first, i| {
             if (!candidate(d)) continue;
             const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
-            if (count == max_bodies or d.id != i or first >= end or end > input.len or
-                end - first > max_steps + 1) return &.{};
+            // Do not return a successful prefix if a later declaration
+            // cannot be represented within this invocation's fixed bound.
+            if (count == max_bodies) return .{ .omitted = .declaration_limit };
+            if (d.id != i or first >= end or end > input.len) return .{ .omitted = .unavailable };
+            if (end - first > max_steps + 1) return .{ .omitted = .action_limit };
             rows[count] = .{ .issuer = issuer, .declaration = i, .first = first, .input = input[first..end], .formal = d.param_ids[0] };
             count += 1;
         }
-        if (count == 0) return &.{};
+        if (count == 0) return .{};
         // Recording is optional; even lack of space cannot replace or
         // mask the ordinary MissingStrictTextPermit result.
-        return a.dupe(CheckReadBody, rows[0..count]) catch return &.{};
+        const held = a.dupe(CheckReadBody, rows[0..count]) catch return .{ .omitted = .unavailable };
+        return .{ .rows = held };
     }
 
     fn current(vb: *const Context) ?*CheckReadBody {
@@ -1417,14 +1469,15 @@ pub const CheckReadBody = struct {
             row.gap = true;
         };
         for (rows) |*target| {
-            if (target.gap) continue;
+            if (target.gap or target.unknownAction()) continue;
             for (rows) |*sender| {
-                if (sender == target or sender.gap or sender.used == 0) continue;
+                if (sender == target or sender.gap or sender.used == 0 or sender.unknownAction()) continue;
                 const call = &sender.steps[0];
                 if (call.effect != .forward or call.effect.forward.declaration != target.declaration or
                     call.effect.forward.symbol != target.formal) continue;
                 if (target.incoming != null) {
                     target.incoming = null;
+                    target.multiple_senders = true;
                     break;
                 }
                 target.incoming = call.instruction;

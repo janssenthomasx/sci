@@ -829,9 +829,11 @@ fn verifyCore(
     }
     // The independently selected route is final before collecting any
     // negative evidence. No observer runs during a receiver preflight.
-    if (planned and request != null and selection == .compatibility) {
-        metadata.check_read_bodies = schedule.CheckReadBody.reserve(allocator, &metadata, instructions);
-    }
+    const read_observation: schedule.CheckReadBody.Observation = if (planned and request != null and selection == .compatibility)
+        schedule.CheckReadBody.reserve(allocator, &metadata, instructions)
+    else
+        .{};
+    metadata.check_read_bodies = read_observation.rows;
     defer if (metadata.check_read_bodies.len != 0) allocator.free(metadata.check_read_bodies);
     // Never attach a sample during receiver preflight or strict signing.
     // Only a test may ask for coordinates within this one compatible call.
@@ -920,6 +922,10 @@ fn verifyCore(
                         .boundary => "text_schedule_boundary",
                     }, owned_body.annotated.len, instructions.len);
                 }
+                // A schedule status describes the ordinary verifier walk,
+                // not observation coverage or a borrowed-call permit.
+                if (planned and request != null and admission == .compatibility)
+                    read_observation.report(reporter, instructions.len);
                 reporter.report("after_finalize", owned_body.annotated.len, instructions.len);
             }
             if (planned) return .{ .ok = .{ .checked = checked, .admission = admission } };
