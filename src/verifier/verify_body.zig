@@ -1001,7 +1001,8 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             const observe_prefix = inst_idx == vb.current_function_start + 1 and next != null and
                 text_effects.rule(next.?.kind) == .success_or_early_exit and schedule.PendingReadExits.eligible(vb);
             if (try armCall(vb, item, classified, next, &joins.next_question, &returned, evidence.visit, evidence.plain,
-                if (capture) &borrowed_argument else null, if (observe_prefix) &pending_input else null)) |r| return r;
+                if (capture) &borrowed_argument else null, if (observe_prefix) &pending_input else null,
+                &vb.instructions[inst_idx])) |r| return r;
             if (joins.next_question) |pair| plan = .{ .scalar_call = pair };
             if (returned) |direct| plan = .{ .returned_input = direct };
         },

@@ -65,10 +65,64 @@ fn scalarPair(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed: *
 }
 
 pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, next: ?*const inst.Instruction, checked: *?effects.ScalarPair, returned: *?effects.ReturnedInput, visit: ?effects.ReadVisit, plain: ?*effects.PlainCall) !?VerifyBodyResult {
-    return armCallWithReadArgument(vb, item, classified, next, checked, returned, visit, plain, null, null);
+    return armCallWithReadArgument(vb, item, classified, next, checked, returned, visit, plain, null, null, null);
 }
 
 const ReadArgument = @import("text_schedule.zig").ReadTrail.Argument;
+
+/// Bind the selected direct consuming edge while the typed argument and
+/// the canonical callee signature are both live. This is a precondition
+/// of the existing receipt, not a second authority or a proof of drop.
+const DirectDelivery = struct {
+    const ledger = @import("ownership_ledger.zig");
+    place: u32,
+    formal: ledger.Formal,
+
+    fn select(vb: *const VerifyBodyCtx, raw: ?*const inst.Instruction, resolved: ?*const sig.FunctionSig) !?DirectDelivery {
+        const plans = vb.metadata.exit_plans;
+        if (plans.len == 0) return null;
+        const caller = if (vb.current_sig) |*s| s else return error.MissingTextSender;
+        if (caller.id >= plans.len) return error.WrongTextSender;
+        const plan = &plans[caller.id];
+        const first = if (plan.send) |*edge| edge else return null;
+        if (plan.readOnly() or plan.receivesParameter() or first.relay != null) return null;
+        const target = resolved orelse return error.MissingTextReceiver;
+        // Do not interpret result ownership, forwarding or a fallible call
+        // as a by-value return from a direct receiving leaf.
+        if (target.return_fallible or target.return_nominal != null or
+            (target.return_cap orelse .by_value) != .by_value or !sig.isScalarPrimType(target.return_ty)) return null;
+        if (target.id >= vb.metadata.sigs.items.len or &vb.metadata.sigs.items[target.id] != target or
+            target.params.len != 1 or target.param_ids.len != 1 or
+            target.params[0].cap != .move or target.params[0].ty != .ptr) return error.WrongTextReceiver;
+        const site = raw orelse return error.MissingTextSender;
+        const input = plan.scope.input;
+        if (site.kind != .call or input.len == 0 or &input[0] != &vb.instructions[vb.current_function_start])
+            return error.WrongTextSender;
+
+        var selected: ?DirectDelivery = null;
+        const second = if (plan.following) |*edge| edge else null;
+        for ([2]?@TypeOf(first){ first, second }, 0..) |candidate, ordinal| {
+            const edge = candidate orelse continue;
+            const point = edge.point orelse return error.MissingTextSender;
+            if (point.call >= input.len) return error.WrongTextSender;
+            if (&input[point.call] != site) continue;
+            if (selected != null or edge.caller != caller.id or edge.ordinal != ordinal or
+                edge.relay != null or edge.target.declaration != target.id or
+                edge.target.symbol != target.param_ids[0]) return error.WrongTextSender;
+            selected = .{ .place = point.root, .formal = edge.target };
+        }
+        if (selected == null) return error.MissingTextSender;
+        return selected;
+    }
+
+    fn takeSource(self: DirectDelivery, vb: *const VerifyBodyCtx, actual: u32) !ledger.Ledger.Single {
+        const scope = if (vb.current_scope) |*s| s else return error.MissingTextSender;
+        const decl = if (vb.current_sig) |*s| s else return error.MissingTextSender;
+        if (actual != self.place or actual >= decl.reg_ids.len or scope.slotOf(decl.reg_ids[actual]) != actual)
+            return error.WrongTextSender;
+        return ledger.Ledger.Single.captureAt(&vb.local_owners, .heap, actual) orelse return error.MissingTextSender;
+    }
+};
 
 pub fn armCallWithReadArgument(
     vb: *VerifyBodyCtx,
@@ -81,6 +135,7 @@ pub fn armCallWithReadArgument(
     plain: ?*effects.PlainCall,
     argument_out: ?*?ReadArgument,
     pending_input: ?*@import("text_schedule.zig").PendingReadExits.Attempt,
+    raw_site: ?*const inst.Instruction,
 ) !?VerifyBodyResult {
     _ = classified;
     var parsed = parseInstructionCallForLocalizedVerifier(vb.allocator, &vb.metadata.symbols, if (vb.current_scope) |*scope| scope else null, item) catch {
@@ -166,6 +221,10 @@ pub fn armCallWithReadArgument(
             destination != site.result.at or parsed.args.len != site.target.params.len)
             return error.WrongTextSender;
     }
+    const delivery = if (item.kind == .call) try DirectDelivery.select(vb, raw_site, sig_match) else null;
+    if (delivery != null and (parsed.is_indirect or builtin_spec != null or parsed.args.len != 1 or
+        parsed.args[0].prefix != .move)) return error.WrongTextSender;
+    var delivered = false;
     var read_argument: ?u32 = null;
     for (parsed.args, 0..) |arg, arg_idx| {
         if (isIdentLike(arg.text)) {
@@ -213,6 +272,7 @@ pub fn armCallWithReadArgument(
                                     return trapReport(.forbidden_syntax, item, vb.current_function_text, false, arg.text, null, null, "cannot prove the call receiver", null)
                             else
                                 null;
+                            const opening = if (delivery) |edge| try edge.takeSource(vb, arg_id) else null;
                             if (consumeSourceValue(vb, item, arg.text, arg_id, .argument)) |tr| return tr;
                             // A proved direct return waits for its destination
                             // check; otherwise confirm only the argument here.
@@ -228,6 +288,12 @@ pub fn armCallWithReadArgument(
                                     if (err == error.OutOfMemory) return err;
                                     return trapReport(.forbidden_syntax, item, vb.current_function_text, false, arg.text, null, null, "call ownership transfer lacks matching evidence", null);
                                 };
+                                if (delivery) |edge| {
+                                    const owner = opening orelse return error.MissingTextSender;
+                                    if (delivered or returned.* != null or !owner.handedTo(&vb.local_owners, edge.formal))
+                                        return error.WrongTextSender;
+                                    delivered = true;
+                                }
                                 if (is_test) _ = counted_arguments.fetchAdd(1, .monotonic);
                             }
                         },
@@ -249,6 +315,9 @@ pub fn armCallWithReadArgument(
         }
     }
 
+    // The destination has not yet been written. A result or a later
+    // terminal state cannot substitute for consumption at this site.
+    if (delivery != null and !delivered) return error.MissingTextSender;
     if (visit) |read| {
         if (!read.matchesCall(&parsed, sig_match, read_argument, destination)) return error.WrongTextReceiver;
         // Capture the actual typed slot only after both the argument read
