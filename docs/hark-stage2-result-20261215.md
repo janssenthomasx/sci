@@ -23,8 +23,9 @@
 |---|---|
 | `c37d1ba4` | P1-A：`v.iter().map(f).collect<Vec<T>>()` 由 CodegenError 改为正确降级（`src/codegen.zig` +21，`tests/test_unit_p1a_vec_map_collect.sla` 4 例） |
 | `b059b539` | P1-B：顶层 `const NAME: String` 读取与 `&NAME` 改为经栈上 Vec 头（cap=0）读常量字节（`src/codegen.zig` +52/−1，`tests/test_unit_p1b_const_string.sla` 3 例） |
+| `81bfd37b` | P1-B（本轮新发现）：`String == / !=` 由比较头指针改为 STR_EQ 比较内容（`src/codegen.zig` +38，`tests/test_unit_p1b_string_eq.sla` 4 例） |
 
-`git ls-remote` → `b059b53921020545ab0e64ee5099af2b9dbbc6af refs/heads/stage2-hark-fix-20261215`（2026-12-15 23:3x CST）。
+`git ls-remote` → `81bfd37bf09b03f12cade5168cc7b92778dd634f refs/heads/stage2-hark-fix-20261215`（2026-12-15 23:5x CST）。
 
 注意：简报写的基点是 sci `5af05ba3` / sa_plugin_sla `cfb0882f`；本轮按交接用的是现头 main `ac1f9f29` / master `0679f0f5`。
 
@@ -81,8 +82,14 @@
 
 ### 2.5 语料（本地 Rust sla `5a26bb9` 语料生成的 1992 个 `.sa`；`E/slacorpus/`）
 
-<!-- CORPUS_TABLE -->
-（本节读数在后续提交补齐：语料 strict / main 对照仍在运行，2026-12-15 23:45 CST）
+| 二进制 / 模式 | 接受 | 拒 | 相对对照 | 证据 |
+|---|---|---|---|---|
+| main `ac1f9f29`+daemon 补丁，默认 | 1935 | 57 | — | `E/slacorpus/check-main.tsv` |
+| 候选 `86be567b`，默认 | 1935 | 57 | vs main：差异 0 | `E/slacorpus/check-base.tsv` |
+| 修复 `f48ab381`，默认 | 1935 | 57 | vs `86be567b`：差异 0；vs main：差异 0；**新拒名集 ∅** | `E/slacorpus/check-fix2.tsv` |
+| 修复 `f48ab381`，`--strict-text` | 0 | 1992 | 默认接受的 1935 个全部拒证：constants 1863 / declaration 42 / explicit_terminator 29 / empty 1 | `E/slacorpus/check-fix2strict.tsv`，`E/slacorpus/strict-dist-fix2.txt` |
+
+默认拒的 57 个（三版相同）：UndefinedMacro 42、UnknownRegister 5、ForbiddenSyntax 3、MemoryLeak 2、UseAfterMove 1、StackEscape 1、PhiStateConflict 1、InteriorPtrEscape 1、CapabilityMismatch 1。
 
 ### 2.6 `tools/check_strict_text.py`
 
@@ -101,6 +108,8 @@
 | 探针 `println("{} {}", NAME, len(NAME))` | 输出 ` 0`（`E/logs/spsla-p1b-probe-before.log`） | 输出 `abc 3` |
 | 探针 `name_len(&NAME)` | build：`emit body failed in saasm_main instruction 1 op 7` | 输出 `3` |
 | 旁测 `test_unit_def2_string_param_literal` / `test_unit_def6_string_rebind` | — | 3/3、6/6 |
+| `tests/test_unit_p1b_string_eq.sla` | `b059b539`：rc=1，2/4，失败名集 {equal text in two Strings is equal (panic 7701), empty Strings are equal (panic 7731)}（`E/logs/spsla-streq-before-sa.log`） | rc=0，4/4（`E/logs/spsla-streq-after-sa.log`） |
+| 旁测：12 个含 String `==/!=` 的既有测试文件（`E/logs/spsla-streq-regress-list.txt` 前 12 行） | 失败名集见 `E/logs/spsla-streq-failnames-before.txt`（18 行：decl_dns_query / http_proxy_* / net_service 网络类 panic，branch_merge_balance MemoryLeak，均为既有） | 失败名集与修复前**逐行相同**（`diff` 空，`E/logs/spsla-streq-failnames-after.txt`）；另 28 个文件本轮未跑 |
 
 SAB 后端按简报 §4.6 封存未测（P1-A 曾见 `UnsupportedSabDirectFeature`，`E/logs/spsla-p1a-after-sab.log`）。
 
@@ -123,6 +132,11 @@ SAB 后端按简报 §4.6 封存未测（P1-A 曾见 `UnsupportedSabDirectFeatur
 - 修：`genGlobalStringBufConst` 在读取点/取址点就地造栈上 Vec 头（ptr=常量，len=字面量字节长，cap=0），被局部同名遮蔽时不介入；无类型字符串常量（Str）不改。
 - 前：打印空、len 0、`&NAME` 构建失败。后：`abc 3`、`3`。
 
+### 3.4 sa_plugin_sla `81bfd37b` — String `==/!=`
+- 根因：两个 owned String 的二元 `==`/`!=` 落到通用标量路径，发 `ne a, b`（头指针比较）；Vec 早有内容比较规则（`genVecEqualityExpr`，cxliv），String 没有。
+- 修：`genStringEqualityExpr` 两侧 `STRING_BUF_AS_STR` 后 `STR_EQ`，`!=` 为 `ne eq, 1`，接在两处二元表达式入口的 Vec 规则之前。
+- 前：equal text → 「ne」。后：「eq」；4/4。
+
 ## 4. 家族关闭状态（如实）
 
 按简报 §4「八步」口径，下表「已关」均只指**所列表面**；同族 fuzz、90 minims、现头双后端都未完成，所以没有一个家族满足完整八步关闭。
@@ -136,7 +150,7 @@ SAB 后端按简报 §4.6 封存未测（P1-A 曾见 `UnsupportedSabDirectFeatur
 | P0-E defer/channel/mpsc | **阻塞** | `e1_chan_send_string`、`e2_defer_send_string` 运行 `PANIC: code=60911`（`E/probe-master-1.tsv`），根因未定位 |
 | P1-A Vec map→collect | 本面已关 | `c37d1ba4`；skip/take+adapter、bytes/keys/values、VecDeque 未做 |
 | P1-B const String | 本面已关 | `b059b539`；其余 P1-B 项（数组载荷步长、宏赋值丢失、format 临时缓冲早释）未做 |
-| P1-B 新发现：String `!=` 比较头指针 | 开放（新） | `let a: String = "abc"; let b: String = "abc"; a != b` 降级为 `ne a, b`，打印 `ne`（复现 `E/slaprobe/string_ne_two_locals.sla`，已写入 `b059b539` 提交说明） |
+| P1-B 新发现：String `==/!=` 比较头指针 | 本面已关 | `81bfd37b`；复现 `E/slaprobe/string_ne_two_locals.sla`；`&String` 与 `String` 混比、`str` 与 `String` 混比未覆盖 |
 | P1-C / P1-D / P2-A / P2-B / P2-C / P2-D | 开放 | 本轮未动 |
 | strict-text：两族首次发射凭证、可失败借用 | 开放 | 见诊断 §1.3、§1.4 |
 
@@ -147,5 +161,6 @@ SAB 后端按简报 §4.6 封存未测（P1-A 曾见 `UnsupportedSabDirectFeatur
 3. **主线构建**：上游 main `ac1f9f29` 在 Zig 0.17 不能构建；main 对照二进制是加了本地补丁的（未提交）。
 4. 宿主为 aarch64，dot 文档的 x86-64 读数（如 `--normal-exit` 观测）不能在此复现。
 
-<!-- STRICT_DIST_RESULT -->
-（本节读数在后续提交补齐：语料 strict / main 对照仍在运行，2026-12-15 23:45 CST）
+## 6. strict 拒证分布（摘要）
+
+默认接受的 1935 个语料文件在 `--strict-text` 下准入 0 个；1863 个（96.3%）卡在 `constants` 前置门（`src/verifier/text_schedule.zig:1775`），尚未进入 23 种 Requirement。详见诊断文档 §3.3。

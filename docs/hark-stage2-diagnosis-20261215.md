@@ -17,7 +17,7 @@
 1. **第二阶段慢，主因是架构，其次是验证方法，再次是分母不清；切片本身不是主因。**
    - 架构：strict-text 是一套与默认校验器并行的「证明→许可」系统，只在一个入口（原生文本路）收票；每多一种合法形状就要多一种 Requirement 证明。工作量随「程序形状数」线性增长，没有收敛点。
    - 方法：「证不出就拒」只作用于 opt-in 的 `--strict-text`，**不降低生产默认模式的缺陷数**。dot 三天 179 个提交里 0 个提交标题指向简报 P0/P1 家族；P0-A 双取在 dot 头的默认模式下 check ok 且运行时 double free（rc=134）。
-   - 分母：23 种 `Requirement.Kind` 是证明种类，不是待关缺陷清单；语料上 strict 拒证原因分布见 §3.3。没有「做完 N 种即第二阶段结束」的定义。
+   - 分母：23 种 `Requirement.Kind` 是证明种类，不是待关缺陷清单。语料实测：默认接受的 1935 个文件在 strict 下准入 **0** 个，其中 1863 个（96.3%）卡在 Requirement 之前的 `constants` 前置门（§3.3）。没有「做完 N 种即第二阶段结束」的定义。
 2. **候选可以并入 main，但只作为「默认模式零新拒 + strict 仍实验性」并入**，并须先过 §5 的最小门禁。理由之一：上游 main `ac1f9f29` 在 Zig 0.17 上**构建失败**（`src/cli/daemon.zig:44`），候选（含 dot `5abfa153`）构建通过。
 3. **人员：混合编制最快。** dot 继续 strict-text 但冻结新增 Requirement 种类、先补两族首次发射凭证；召回成员负责 SLA 前端 move 记账（P0-A/B/D，同根、须串行、须设计判断）；CB 机械段做 P1 各面（一面一测、fail-before/pass-after）与语料/反向误拒 harness。
 
@@ -126,7 +126,8 @@ p0a_take_to_sink_twice run_rc=134
 | P0-A/B/D SLA 前端 move 记账 | sa_plugin_sla | 开放 | 简报 §2；本轮未改 |
 | P0-E channel/defer | sa_plugin_sla + runtime | **阻塞** | `e1_chan_send_string` / `e2_defer_send_string` 运行 `PANIC: code=60911`（`E/probe-master-1.tsv`） |
 | P1-A Vec map→collect | sa_plugin_sla | **本分支已关（该面）** | `c37d1ba4`，before rc=1 CodegenError / after 4/4 |
-| P1-B const String 打印空 | sa_plugin_sla | 开放→本轮第 4 步处理 | `c1_const_string` 运行输出 ` 0`，期望 `abc 3`；根因 `src/codegen.zig:6286` 发 `@const NAME = utf8:"abc"`（原始字节），使用点 `EXPAND STRING_BUF_AS_STR tmp_0, NAME` 把原始字节当 Vec 头读 |
+| P1-B const String 打印空 | sa_plugin_sla | **本分支已关（该面）** `b059b539` | 前：`c1_const_string` 输出 ` 0`（期望 `abc 3`）；根因 `src/codegen.zig:6286`（上游 master `0679f0f5` 行号）发 `@const NAME = utf8:"abc"`（原始字节），使用点 `EXPAND STRING_BUF_AS_STR tmp_0, NAME` 把原始字节当 Vec 头读。后：`abc 3` |
+| P1-B 新发现：String `==/!=` 比较头指针 | sa_plugin_sla | **本分支已关（该面）** `81bfd37b` | 前：两局部 `"abc"` 比较打印 `ne`（`ne a, b`）；后 4/4 |
 | strict 可失败借用 / 两族首次发射 | sci strict | 开放（dot 自述） | §1.3、§1.4 |
 
 ---
@@ -148,8 +149,19 @@ p0a_take_to_sink_twice run_rc=134
 - 23 种 Requirement 是证明种类而不是剩余工作；语料上实际卡在哪几种，才是第二阶段分母。
 - 实测（语料 = 本地 Rust sla `5a26bb9` 语料生成的 1992 个 `.sa`，`E/slacorpus/`）：strict 模式拒证原因分布见下表（`E/slacorpus/check-fix2strict.tsv`，读数时间见表头）。
 
-<!-- STRICT_DIST -->
-（本节读数在后续提交补齐：语料 strict / main 对照仍在运行，2026-12-15 23:45 CST）
+读数时间：2026-12-15 23:30–23:50 CST，二进制 `f48ab381` ReleaseFast，`E/corpus_check_full.sh fix2strict <sa> --strict-text` → `E/slacorpus/check-fix2strict.tsv`，汇总 `E/slacorpus/strict-dist-fix2.txt`。分母 = 默认模式接受的 1935 个文件：
+
+| strict 拒证原因（`MissingStrictTextPermit (…)`） | 文件数 | 占比 | 属于 |
+|---|---|---|---|
+| `constants` | 1863 | 96.3% | 准入前置 Gap（`text_schedule.zig:1775` `if (constants.len != 0) return origin.outside(.constants);`），不在 23 种 Requirement 里 |
+| `declaration`（指令 0） | 42 | 2.2% | Gap `.declaration` 或 Requirement `declaration`（两者同名，消息无法区分） |
+| `explicit_terminator`（指令 1） | 29 | 1.5% | 23 种 Requirement 之一 |
+| `empty` | 1 | 0.05% | 前置 Gap |
+| **准入（strict ok）** | **0** | **0%** | — |
+
+默认拒的 57 个文件在 strict 下给出与默认相同的错误（UndefinedMacro 42、UnknownRegister 5 …），strict 未新增也未减少拒绝面。
+
+含义：真实程序几乎全部带 `@const`（sa_std 的 `utf8:` 字符串常量），在进入任何 Requirement 证明之前就被 `constants` 前置门拒掉；23 种 Requirement 在语料上只被触到 1 种（explicit_terminator，29 个文件）。所以第二阶段的实际分母不是「23 种 Kind」，而是「先放行带常量的模块」这一道前置门 + 其后真正会遇到的那几种 Kind；在前置门打开之前，按 Kind 计的进度对真实程序的准入率是 0。
 
 ### 3.4 第四：切片
 - 单个提交粒度小、可审，本身不是瓶颈；问题是切片沿「证明种类」切而不是沿「缺陷家族」切（§3.2）。
@@ -182,7 +194,7 @@ p0a_take_to_sink_twice run_rc=134
 2. 单元四套 Debug 全过：`verifier` / `ownership_ledger` / `text_schedule` / `text_forward`（`E/unit.sh`）。
 3. 默认模式语料：candidate 相对 main 的新拒名集 = ∅（比名字集，不比计数）。
 4. `slot_double_move` 测试：hook 开 0 错；hook 关必须失败（证明测试有效）。
-5. strict 入口表（§1.2）写进发布说明：除 `check/build-obj/build-exe/build-lib(static)` 本机外全部 `UnsupportedStrictTextMode`；发射端未收票（§1.3）。
+5. strict 语料准入率（§3.3：0/1935）与入口表（§1.2）写进发布说明，strict 标为实验性：除 `check/build-obj/build-exe/build-lib(static)` 本机外全部 `UnsupportedStrictTextMode`；发射端未收票（§1.3）。
 6. 分支推送 + `git ls-remote` 核头；不直接动 main。
 
 ## 6. 最快编制
@@ -193,5 +205,12 @@ p0a_take_to_sink_twice run_rc=134
 - CB 机械段：G3 每面一段（一面一回归测试、fail-before/pass-after、默认语料零新拒），以及语料/反向误拒 harness 入仓。
 - 理由：§1.1 的 0/179 说明单人 dot 的产出不落在家族上；G3 是本轮已验证可机械推进的（P1-A 一面 21 行 codegen + 47 行测试）。
 
-<!-- CORPUS_DIFF -->
-（本节读数在后续提交补齐：语料 strict / main 对照仍在运行，2026-12-15 23:45 CST）
+## 7. 默认模式 main vs 候选 语料对照（读数 2026-12-15 23:16–23:40 CST）
+
+| 二进制 | 接受 | 拒 | 证据 |
+|---|---|---|---|
+| main `ac1f9f29`（+ 本地 daemon 补丁） | 1935 | 57 | `E/slacorpus/check-main.tsv` |
+| 候选修复前 `86be567b` | 1935 | 57 | `E/slacorpus/check-base.tsv` |
+| 候选修复后 `f48ab381` | 1935 | 57 | `E/slacorpus/check-fix2.tsv` |
+
+逐文件 join（`rc` 与首条错误文本）：main vs `f48ab381` 差异 0 行（`E/slacorpus/diff-main-vs-fix2.tsv` 为空）；`86be567b` vs `f48ab381` 差异 0 行。拒绝名集三者相同（`comm -3` 输出 0 行），新拒名集 = ∅。
