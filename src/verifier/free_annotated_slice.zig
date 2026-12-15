@@ -934,9 +934,14 @@ fn verifyCore(
                 }
                 // A schedule status describes the ordinary verifier walk,
                 // not observation coverage or a borrowed-call permit.
-                if (planned and request != null and admission == .compatibility) {
-                    read_observation.report(reporter, instructions.len);
-                    scalar_returns.report(read_observation.rows, reporter, instructions, &checked);
+                if (planned and request != null) {
+                    switch (admission) {
+                        .compatibility => {
+                            read_observation.report(reporter, instructions.len);
+                            scalar_returns.report(read_observation.rows, reporter, instructions, &checked);
+                        },
+                        .strict => selection.reportScalarExits(&admission, reporter),
+                    }
                 }
                 reporter.report("after_finalize", owned_body.annotated.len, instructions.len);
             }

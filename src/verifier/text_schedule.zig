@@ -1789,6 +1789,48 @@ pub const Selection = union(enum) {
         return null;
     }
 
+    // Only after finish has resolved the actual scalar dependency. Keep
+    // the callee's ordinary return distinct from the caller's two cuts.
+    // No compatibility observer, candidate or retained worker pointer is
+    // consulted here. Locations are flattened instruction indices.
+    pub fn reportScalarExits(self: *const Selection, admission: *const Admission, reporter: regs.VerifyStageReporter) void {
+        if (self.* != .strict or admission.* != .strict) return;
+        const batch = &self.strict;
+        const permit = &admission.strict;
+        const starts = batch.issuer.function_starts.items;
+        if (!std.meta.eql(batch.input, permit.input) or batch.input.len != permit.annotated.len or
+            starts.len != batch.plans.len or starts.len != permit.signatures.len) return;
+        for (batch.plans, starts, permit.signatures, 0..) |*goal, first, *decl, i| {
+            const proof = goal.scalar_proof orelse continue;
+            const finished = if (proof.finished) |*row| row else continue;
+            if (finished.* != .scalar or goal.scope.issuer != batch.issuer or decl.id != i) continue;
+            const end = &finished.scalar;
+            const limit = if (i + 1 < starts.len) starts[i + 1] else batch.input.len;
+            if (limit > batch.input.len or first >= limit or limit - first < 2 or
+                !std.meta.eql(goal.scope.input, batch.input[first..limit]) or
+                !std.meta.eql(end.input, goal.scope.input) or end.terminal != &batch.input[limit - 1] or
+                end.terminal.kind != .return_ or permit.annotated[limit - 1].base.kind != .return_) continue;
+
+            if (goal.adjacent) |edge| {
+                if (proof.final != .question or proof.final.question.final != .scalar_leaf) continue;
+                const window = end.window orelse continue;
+                if (edge.at != window.at or window.at >= end.input.len - 1) continue;
+                const cut = first + window.at + 1;
+                if (cut >= limit - 1 or end.crossed != &batch.input[cut] or
+                    effects.rule(permit.annotated[cut].base.kind) != .success_or_early_exit) continue;
+                reporter.report("text_value_question_early", cut, batch.input.len);
+                reporter.report("text_value_question_return", limit - 1, batch.input.len);
+            } else if (proof.final == .scalar_leaf and end.window == null and end.input.len == 2 and
+                decl.return_fallible and decl.params.len == 1 and decl.params[0].cap == .by_value and
+                decl.params[0].nominal == null and sig.isScalarPrimType(decl.params[0].ty) and
+                (decl.return_cap orelse .by_value) == .by_value and decl.return_nominal == null and
+                sig.isScalarPrimType(decl.return_ty))
+            {
+                reporter.report("text_value_leaf_return", limit - 1, batch.input.len);
+            }
+        }
+    }
+
     /// Called while the original collector and the sealed body still
     /// coexist. Bind the *transferred* signature slice, not the temporary
     /// pre-transfer ArrayList address, nor a pointer to the collector.
