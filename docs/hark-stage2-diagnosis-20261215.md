@@ -1,0 +1,197 @@
+# sci 第二阶段（strict-text）诊断 — 2026-12-15
+
+- 作者：Hark（代 janssenthomasx 执行），写于 2026-12-15 23:15 CST 起，数值在 2026-12-16 00:00 CST 前后补齐（见各节「读数时间」）。
+- 载体：本仓分支 `stage2-hark-candidate-20261215`（fork `janssenthomasx/sci`）。
+  - `ac1f9f29` = 上游 `layola13/sci` main 头（2026-12-15 读取）。
+  - `d6d895b2` = dot 分支头 `dot-sci-read-trajectory`（最后提交 2026-12-15 19:38:28 CST）。
+  - `86be567b` = 合并提交（2026-12-15 21:30:32 CST），父 `ac1f9f29` + `d6d895b2`。
+  - `f48ab381` = 本轮 SA 层修复（2026-12-15 22:50:51 CST），`src/verifier/slot_double_move.zig`。
+- 宿主：Linux **aarch64**（链接器报 `/usr/lib/gcc/aarch64-linux-gnu/14/.../crt1.o`），2 核 7 GiB，Zig 0.17.0（`/workspace/tools/zig-0.17.0-nosve`），LLVM 14。dot 文档里的读数是 x86-64 宿主，两边读数不可直接合并。
+- 全部原始证据：`/workspace/work/stage2-evidence/`（下文简称 `E/`）。
+- 漏洞与性能分开写（§2 漏洞/正确性，§3 性能/进度），每条给 file:line + 摘录 + 复现。
+
+---
+
+## 0. 结论先行
+
+1. **第二阶段慢，主因是架构，其次是验证方法，再次是分母不清；切片本身不是主因。**
+   - 架构：strict-text 是一套与默认校验器并行的「证明→许可」系统，只在一个入口（原生文本路）收票；每多一种合法形状就要多一种 Requirement 证明。工作量随「程序形状数」线性增长，没有收敛点。
+   - 方法：「证不出就拒」只作用于 opt-in 的 `--strict-text`，**不降低生产默认模式的缺陷数**。dot 三天 179 个提交里 0 个提交标题指向简报 P0/P1 家族；P0-A 双取在 dot 头的默认模式下 check ok 且运行时 double free（rc=134）。
+   - 分母：23 种 `Requirement.Kind` 是证明种类，不是待关缺陷清单；语料上 strict 拒证原因分布见 §3.3。没有「做完 N 种即第二阶段结束」的定义。
+2. **候选可以并入 main，但只作为「默认模式零新拒 + strict 仍实验性」并入**，并须先过 §5 的最小门禁。理由之一：上游 main `ac1f9f29` 在 Zig 0.17 上**构建失败**（`src/cli/daemon.zig:44`），候选（含 dot `5abfa153`）构建通过。
+3. **人员：混合编制最快。** dot 继续 strict-text 但冻结新增 Requirement 种类、先补两族首次发射凭证；召回成员负责 SLA 前端 move 记账（P0-A/B/D，同根、须串行、须设计判断）；CB 机械段做 P1 各面（一面一测、fail-before/pass-after）与语料/反向误拒 harness。
+
+---
+
+## 1. 证据清单（命令、rc、摘录）
+
+### 1.1 合并与构建
+
+| 项 | 命令 | rc | 摘录 / 证据文件 |
+|---|---|---|---|
+| main `ac1f9f29` 构建 | `zig build -Doptimize=ReleaseFast` | 1 | `std/Io/net.zig:1286:23: error: type 'Io.net.Stream.ReadResult' cannot be destructured` … `daemonCommandUnix: src/cli/daemon.zig:301`（`E/logs/build-main.log`） |
+| main + 本地补丁（取 dot `5abfa153` 的 daemon.zig） | 同上 | 0 | `secs=1117 local-patch=daemon.zig-from-5abfa153`（`E/logs/build-main2.log`）—— 仅用于对照，未提交 |
+| dot `d6d895b2` | 同上 | 0 | `secs=989`（`E/logs/build-dot.log`） |
+| 合并 `86be567b` | 同上 | 0 | `secs=913`（`E/logs/build-cand.log`） |
+| 修复 `f48ab381` | 同上（清 `.zig-cache zig-out .sa_cache`） | 0 | `secs=982 dirty=0 slot_sha=79bb793a757a238d`（`E/logs/build-fix2.log`） |
+
+`src/cli/daemon.zig:44`（候选，已修）：
+```zig
+const result = stream.readWithControl(sio.io(), &bufs, &.{}) catch return;
+const n = result.data_len;
+```
+main 同处：`const n = stream.read(sio.io(), &bufs) catch return;` —— Zig 0.17 的 `read` 返回命名 `ReadResult`，不能再当整数用。
+
+dot 分支规模（`git log 5af05ba3..d6d895b2`，merge-base `5af05ba3`）：
+- 179 提交，作者全部 `Hwa Boehm`；按日 2026-12-13：35、12-14：108、12-15：36。
+- 标题前缀：`verifier:` 113、`docs:` 9、`text:` 7、`cli:` 7、`test(verifier):` 6 …
+- `git log --format=%s 5af05ba3..d6d895b2 | grep -ciE "P0|P1|minim|double.?free|use.?after|shallow|macro"` → **0**。
+- `git diff --shortstat 5af05ba3 d6d895b2 -- src/verifier src/verifier.zig` → `14 files changed, 18945 insertions(+), 405 deletions(-)`（净 +18540；交接里写的「+18749」本轮未能复现，以此实测为准）。全仓 `47 files, +21412/−620`。
+- 新文件行数：`text_effects.zig` 10550、`text_schedule.zig` 3359、`ownership_ledger.zig` 1383、`text_forward.zig` 542。
+
+### 1.2 strict 准入点与入口清单
+
+准入（收票）只有两处，都在原生文本路：
+- `src/cli/compile_core.zig:55-58`
+  ```zig
+  fn borrow(self: *const NativeModule, options: *const CompileOptions) !*const CompileOk {
+      try self.admission.requireFor(self.product.flat.instructions, &self.product.verified, options.strict_text);
+  ```
+- `src/cli/compile_core.zig:416-418`（`consumer == .text_native and options.strict_text != null` 时 `requireFor`）。
+- 其它 consumer：`src/cli/compile_core.zig:192` `if (consumer != .text_native and options.strict_text != null) return error.UnsupportedStrictTextMode;`；`src/cli.zig:45-49` 只放行 `check / build_obj / build_exe / build_lib`；`src/cli/types.zig:138` 非 static 库拒。
+
+入口实测（`E/entrypoint-probe.txt`，二进制 = 候选 ReleaseFast）：
+
+| 命令 + `--strict-text` | rc | 结果 |
+|---|---|---|
+| `sa check lin.sa` | 0 | `check ok … strict_text=true` |
+| `sa build-obj lin.sa` | 0 | — |
+| `sa build-lib --kind shared` | 1 | `UnsupportedStrictTextMode` |
+| `sa build-obj --target x86_64-linux-gnu` | 1 | `UnsupportedStrictTextMode` |
+| `sa test` / `run` / `build-js` / `build-c` / `build-wasm` / `build-asm` / `daemon` | 1 | `UnsupportedStrictTextMode` |
+| `build-exe perm.sa`（CGU 1 / 2 分片） | 0 | 产物 `x.sa.bc` / `x_cgu_0.o x_cgu_1.o` |
+| `build-exe compat.sa`（CGU 1 / 2） | 1 | `MissingStrictTextPermit … (result_binding, flattened instruction index 4)` |
+
+### 1.3 首次发射未验凭证（两族）
+
+`src/emit_llvm_llvmc/emit_llvmc_internal.zig:44`
+```zig
+pub fn emitLlvmcInternal(allocator: std.mem.Allocator, verified: anytype, def_dict: ?*const flattener.DefDict, ...
+```
+`src/emit_llvm_llvmc/emit_llvmc_internal.zig:354`
+```zig
+pub fn emitLlvmcToArtifacts(allocator: std.mem.Allocator, verified: anytype, def_dict: ...
+```
+`verified: anytype` 意味着发射端在类型上不要求「本轮许可」；dot 自己的结果文档 `docs/strict-text-stage2-result.zh-CN.md:428` 也写「两族实际首次发射必须各自验证本轮凭证，此节未接」。即 strict 的「拒」只在 `NativeModule.borrow` 一处兑现，发射函数本身不检查。
+
+### 1.4 可失败借用未签发
+
+- `src/verifier/text_effects.zig:3916-3919`：`fallibleDomain` 注释「This selects a domain; no proof comes from parsing.」
+- `src/verifier/text_schedule.zig:1178-1181`：`CheckReadBody` 注释「Nothing here can discharge a path or issue a permit. An unsupported operation is a position with unknown effect.」
+- 复现 `E/repro/p0a_fallible_borrow.sa`：默认 `check ok`；strict `MissingStrictTextPermit … (fallible_contract, flattened instruction index 0)`（`E/repro-matrix-v2.tsv`）。
+
+### 1.5 「证不出就拒」≠ 生产少缺陷
+
+`E/repro/ctl_ok.sa`（平凡合法程序）：
+```
+@main() -> i32:
+    v = alloc 8
+    store v+0, 7 as u64
+    x = load v+0 as u64
+    !v
+    return 0
+```
+默认 `check ok`，build+run rc=0；strict `MissingStrictTextPermit … (local_producer, flattened instruction index 2)`。
+
+dot 头 / 合并头（修复前）默认模式，`E/repro-run-3.txt`、`E/repro-cand-1.txt`：
+```
+p0a_raw_to_sink_twice check: check ok: instructions=14 ...
+free(): double free detected in tcache 2
+p0a_raw_to_sink_twice run_rc=134
+p0a_take_to_sink_twice check: check ok ...
+free(): double free detected in tcache 2
+p0a_take_to_sink_twice run_rc=134
+```
+同一输入 strict 下被拒，但原因是 `local_producer` / `direct_call` 未证（与 ctl_ok 同一原因），**不是**因为识别出双释。即 strict 拒掉的是「没证过的一切」，合法与非法同拒；默认生产路照旧放过 double free。这条是本诊断最关键的一点。
+
+---
+
+## 2. 漏洞 / 正确性（与性能分开）
+
+| 家族 | 层 | 本轮状态 | 证据 |
+|---|---|---|---|
+| P0-A/B SA 兜底：同一容器槽两次交给 owning 形参 | sci verifier | **本分支已关（SA 层，sink 路径）** | `f48ab381`；9 个拒例 hook 开 0 错、hook 关 18 错（9 例×jobs 1/2）；见结果文档 |
+| P0-A SA 兜底：同槽两次 raw load 后各自 `!` | sci verifier | 判为非缺陷（v2 收窄） | build+run rc=0、无 glibc double free（`E/repro-matrix-v2.tsv`：`p0a_container_double_take`、`p0a_take_twice`、`p0a_raw_free_then_owner`）|
+| P0-C 浅克隆后双深释（SA 层） | sci verifier | **开放** | `p0c_shallow_clone.sa` 默认 check ok、run rc=0（未触发 glibc 检测 ≠ 安全）；单元例「shallow memcpy then both slots sunk」已拒，「memcpy 后 transfer 进新容器再双 `!`」未覆盖 |
+| P0-A/B/D SLA 前端 move 记账 | sa_plugin_sla | 开放 | 简报 §2；本轮未改 |
+| P0-E channel/defer | sa_plugin_sla + runtime | **阻塞** | `e1_chan_send_string` / `e2_defer_send_string` 运行 `PANIC: code=60911`（`E/probe-master-1.tsv`） |
+| P1-A Vec map→collect | sa_plugin_sla | **本分支已关（该面）** | `c37d1ba4`，before rc=1 CodegenError / after 4/4 |
+| P1-B const String 打印空 | sa_plugin_sla | 开放→本轮第 4 步处理 | `c1_const_string` 运行输出 ` 0`，期望 `abc 3`；根因 `src/codegen.zig:6286` 发 `@const NAME = utf8:"abc"`（原始字节），使用点 `EXPAND STRING_BUF_AS_STR tmp_0, NAME` 把原始字节当 Vec 头读 |
+| strict 可失败借用 / 两族首次发射 | sci strict | 开放（dot 自述） | §1.3、§1.4 |
+
+---
+
+## 3. 为什么第二阶段慢（排序 + 证据）
+
+### 3.1 第一：架构
+- 两套校验器并存：默认校验器（生产）+ strict（opt-in）。strict 的单位是「Requirement 种类」，`src/verifier/text_effects.zig:1328-1353` 共 23 种：
+  `declaration, fallible_contract, explicit_terminator, trailing_block, formal_effect, direct_call, calculation_contract, calculation_operands, result_binding, scalar_contract, local_producer, field_pair, fresh_binding, disjoint_move, loop_invariant, branch_contract, split_owner, split_loan, successors, explicit_block, separate_exit, predecessor, joint_exit`。
+- 每种合法程序形状都需要一条专门证明（例：`tools/check_strict_text.py` 的 `flat_fee(value) -> 7` 被注释为「not an invalid program」，但仍在证明范围外）；所以产出 = 提交数线性增长（3 天 179 提交、验证器 +18945 行），而覆盖面增长取决于形状数，没有封顶。
+- 收票只在一处（§1.2），发射端不收票（§1.3），其它 9 个入口直接 `UnsupportedStrictTextMode`。所以即便某天证明全了，「生产路必须带票」这件事也还没开始。
+
+### 3.2 第二：验证方法
+- 进度用「`check_strict_text.py --stage2` 跑了多少组」衡量（dot 文档 `:320`「LLVM 开 100 组 / 关 28 组」，`:402`「140 组 / 38 组」），这是 harness 规模，不是缺陷关闭数。
+- 简报验收要求「家族关闭八步」（最小复现→根因→修复→fail-before/pass-after→同族 fuzz→反向误拒→现头复验→提交号），dot 的提交没有一条对应家族（§1.1 的 0/179）。
+- 「证不出就拒」在默认模式不生效（§1.5），因此方法本身不会让生产 double free 消失。
+
+### 3.3 第三：分母不清
+- 23 种 Requirement 是证明种类而不是剩余工作；语料上实际卡在哪几种，才是第二阶段分母。
+- 实测（语料 = 本地 Rust sla `5a26bb9` 语料生成的 1992 个 `.sa`，`E/slacorpus/`）：strict 模式拒证原因分布见下表（`E/slacorpus/check-fix2strict.tsv`，读数时间见表头）。
+
+<!-- STRICT_DIST -->
+（本节读数在后续提交补齐：语料 strict / main 对照仍在运行，2026-12-15 23:45 CST）
+
+### 3.4 第四：切片
+- 单个提交粒度小、可审，本身不是瓶颈；问题是切片沿「证明种类」切而不是沿「缺陷家族」切（§3.2）。
+
+### 3.5 性能（与漏洞分开）
+- 构建：ReleaseFast 全量 913–1117 s（2 核 aarch64），单元四套 Debug 合计约 60 s。
+- 语料 `sa check` 1992 文件：基线一遍约 29 min（2026-12-15 22:00–22:29 CST，单进程串行，`timeout 60`/文件）。
+- P2-A（九阶 adapter 链 300–600 s）在 sa_plugin_sla 前端，本轮未测，不在本仓。
+
+---
+
+## 4. 家族分组、可并行性与顺序
+
+| 组 | 家族 | 仓 / 层 | 依赖 | 能否并行 |
+|---|---|---|---|---|
+| G1 SA 兜底 | P0-A/B/C 的 SA 层（不变量 5） | sci `src/verifier/` | 无 | 先行；与 G3/G5 并行 |
+| G2 前端 move 记账 | P0-A 提取链、P0-B 宏、P0-D 闭包、P2-B 误拒 | sa_plugin_sla 类型检查/codegen | 同根（caller→宏参→展开→回写），G1 作兜底 | **组内串行**，一人负责 |
+| G3 lowering/codegen 面 | P1-A 迭代器、P1-B const String、P1-C codegen、P1-D 借用元素双释（`isFormatStringType` 剥借用） | sa_plugin_sla `src/codegen.zig` | 彼此独立（一面一处） | **可并行**，机械 |
+| G4 运行时/通道 | P0-E defer/channel/mpsc | sa_plugin_sla + sci runtime | 先解 `PANIC 60911` | 阻塞中 |
+| G5 性能 | P2-A 编译时间 | sa_plugin_sla | 需 profile | 独立 |
+| S strict-text | 两族首次发射凭证、可失败借用 | sci | 与漏洞家族无依赖 | 独立轨道 |
+
+顺序：G1 → G2 → G4；G3、G5、S 并行。
+工程约束：sa_plugin_sla 的构建写 `SCI_ROOT/artifacts/sa_std`，与 sci 构建共享产物目录，同一机器上两仓构建必须串行（本轮已如此执行）。
+
+## 5. 候选能否并入 main + 最小门禁
+
+可以并入，条件是 strict 维持 opt-in/实验性，并且过以下门禁（全部可在本仓复现）：
+1. Zig 0.17 `zig build -Doptimize=ReleaseFast` rc=0（main 当前 rc=1）。
+2. 单元四套 Debug 全过：`verifier` / `ownership_ledger` / `text_schedule` / `text_forward`（`E/unit.sh`）。
+3. 默认模式语料：candidate 相对 main 的新拒名集 = ∅（比名字集，不比计数）。
+4. `slot_double_move` 测试：hook 开 0 错；hook 关必须失败（证明测试有效）。
+5. strict 入口表（§1.2）写进发布说明：除 `check/build-obj/build-exe/build-lib(static)` 本机外全部 `UnsupportedStrictTextMode`；发射端未收票（§1.3）。
+6. 分支推送 + `git ls-remote` 核头；不直接动 main。
+
+## 6. 最快编制
+
+**混合**：
+- dot：继续 S 轨，但冻结新增 Requirement 种类，先做 §1.3 两族首次发射收票（把 `verified: anytype` 换成带本轮许可的具体类型）和 §1.4 可失败借用签发；把进度口径从「组数」换成「入口×种类」覆盖表。
+- 召回成员：G2（需要设计判断、同根、必须一个人串起来）。
+- CB 机械段：G3 每面一段（一面一回归测试、fail-before/pass-after、默认语料零新拒），以及语料/反向误拒 harness 入仓。
+- 理由：§1.1 的 0/179 说明单人 dot 的产出不落在家族上；G3 是本轮已验证可机械推进的（P1-A 一面 21 行 codegen + 47 行测试）。
+
+<!-- CORPUS_DIFF -->
+（本节读数在后续提交补齐：语料 strict / main 对照仍在运行，2026-12-15 23:45 CST）

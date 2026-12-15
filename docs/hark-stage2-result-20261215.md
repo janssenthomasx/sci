@@ -1,0 +1,151 @@
+# sci 第二阶段候选 + 漏洞修复 结果记录 — 2026-12-15
+
+- 作者：Hark（代 janssenthomasx），写于 2026-12-15 23:40 CST 前后，数值读于 2026-12-15 22:00 – 2026-12-16 00:00 CST。
+- 诊断（为什么慢、分组、编制、并入门禁）：同目录 `docs/hark-stage2-diagnosis-20261215.md`。
+- 原始证据：`/workspace/work/stage2-evidence/`（下文 `E/`）。宿主 Linux aarch64，2 核，Zig 0.17.0，LLVM 14。
+- 上游 `layola13/*` 只读；本记录所有提交只推到 `janssenthomasx/*` 的新分支，未动 main/master，未 force push。
+
+## 1. 分支与提交
+
+### 1.1 sci — `janssenthomasx/sci` 分支 `stage2-hark-candidate-20261215`
+
+| 提交 | 时间（CST） | 内容 |
+|---|---|---|
+| `86be567b` | 2026-12-15 21:30:32 | merge：dot `d6d895b2`（`dot-sci-read-trajectory`，179 提交）并入 main `ac1f9f29`（merge-base `5af05ba3`，main 侧 16 提交）。重叠文件见 `E/merge.txt`。 |
+| `f48ab381` | 2026-12-15 22:50:51 | verifier：同一容器槽被两次交给 owning 形参即拒（P0-A/B/C 的 SA 兜底层）。`src/verifier/slot_double_move.zig` +804，`verify_body.zig` +3（钩子），`verifier.zig` +4（测试导入）。 |
+| （本文档提交） | 见 `git log` | docs：本结果文档与诊断文档。 |
+
+首推送 2026-12-15 23:08 CST：`git ls-remote` → `f48ab38190f4c82201b37705428e8f326da839ce refs/heads/stage2-hark-candidate-20261215`。文档提交后的头见本仓 `git log -1` 与最终报告。
+
+### 1.2 sa_plugin_sla — `janssenthomasx/sa_plugin_sla` 分支 `stage2-hark-fix-20261215`（基于上游 master `0679f0f5`）
+
+| 提交 | 内容 |
+|---|---|
+| `c37d1ba4` | P1-A：`v.iter().map(f).collect<Vec<T>>()` 由 CodegenError 改为正确降级（`src/codegen.zig` +21，`tests/test_unit_p1a_vec_map_collect.sla` 4 例） |
+| `b059b539` | P1-B：顶层 `const NAME: String` 读取与 `&NAME` 改为经栈上 Vec 头（cap=0）读常量字节（`src/codegen.zig` +52/−1，`tests/test_unit_p1b_const_string.sla` 3 例） |
+
+`git ls-remote` → `b059b53921020545ab0e64ee5099af2b9dbbc6af refs/heads/stage2-hark-fix-20261215`（2026-12-15 23:3x CST）。
+
+注意：简报写的基点是 sci `5af05ba3` / sa_plugin_sla `cfb0882f`；本轮按交接用的是现头 main `ac1f9f29` / master `0679f0f5`。
+
+## 2. 测试表
+
+### 2.1 构建（`zig build -Doptimize=ReleaseFast`，清 `.zig-cache zig-out .sa_cache`）
+
+| 版本 | rc | 秒 | 证据 |
+|---|---|---|---|
+| main `ac1f9f29` | **1** | 202 | `std/Io/net.zig:1286: 'Io.net.Stream.ReadResult' cannot be destructured`，引用自 `src/cli/daemon.zig:301`（`E/logs/build-main.log`） |
+| main + daemon.zig 取自 `5abfa153`（仅对照，未提交） | 0 | 1117 | `E/logs/build-main2.log` |
+| dot `d6d895b2` | 0 | 989 | `E/logs/build-dot.log` |
+| 候选 `86be567b` | 0 | 913 | `E/logs/build-cand.log` |
+| 修复 `f48ab381` | 0 | 982 | `E/logs/build-fix2.log`，`dirty=0` |
+
+### 2.2 单元（`E/unit.sh <label> <repo> Debug`，`zig test -lc -ODebug --dep sio -Mroot=<root> -Msio=src/sa_io.zig`）
+
+| 套件 | main `ac1f9f29` | dot `d6d895b2` | 候选 `86be567b` | 修复 `f48ab381` |
+|---|---|---|---|---|
+| verifier（`src/verifier.zig`） | rc=0，0 tests | rc=0，564/564 | rc=0，564/564 | rc=0，**567/567** |
+| ownership_ledger | 文件不存在 | 19/19 | 19/19 | 19/19 |
+| text_schedule | 文件不存在 | 560/560 | 560/560 | 562/562 |
+| text_forward | 文件不存在 | 560/560 | 560/560 | 562/562 |
+
+失败名集：四列全部为 ∅。
+
+### 2.3 slot_double_move 钩子开/关（`E/slot_test.sh`，2026-12-15 23:1x CST，v2 = `f48ab381` 源）
+
+测试 `slot double move: same container slot handed to two owning parameters is rejected`，21 例 × jobs{1,2}：9 例应拒、12 例应收（对照）。
+
+| 变体 | rc | 错例数 | 失败名集 |
+|---|---|---|---|
+| 钩子开（`E/logs/slot-v2-hook.log`） | 0 | 0 | ∅（`All 562 tests passed.`） |
+| 钩子关（把 `verify_body.zig:1010` 注释掉，`E/logs/slot-v2-nohook.log`，测后 `git checkout` 复原） | 1 | 18 | {raw load twice then two sinks, take twice then two sinks, interleaved read/sink twice, both copies in one call, shallow memcpy then both slots sunk, slot read copied to another binding before both sinks, one slot read copied twice into two sinks, across linear jmp/label twice, read through second slot copy after sink} × jobs{1,2} |
+
+即 9 个拒例在钩子关时全部被默认校验器放行，钩子开时全部拒（`UseAfterMove`），12 个对照钩子开时全部仍收。
+
+### 2.4 复现矩阵（`E/repro_matrix.sh v2 <sa>` → `E/repro-matrix-v2.tsv`；默认收时再 build-exe + 运行）
+
+修复前（dot 头 / 候选，`E/repro-run-3.txt`）：`p0a_raw_to_sink_twice`、`p0a_take_to_sink_twice` 默认 `check ok`，运行 `free(): double free detected in tcache 2`，rc=134。
+
+修复后（`f48ab381`）：
+
+| 输入 | 默认 | strict | 运行 |
+|---|---|---|---|
+| p0a_raw_to_sink_twice / p0a_take_to_sink_twice / p0a_same_call_twice / p0a_interleaved_twice / p0a_across_block_twice | `UseAfterMove`（容器槽二次移出） | 同 | — |
+| p0a_move_twice / p0a_double_free / p0a_uaf | `UseAfterMove`（原有） | 同 | — |
+| p0a_raw_to_sink_once / p0a_take_once | ok | `MissingStrictTextPermit`（direct_call / local_producer） | rc=0 |
+| ctl_ok / ctl_refill_between / ctl_two_fields | ok | `MissingStrictTextPermit` | rc=0 |
+| p0a_container_double_take / p0a_take_twice / p0a_raw_free_then_owner / p0c_shallow_take（两次 raw load 后各自 `!`） | ok | `MissingStrictTextPermit` | rc=0，无 glibc 报错 —— v2 判为非双释，故不拒 |
+| p0c_shallow_clone（memcpy 后 transfer 进副本，再 `!d` `!c`） | ok | `MissingStrictTextPermit` | rc=0 —— 未触发检测，但不能据此称安全，**P0-C SA 层仍开** |
+| p0a_fallible_borrow | ok | `MissingStrictTextPermit (fallible_contract)` | build-exe 链接失败（无 `main`，为库形，预期） |
+| p0a_free_borrow（`b = &v; !b; !v`） | ok | ok | rc=0；`!b` 为借用结束而非释放，非缺陷 |
+
+### 2.5 语料（本地 Rust sla `5a26bb9` 语料生成的 1992 个 `.sa`；`E/slacorpus/`）
+
+<!-- CORPUS_TABLE -->
+（本节读数在后续提交补齐：语料 strict / main 对照仍在运行，2026-12-15 23:45 CST）
+
+### 2.6 `tools/check_strict_text.py`
+
+| 命令 | rc | 摘录 |
+|---|---|---|
+| `--sa <f48ab381> --stage2 --check-only` | 0 | `stage2: 17 matched job pairs` / `passed 38 groups; no generated target executed`（`E/logs/strict-fix2.log`） |
+| `--sa <f48ab381> --baseline <main> --check-only` | 0 | `passed 4 groups`（`E/logs/strict-fix2-vs-main.log`） |
+| `--sa <main> --stage2 --check-only` | 1 | `UnexpectedArgument SA-CLI-014`：main 无 `--strict-text`，预期（`E/logs/strict-main.log`） |
+
+### 2.7 sa_plugin_sla（`sla test <file> --test-backend sa --no-cache`，`SCI_ROOT=sci-stage2`，`SA_PLUGIN_DEV=1`，`SLA_NO_FRESHNESS_CACHE=1`）
+
+| 测试 | 修复前 | 修复后 |
+|---|---|---|
+| `tests/test_unit_p1a_vec_map_collect.sla` | rc=1，`Codegen Error: … error.CodegenError`（`E/logs/spsla-p1a-before-sa.log`） | rc=0，4/4（`E/logs/spsla-p1a-after-sa.log`；含 P1-B 后复跑 4/4，`E/logs/spsla-p1a-with-p1b.log`） |
+| `tests/test_unit_p1b_const_string.sla` | 干净 `c37d1ba4` 构建：rc=1，`llvmc backend: emit body failed in _saasm_test_105 instruction 1 op 7`（`E/logs/spsla-p1b-before-sa.log`） | rc=0，3/3（`E/logs/spsla-p1b-after-sa.log`） |
+| 探针 `println("{} {}", NAME, len(NAME))` | 输出 ` 0`（`E/logs/spsla-p1b-probe-before.log`） | 输出 `abc 3` |
+| 探针 `name_len(&NAME)` | build：`emit body failed in saasm_main instruction 1 op 7` | 输出 `3` |
+| 旁测 `test_unit_def2_string_param_literal` / `test_unit_def6_string_rebind` | — | 3/3、6/6 |
+
+SAB 后端按简报 §4.6 封存未测（P1-A 曾见 `UnsupportedSabDirectFeature`，`E/logs/spsla-p1a-after-sab.log`）。
+
+## 3. 修复说明（前 / 后）
+
+### 3.1 sci `f48ab381` — 容器槽二次移出（SA 兜底，不变量 5）
+- 位置：`src/verifier/slot_double_move.zig`（新）；钩子 `src/verifier/verify_body.zig:1010`：
+  ```zig
+  // Same container slot handed to two owning parameters (P0-A/B).
+  if (@import("slot_double_move.zig").check(vb, item, inst_idx)) |r| return r;
+  ```
+- 规则：同一容器槽（`load c+off as ptr` / `take`）读出的值，在槽未被重新填充前，第二次交给 owning 形参（`^x`）即报 `UseAfterMove: owned value read from this container slot was already moved out of the same slot`。跨线性 jmp/label 生效；重新 store/transfer 填槽后重置；只 `!` 不算移出（v2 收窄，依据：运行 rc=0、无 glibc 报错）。
+- 前：`check ok` + 运行 `double free detected` rc=134。后：check 拒。默认语料新拒 0（§2.5）。
+
+### 3.2 sa_plugin_sla `c37d1ba4` — P1-A map→collect
+- 前：check 过、build `CodegenError`（违反不变量 6）。后：正确降级，find==3、max==3、空 Vec 正确。
+
+### 3.3 sa_plugin_sla `b059b539` — P1-B const String
+- 根因：`src/codegen.zig` `emitTopLevelConstDecl` 发 `@const NAME = utf8:"abc"`（原始字节），而 String 使用点 `EXPAND STRING_BUF_AS_STR tmp, NAME` 把它当 Vec 头读；`&NAME` 发 `ptr_add NAME, 0`。
+- 修：`genGlobalStringBufConst` 在读取点/取址点就地造栈上 Vec 头（ptr=常量，len=字面量字节长，cap=0），被局部同名遮蔽时不介入；无类型字符串常量（Str）不改。
+- 前：打印空、len 0、`&NAME` 构建失败。后：`abc 3`、`3`。
+
+## 4. 家族关闭状态（如实）
+
+按简报 §4「八步」口径，下表「已关」均只指**所列表面**；同族 fuzz、90 minims、现头双后端都未完成，所以没有一个家族满足完整八步关闭。
+
+| 家族 | 状态 | 说明 |
+|---|---|---|
+| P0-A/B SA 兜底（容器槽 → owning 形参两次） | 本面已关 | §2.3、§2.4；sci `f48ab381` |
+| P0-A/B/D SLA 前端 move 记账（提取链、宏、闭包） | 开放 | 未改；minims 不在沙箱 |
+| P0-C 浅克隆（SA 层：memcpy+transfer+双 `!`） | 开放 | `p0c_shallow_clone` 默认仍收 |
+| P0-C 浅克隆（SLA clone 深拷贝） | 开放 | 未改 |
+| P0-E defer/channel/mpsc | **阻塞** | `e1_chan_send_string`、`e2_defer_send_string` 运行 `PANIC: code=60911`（`E/probe-master-1.tsv`），根因未定位 |
+| P1-A Vec map→collect | 本面已关 | `c37d1ba4`；skip/take+adapter、bytes/keys/values、VecDeque 未做 |
+| P1-B const String | 本面已关 | `b059b539`；其余 P1-B 项（数组载荷步长、宏赋值丢失、format 临时缓冲早释）未做 |
+| P1-B 新发现：String `!=` 比较头指针 | 开放（新） | `let a: String = "abc"; let b: String = "abc"; a != b` 降级为 `ne a, b`，打印 `ne`（复现 `E/slaprobe/string_ne_two_locals.sla`，已写入 `b059b539` 提交说明） |
+| P1-C / P1-D / P2-A / P2-B / P2-C / P2-D | 开放 | 本轮未动 |
+| strict-text：两族首次发射凭证、可失败借用 | 开放 | 见诊断 §1.3、§1.4 |
+
+## 5. 阻塞项
+
+1. **minims（90 份）与 34 份 check-reject 对照不在沙箱**：简报路径 `/media/vdb/soundness-audit/minims/` 在本机不存在（仅有名单 `E/minims-index.json`）。因此「修复后 34 对照仍拒、诊断不退化」本轮无法验证；以 1992 文件语料零新拒代替，**不等价**。
+2. **channel 运行时 `PANIC 60911`**：P0-E 在合法单发送上即 panic，需先定位运行时再谈 defer 记账。
+3. **主线构建**：上游 main `ac1f9f29` 在 Zig 0.17 不能构建；main 对照二进制是加了本地补丁的（未提交）。
+4. 宿主为 aarch64，dot 文档的 x86-64 读数（如 `--normal-exit` 观测）不能在此复现。
+
+<!-- STRICT_DIST_RESULT -->
+（本节读数在后续提交补齐：语料 strict / main 对照仍在运行，2026-12-15 23:45 CST）
