@@ -1123,7 +1123,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         if (original_view) |pending| try pending.committed(
             vb, step, event.*, &item, if (operand == .binding) operand.binding.id else null, delta.changes,
         );
-        if (borrowed_argument) |arg| try arg.committed(vb, inst_idx, step, event.*);
+        if (borrowed_argument) |arg| try arg.committed(vb, inst_idx, step, event.*, &item, delta.changes);
     }
     if (checked_body) |cursor| cursor.committed(vb, &item, plan, pending_input, delta.changes);
     if (pending_input != .none) walk.readCall(vb, inst_idx, pending_input, delta.changes);

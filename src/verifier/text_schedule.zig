@@ -472,6 +472,17 @@ pub const ReadTrail = struct {
     const ledger = @import("ownership_ledger.zig");
     const Generation = @TypeOf(@as(ledger.Ref, undefined).generation);
 
+    // A selected direct read borrows one owner and produces one fresh
+    // scalar. Seeing the expected result among unrelated edits is not
+    // sufficient evidence at either the worker or the final join.
+    fn requireCallWrite(item: *const isa.Instruction, owner: u32, result: u32, edits: []const regs.RegStateChange) !void {
+        if (item.kind != .call or item.operands[0] != .reg or item.operands[0].reg != result or owner == result)
+            return error.WrongTextReadArgument;
+        if (edits.len == 0) return error.MissingTextReadArgument;
+        if (edits.len != 1 or edits[0].reg != result or edits[0].before != 0 or edits[0].after != regs.maskOf(.active))
+            return error.WrongTextReadArgument;
+    }
+
     /// Pending only within this typed arm. Its Session pointer must not be
     /// retained by the declaration or compared with a callee Session.
     pub const Argument = struct {
@@ -495,7 +506,15 @@ pub const ReadTrail = struct {
             };
         }
 
-        pub fn committed(self: Argument, vb: *const Context, index: usize, action: effects.LocalPlan, event: Event) !void {
+        pub fn committed(
+            self: Argument,
+            vb: *const Context,
+            index: usize,
+            action: effects.LocalPlan,
+            event: Event,
+            item: *const isa.Instruction,
+            edits: []const regs.RegStateChange,
+        ) !void {
             if (event != .step or action != .inspect or action.inspect.field == null) return error.WrongTextReadArgument;
             const decl = if (vb.current_sig) |*d| d else return error.MissingTextReadArgument;
             const row = find(vb.metadata.read_trails, decl.id) orelse return error.MissingTextReadArgument;
@@ -505,7 +524,19 @@ pub const ReadTrail = struct {
             const live = ledger.Ledger.Single.captureAt(&vb.local_owners, .heap, at) orelse return error.MissingTextReadArgument;
             if (!live.ref.same(self.owner.ref) or live.root != self.owner.root or try vb.local_owners.directCount(live.ref) != 0)
                 return error.WrongTextReadArgument;
-            if (at >= decl.reg_ids.len or self.destination >= decl.reg_ids.len) return error.WrongTextReadArgument;
+            if (at >= decl.reg_ids.len or self.destination >= decl.reg_ids.len or self.destination >= vb.state.len)
+                return error.WrongTextReadArgument;
+            try requireCallWrite(item, at, self.destination, edits);
+
+            // The state mask alone cannot distinguish an independent value
+            // from a view or a binding carrying an ownership obligation.
+            const result = borrow.liveBinding(vb, self.destination);
+            if (result.state != regs.maskOf(.active) or result.flags != regs.regFlagEphemeralScalar or
+                result.origins != null or result.locks != 0 or result.interior_parent != null or
+                result.interior_root != null or result.interior_first_child != null or
+                vb.interior_next_sibling[self.destination] != null or vb.interior_offset_known[self.destination] or
+                vb.alloc_size_known[self.destination] or vb.local_owners.current(self.destination) != null)
+                return error.WrongTextReadArgument;
             const slots = &row.history.caller;
             const ordinal: usize = if (slots[0] == null) 0 else 1;
             if (slots[ordinal] != null) return error.WrongTextReadArgument;
@@ -565,17 +596,7 @@ pub const ReadTrail = struct {
                 return error.WrongTextReadView;
             const index = issuer.function_starts.items[id] + self.offset;
             const annotation = &result.annotated[index];
-            if (annotation.base.kind != .call) return error.WrongTextReadArgument;
-            var result_seen = false;
-            for (annotation.delta.changes) |edit| {
-                if (edit.reg == self.place) return error.WrongTextReadArgument;
-                if (edit.reg == self.destination) {
-                    if (result_seen or edit.before != 0 or edit.after != regs.maskOf(.active))
-                        return error.WrongTextReadArgument;
-                    result_seen = true;
-                }
-            }
-            if (!result_seen) return error.MissingTextReadArgument;
+            try requireCallWrite(&annotation.base, self.place, self.destination, annotation.delta.changes);
         }
     };
 
