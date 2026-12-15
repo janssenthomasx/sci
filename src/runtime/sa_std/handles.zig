@@ -23,10 +23,23 @@ const sio = @import("../sa_std.zig").sio;
 pub const BufferHandle = struct {
     allocator: std.mem.Allocator,
     bytes: []u8,
+    // Muse 54353: bytes is a MAP_PRIVATE mmap of a regular file
+    // (readWholeFileBuffer zero-copy path), not allocator-owned;
+    // deinit munmaps instead of freeing. The mapping is
+    // PROT_READ|PROT_WRITE COW, so buffer writes stay private
+    // and never reach the file, matching owned-copy semantics.
+    mapped: bool = false,
 
     pub fn deinit(self: *BufferHandle) void {
-        if (self.bytes.len != 0) self.allocator.free(self.bytes);
+        if (self.bytes.len != 0) {
+            if (self.mapped) {
+                std.posix.munmap(@alignCast(self.bytes));
+            } else {
+                self.allocator.free(self.bytes);
+            }
+        }
         self.bytes = &.{};
+        self.mapped = false;
     }
 };
 

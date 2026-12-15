@@ -213,11 +213,12 @@ pub export fn sa_fs_file_seek(handle: u64, whence: u32, offset: i64) i32 {
 pub export fn sa_fs_read_file(path_ptr: ?[*]const u8, path_len: u64, max_bytes: u64) Fallible(u64) {
     const path = pathBytes(path_ptr, path_len) catch |err| return fail(u64, mapError(err));
     const cap = lenAsUsize(max_bytes) catch |err| return fail(u64, mapError(err));
-    const bytes = @import("std_fs.zig").readWholeFile(path, cap) catch |err| return fail(u64, mapError(err));
-    // readWholeFile allocates from smp_allocator; the resource must free
-    // with the same allocator or repeated reads corrupt its slab.
-    const handle = registerResource(.{ .buffer = .{ .allocator = std.heap.smp_allocator, .bytes = bytes } }) catch |err| {
-        std.heap.smp_allocator.free(bytes);
+    // Muse 54353: large regular files come back as a MAP_PRIVATE
+    // mmap (BufferHandle.mapped), everything else as the owned
+    // smp copy; deinit releases either form.
+    var buffer = @import("std_fs.zig").readWholeFileBuffer(path, cap) catch |err| return fail(u64, mapError(err));
+    const handle = registerResource(.{ .buffer = buffer }) catch |err| {
+        buffer.deinit();
         return fail(u64, mapError(err));
     };
     return ok(u64, handle);

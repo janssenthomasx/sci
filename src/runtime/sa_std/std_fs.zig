@@ -108,6 +108,43 @@ pub fn readWholeFile(path: []const u8, cap: usize) ![]u8 {
     }
 }
 
+/// Muse 54353: below this size the mmap/munmap fixed cost
+/// (~15us/file measured) beats the kernel copy it saves
+/// (break-even ~14KiB); small files keep the copy path.
+pub const mmap_read_threshold: usize = 64 * 1024;
+
+/// readWholeFile variant returning a registry BufferHandle:
+/// regular files at/above mmap_read_threshold under an
+/// allow/audit policy are mmap'd MAP_PRIVATE zero-copy instead
+/// of read-copied (84ms/100MB copy vs ~23ms fault-in measured).
+/// Scoped policies, small/empty files, directories and other
+/// non-regular files, oversize files, and mmap failures all
+/// keep the exact copy path and error semantics of
+/// readWholeFile. A file truncated by another process while
+/// mapped can SIGBUS on access, the same exposure rg accepts.
+pub fn readWholeFileBuffer(path: []const u8, cap: usize) !sa_std.BufferHandle {
+    const ctx = try fsPathContext(path, false);
+    const a = std.heap.smp_allocator;
+    switch (ctx.policy.fs.mode) {
+        .allow, .audit => {
+            const file = try sio.cwd().openFile(path, .{ .mode = .read_only });
+            defer file.close();
+            if (comptime @import("builtin").os.tag == .linux) {
+                if (file.stat()) |st| {
+                    const size: usize = @intCast(st.size);
+                    if (st.kind == .file and size >= mmap_read_threshold and size <= cap) {
+                        if (std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, file.inner.handle, 0)) |mapped| {
+                            return .{ .allocator = a, .bytes = mapped[0..size], .mapped = true };
+                        } else |_| {}
+                    }
+                } else |_| {}
+            }
+            return .{ .allocator = a, .bytes = try file.readToEndAlloc(a, cap) };
+        },
+        else => return .{ .allocator = a, .bytes = try @import("fs_read_scope.zig").readBoundBytes(a, ctx, path, cap) },
+    }
+}
+
 // Returns metadata only for the authorized object. Global fs.allow/audit
 // deliberately remains an unconfined host grant, with its usual semantics.
 fn metadataSize(path: []const u8) !u64 {
