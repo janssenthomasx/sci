@@ -1144,11 +1144,20 @@ pub const CheckReadBody = struct {
         result: Operand,
     };
 
+    // A checked borrow argument records what crossed this site, not
+    // a guarantee about what the target did with it.
+    const ForwardLoan = struct {
+        target_header: *const isa.Instruction,
+        formal: Formal,
+        original: View,
+        result: Operand,
+    };
+
     const Effect = union(enum) {
         unknown,
         scalar_read: ScalarRead,
         scalar_argument: ScalarCall,
-        forward: Formal,
+        forward: ForwardLoan,
         local_handoff,
         payload_write: Operand,
         scalar_return: Operand,
@@ -1464,8 +1473,10 @@ pub const CheckReadBody = struct {
                     break :known .unknown;
                 if (item.kind == .return_) {
                     const value = self.returned orelse break :known .unknown;
+                    const cut = row.early orelse break :known .unknown;
                     if (!vb.terminated or vb.fatal_terminated or edit.reg != value.slot or
-                        value.symbol == before.symbol or edit.before != value.state or edit.after != regs.maskOf(.consumed))
+                        !std.meta.eql(cut.original, before) or value.symbol == before.symbol or
+                        edit.before != value.state or edit.after != regs.maskOf(.consumed))
                         break :known .unknown;
                     row.terminal = row.used;
                     // Keep the actual pre-consume binding, not the state of
@@ -1473,11 +1484,25 @@ pub const CheckReadBody = struct {
                     break :known .{ .scalar_return = value };
                 }
                 if (edit.before != 0 or vb.flags[edit.reg] != regs.regFlagEphemeralScalar) break :known .unknown;
-                if (item.kind == .call and attempt == .bound and attempt.bound.issuer == row.issuer and
-                    attempt.bound.declaration == row.declaration and attempt.bound.argument_use == .checked_loan and
-                    std.meta.eql(attempt.bound.view, before) and attempt.bound.dest == edit.reg and
-                    edit.after & regs.maskOf(.fallible) != 0)
-                    break :known .{ .forward = attempt.bound.formal };
+                if (item.kind == .call and attempt == .bound) {
+                    const call = attempt.bound;
+                    const target = call.formal.declaration;
+                    const starts = row.issuer.function_starts.items;
+                    if (call.issuer != row.issuer or call.declaration != row.declaration or
+                        call.argument_use != .checked_loan or !std.meta.eql(call.view, before) or call.dest != edit.reg or
+                        target >= starts.len or starts[target] >= vb.instructions.len)
+                        break :known .unknown;
+                    const target_header = &vb.instructions[starts[target]];
+                    if (target_header.kind != .func_decl) break :known .unknown;
+                    const value = Operand.take(vb, edit.reg, regs.maskOf(.fallible)) orelse break :known .unknown;
+                    if (value.symbol != call.symbol) break :known .unknown;
+                    break :known .{ .forward = .{
+                        .target_header = target_header,
+                        .formal = call.formal,
+                        .original = before,
+                        .result = value,
+                    } };
+                }
                 if (scalar) |source| {
                     if (source.site != raw or source.dest != edit.reg or item.kind != .call or row.used == 0)
                         break :known .unknown;
@@ -1545,15 +1570,39 @@ pub const CheckReadBody = struct {
             const annotation = &result.annotated[row.first + i];
             if (step.instruction != &row.input[i]) return false;
             requireTypedSite(d, step.instruction, annotation, false) catch return false;
+            const pending_result: ?Operand = switch (step.effect) {
+                .scalar_argument => |call| call.result,
+                .forward => |loan| loan.result,
+                else => null,
+            };
+            if (pending_result) |pending| {
+                const call_write = step.edit orelse return false;
+                // i is one-based. The propagated exit needs this real call
+                // result before the success-only destination is written.
+                if (i != early.through or step.instruction.kind != .call or !std.meta.eql(pending, early.source) or
+                    pending.slot >= d.reg_ids.len or d.reg_ids[pending.slot] != pending.symbol or
+                    call_write.reg != pending.slot or call_write.before != 0 or
+                    call_write.after != regs.maskOf(.fallible) or call_write.after != pending.state) return false;
+            }
+            if (step.effect == .forward) {
+                const loan = step.effect.forward;
+                const target_id = loan.formal.declaration;
+                const starts = issuer.function_starts.items;
+                if (!std.meta.eql(loan.original, early.original) or loan.original.symbol != row.formal or
+                    loan.original.slot >= d.reg_ids.len or d.reg_ids[loan.original.slot] != row.formal or
+                    target_id == row.declaration or target_id >= starts.len or target_id >= result.function_sigs.len or
+                    starts[target_id] >= input.len or loan.target_header != &input[starts[target_id]]) return false;
+                const callee = &result.function_sigs[target_id];
+                if (callee.id != target_id or !candidate(callee) or callee.return_ty != d.return_ty or
+                    callee.param_ids[0] != loan.formal.symbol) return false;
+                requireTypedSite(callee, loan.target_header, &result.annotated[starts[target_id]], true) catch return false;
+            }
             if (step.effect == .scalar_argument) {
                 const link = step.effect.scalar_argument;
                 const source = link.source;
                 const target_id = source.formal.declaration;
                 const starts = issuer.function_starts.items;
-                // i is one-based here. The early cut must see exactly
-                // this call result before the payload becomes active.
-                if (i < 2 or i != early.through or step.instruction != source.site or
-                    !std.meta.eql(link.result, early.source) or target_id == row.declaration or
+                if (i < 2 or step.instruction != source.site or target_id == row.declaration or
                     target_id >= starts.len or target_id >= result.function_sigs.len or starts[target_id] >= input.len or
                     source.target_header != &input[starts[target_id]]) return false;
                 const prior = &row.steps[i - 2];
@@ -1584,8 +1633,10 @@ pub const CheckReadBody = struct {
             for (rows) |*sender| {
                 if (sender == target or sender.gap or sender.used == 0 or sender.unknownAction()) continue;
                 const call = &sender.steps[0];
-                if (call.effect != .forward or call.effect.forward.declaration != target.declaration or
-                    call.effect.forward.symbol != target.formal) continue;
+                if (call.effect != .forward) continue;
+                const loan = call.effect.forward;
+                if (loan.formal.declaration != target.declaration or loan.formal.symbol != target.formal or
+                    loan.target_header != &target.input[0]) continue;
                 if (target.incoming != null) {
                     target.incoming = null;
                     target.multiple_senders = true;
