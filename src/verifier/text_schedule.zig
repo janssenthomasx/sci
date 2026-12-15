@@ -64,6 +64,8 @@ pub const Span = struct {
     outside: Rules = .empty,
     gap: bool = false,
     sealed: bool = false,
+    // Internal only; never exported in VerifyOk or Handoff.
+    read_exits: PendingReadExits = .none,
     // All terminal paths in each worker must have this stronger evidence.
     // A complete ordinary walk may include handoffs, calls or other
     // legitimate exits and is not interchangeable with a local discharge.
@@ -367,9 +369,13 @@ pub const ReadTrail = struct {
         child: ?u32,
 
         fn snapshot(vb: *const Context) !View {
+            return snapshotFor(vb, false);
+        }
+
+        fn snapshotFor(vb: *const Context, fallible: bool) !View {
             const decl = if (vb.current_sig) |*d| d else return error.MissingTextReadView;
             const scope = if (vb.current_scope) |*s| s else return error.MissingTextReadView;
-            if (decl.return_fallible or decl.param_ids.len != 1) return error.WrongTextReadView;
+            if (decl.return_fallible != fallible or decl.param_ids.len != 1) return error.WrongTextReadView;
             const symbol = decl.param_ids[0];
             const slot = scope.slotOf(symbol) orelse return error.MissingTextReadView;
             if (!borrow.originalReadView(vb, slot)) return error.WrongTextReadView;
@@ -473,6 +479,100 @@ pub const ReadTrail = struct {
             for (annotated[j].delta.changes) |edit| if (edit.reg == view.slot) return error.WrongTextReadView;
             previous = row.after;
         }
+    }
+};
+
+/// Only observations from an actual, checked local '?'. These are not
+/// callee-effect or non-retention proofs. Even a complete pair has no
+/// authority to satisfy a call, an exit plan or a strict admission.
+pub const PendingReadExits = union(enum) {
+    none,
+    incomplete,
+    observed: Pair,
+
+    const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
+    const View = ReadTrail.View;
+    const Site = struct {
+        instruction: *const isa.Instruction,
+        view: View,
+    };
+    const Pair = struct {
+        issuer: *const regs.CollectResult,
+        declaration: usize,
+        header: *const isa.Instruction,
+        source: u32,
+        payload: u32,
+        early: Site,
+        success: ?Site = null,
+        returned: ?Site = null,
+    };
+
+    // Keep a single independent window. Two different questions cannot
+    // contribute one exit each, either serially or in different workers.
+    fn merge(self: *PendingReadExits, other: PendingReadExits) void {
+        if (other == .none) return;
+        self.* = if (self.* == .none) other else .incomplete;
+    }
+
+    pub fn beforePayload(self: *PendingReadExits, vb: *const Context, raw: *const isa.Instruction, src: u32, dst: u32) void {
+        if (!vb.isOrdinaryTextBody()) return;
+        const decl = if (vb.current_sig) |*s| s else return;
+        if (!decl.return_fallible or decl.params.len != 1 or decl.params[0].cap != .borrow or
+            decl.params[0].ty != .ptr or decl.params[0].nominal != null or
+            (decl.return_cap orelse .by_value) != .by_value or decl.return_nominal != null or
+            !sig.isScalarPrimType(decl.return_ty)) return;
+        const empty = self.* == .none;
+        self.* = .incomplete;
+        if (!empty or !vb.check_exit_leaks or src == dst or src >= vb.flags.len or dst >= vb.state.len or
+            vb.flags[src] != regs.regFlagEphemeralScalar or vb.state[dst] != 0) return;
+        const view = View.snapshotFor(vb, true) catch return;
+        if (src == view.slot or dst == view.slot) return;
+        self.* = .{ .observed = .{
+            .issuer = vb.metadata,
+            .declaration = decl.id,
+            .header = &vb.instructions[vb.current_function_start],
+            .source = src,
+            .payload = dst,
+            .early = .{ .instruction = raw, .view = view },
+        } };
+    }
+
+    pub fn afterAction(self: *PendingReadExits, vb: *const Context, index: usize, returned: ?u32) void {
+        if (self.* != .observed) return;
+        const pair = &self.observed;
+        if (pair.header != &vb.instructions[vb.current_function_start]) return;
+        const raw = &vb.instructions[index];
+        const sig_matches = if (vb.current_sig) |*decl| decl.id == pair.declaration else false;
+        if (pair.issuer != vb.metadata or !sig_matches or pair.returned != null) {
+            self.* = .incomplete;
+            return;
+        }
+        const current = View.snapshotFor(vb, true) catch {
+            self.* = .incomplete;
+            return;
+        };
+        if (!std.meta.eql(current, pair.early.view)) {
+            self.* = .incomplete;
+            return;
+        }
+        if (pair.success == null) {
+            // The success payload is checked only AFTER its typed write;
+            // never read it to manufacture evidence for the other edge.
+            if (raw != pair.early.instruction or vb.state[pair.payload] != regs.maskOf(.active) or
+                vb.flags[pair.payload] != regs.regFlagEphemeralScalar) {
+                self.* = .incomplete;
+                return;
+            }
+            pair.success = .{ .instruction = raw, .view = current };
+            return;
+        }
+        // A return is another real endpoint, not implied by a write.
+        if (raw.kind != .return_ or index == 0 or &vb.instructions[index - 1] != pair.success.?.instruction or
+            !vb.terminated or vb.fatal_terminated or returned != pair.payload) {
+            self.* = .incomplete;
+            return;
+        }
+        pair.returned = .{ .instruction = raw, .view = current };
     }
 };
 
@@ -683,6 +783,9 @@ pub const Selection = union(enum) {
             },
             .strict => |plan| {
                 try Span.requireLocal(sealed, plan.issuer, plan.input);
+                // Even matching local snapshots do not prove the original
+                // borrow crossed a verified call, or what the callee retained.
+                if (sealed.?.read_exits != .none) return error.UnconfirmedTextReadExits;
                 // The collector may have moved its signature array. Only
                 // compare the plan slice here, never its old declarations.
                 if (!std.meta.eql(plan.plans, plan.issuer.exit_plans)) return error.WrongTextSchedule;
@@ -851,6 +954,7 @@ pub const Walk = struct {
             if (child.matches(self.span.issuer, portion)) {
                 self.span.outside.setUnion(child.outside);
                 self.span.pending.setUnion(child.pending);
+                self.span.read_exits.merge(child.read_exits);
                 self.span.gap = self.span.gap or child.gap;
                 self.span.terminal(child.locals == .discharged);
                 return;

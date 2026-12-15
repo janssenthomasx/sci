@@ -322,6 +322,18 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
 var counted_early: if (is_test) std.atomic.Value(usize) else void = if (is_test) .init(0) else {};
 
 pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, pair: ?effects.ScalarPair, exits: ?*effects.ExitCoverage, raw: *const inst.Instruction) !?VerifyBodyResult {
+    return armTryWithReadExits(vb, item, classified, pair, exits, raw, null);
+}
+
+pub fn armTryWithReadExits(
+    vb: *VerifyBodyCtx,
+    item: inst.Instruction,
+    classified: classifier.ClassifiedLine,
+    pair: ?effects.ScalarPair,
+    exits: ?*effects.ExitCoverage,
+    raw: *const inst.Instruction,
+    read_exits: ?*@import("text_schedule.zig").PendingReadExits,
+) !?VerifyBodyResult {
     const src_id = item.operands[1].reg;
     const dst_id = item.operands[0].reg;
     const src_idx: usize = @intCast(src_id);
@@ -357,6 +369,9 @@ pub fn armTry(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier
     // Both the early ledger and the full register scan succeeded. Record
     // this successor while the success-only destination is still fresh.
     if (exits) |gate| try gate.question(vb, raw, pair orelse return error.MissingTextQuestion, .early);
+    // The existing early-exit register scan already succeeded. Capture
+    // only what was observed here, before assignValue creates the payload.
+    if (read_exits) |record| record.beforePayload(vb, raw, src_id, dst_id);
     const src_is_scalar = (vb.flags[src_idx] & regFlagEphemeralScalar) != 0;
     if (assignValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], dst_id, vb.state, vb.flags, maskOf(.active), &vb.interior)) |tr| return tr;
     // VERIFIER-BFULL (G3): unwrapping a fallible scalar yields a scalar.

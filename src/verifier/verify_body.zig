@@ -57,7 +57,7 @@ const armJmp = @import("verify_body_arms_assign_branch.zig").armJmp;
 const armBr = @import("verify_body_arms_assign_branch.zig").armBr;
 const armBrNull = @import("verify_body_arms_assign_branch.zig").armBrNull;
 const armCall = @import("verify_body_arms_call_return.zig").armCall;
-const armTry = @import("verify_body_arms_call_return.zig").armTry;
+const armTry = @import("verify_body_arms_call_return.zig").armTryWithReadExits;
 const armReturn = @import("verify_body_arms_call_return.zig").armReturn;
 const armVaStart = @import("verify_body_arms_call_return.zig").armVaStart;
 const armVaArg = @import("verify_body_arms_call_return.zig").armVaArg;
@@ -207,7 +207,7 @@ pub fn verifyBody(
         if (metadata.text_borrow_params and text_effects.site(raw_item.kind) == .declaration)
             walk.endBody(joins.closed(), joins.seal());
         var event: schedule.Event = .boundary;
-        if (try verifyBodyStep(&vb, &joins, raw_item.*, inst_idx, &event)) |r| return r;
+        if (try verifyBodyStep(&vb, &joins, raw_item.*, inst_idx, &event, &walk.span.read_exits)) |r| return r;
         if (metadata.text_borrow_params) walk.accept(raw_item, event);
     }
     if (metadata.text_borrow_params) walk.endBody(joins.closed(), joins.seal());
@@ -475,7 +475,7 @@ test "text try: collect ordinary return state before a new block, not twice at t
     try expect(!returnBeforeBlock(true, null, false, .label));
 }
 
-fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Instruction, inst_idx: usize, event: *schedule.Event) !?VerifyBodyResult {
+fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Instruction, inst_idx: usize, event: *schedule.Event, read_exits: *schedule.PendingReadExits) !?VerifyBodyResult {
     var item = raw_item;
     // Consume all adjacent evidence even on skipped or non-body steps.
     // A typed fresh integer copy alone may forward an initialized field.
@@ -920,7 +920,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         },
         .try_, .early_return => {
             const exits = if (joins.exits) |*gate| gate else null;
-            if (try armTry(vb, item, classified, question, exits, &vb.instructions[inst_idx])) |r| return r;
+            if (try armTry(vb, item, classified, question, exits, &vb.instructions[inst_idx], read_exits)) |r| return r;
             if (question) |pair| plan = .{ .scalar_unwrap = pair };
         },
         .return_ => {
@@ -971,6 +971,8 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         event.* = try joins.step(vb, &vb.instructions[inst_idx], &item, step, previous_field);
         if (original_view) |pending| try pending.committed(vb, step, event.*);
     }
+    if (read_exits.* == .observed)
+        read_exits.afterAction(vb, inst_idx, if (operand == .binding) operand.binding.id else null);
     try vb.annotated.append(.{
         .base = item,
         .delta = delta,
