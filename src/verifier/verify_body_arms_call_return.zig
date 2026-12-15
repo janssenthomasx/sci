@@ -65,10 +65,35 @@ fn scalarPair(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed: *
 }
 
 pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, next: ?*const inst.Instruction, checked: *?effects.ScalarPair, returned: *?effects.ReturnedInput, visit: ?effects.ReadVisit, plain: ?*effects.PlainCall) !?VerifyBodyResult {
-    return armCallWithReadArgument(vb, item, classified, next, checked, returned, visit, plain, null, null, null);
+    return armCallWithReadArgument(vb, item, classified, next, checked, returned, visit, plain, null, null, null, null);
 }
 
-const ReadArgument = @import("text_schedule.zig").ReadTrail.Argument;
+const schedule = @import("text_schedule.zig");
+const ReadArgument = schedule.ReadTrail.Argument;
+const RegStateChange = @import("reg_state_change.zig").RegStateChange;
+
+// This temporary write set belongs to the call just checked by the worker.
+// The existing dependency graph still has to resolve the recipient's body.
+pub const DirectWriteSet = struct {
+    source: u32,
+    result: u32,
+
+    pub fn require(self: DirectWriteSet, vb: *const VerifyBodyCtx, item: *const inst.Instruction, before: []const u16, edits: []const RegStateChange) !void {
+        if (item.kind != .call or item.operands[0] != .reg or item.operands[0].reg != self.result or
+            self.source == self.result or self.source >= before.len or self.result >= before.len or edits.len != 2 or
+            !schedule.independentScalar(vb, self.result, .value)) return error.WrongTextSender;
+        const prior = before[self.source];
+        if ((prior & ~maskOf(.immutable)) != maskOf(.active) or before[self.result] != 0)
+            return error.WrongTextSender;
+        // diffState records the checked instruction in register order.
+        const source_index: usize = if (self.source < self.result) 0 else 1;
+        const source = edits[source_index];
+        const result = edits[1 - source_index];
+        if (source.reg != self.source or source.before != prior or source.after != maskOf(.consumed) or
+            result.reg != self.result or result.before != 0 or result.after != maskOf(.active))
+            return error.WrongTextSender;
+    }
+};
 
 /// Bind the selected direct consuming edge while the typed argument and
 /// the canonical callee signature are both live. This is a precondition
@@ -134,8 +159,9 @@ pub fn armCallWithReadArgument(
     visit: ?effects.ReadVisit,
     plain: ?*effects.PlainCall,
     argument_out: ?*?ReadArgument,
-    pending_input: ?*@import("text_schedule.zig").PendingReadExits.Attempt,
+    pending_input: ?*schedule.PendingReadExits.Attempt,
     raw_site: ?*const inst.Instruction,
+    write_set: ?*?DirectWriteSet,
 ) !?VerifyBodyResult {
     _ = classified;
     var parsed = parseInstructionCallForLocalizedVerifier(vb.allocator, &vb.metadata.symbols, if (vb.current_scope) |*scope| scope else null, item) catch {
@@ -293,7 +319,8 @@ pub fn armCallWithReadArgument(
                                 };
                                 if (delivery) |edge| {
                                     const owner = opening orelse return error.MissingTextSender;
-                                    if (delivered or returned.* != null or !owner.handedTo(&vb.local_owners, edge.formal))
+                                    if (delivered or returned.* != null or vb.state[arg_reg_idx] != maskOf(.consumed) or
+                                        !owner.handedTo(&vb.local_owners, edge.formal))
                                         return error.WrongTextSender;
                                     delivered = true;
                                 }
@@ -414,6 +441,12 @@ pub fn armCallWithReadArgument(
                 }
             }
         }
+    }
+
+    if (delivery) |edge| {
+        const result = destination orelse return error.MissingTextSender;
+        const out = write_set orelse return error.MissingTextSender;
+        out.* = .{ .source = edge.place, .result = result };
     }
 
     if (item.kind == .panic or item.kind == .panic_msg) {
