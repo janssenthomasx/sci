@@ -773,6 +773,29 @@ pub const PendingReadExits = union(enum) {
         }
     };
 
+    // Captured before any typed write. A mask of zero alone does not
+    // establish a fresh destination: assignValue can clear its ancestry
+    // or extent metadata on the success path.
+    const Vacant = struct {
+        slot: u32,
+        symbol: u32,
+
+        fn take(vb: *const Context, at: u32) ?Vacant {
+            const decl = if (vb.current_sig) |*d| d else return null;
+            if (at >= vb.state.len or at >= decl.reg_ids.len) return null;
+            const binding = ReadTrail.borrow.liveBinding(vb, at);
+            if (binding.state != 0 or binding.flags != 0 or binding.origins != null or binding.locks != 0 or
+                binding.interior_parent != null or binding.interior_root != null or binding.interior_first_child != null or
+                vb.interior_next_sibling[at] != null or vb.interior_offset_known[at] or vb.alloc_size_known[at] or
+                vb.local_owners.current(at) != null) return null;
+            return .{ .slot = at, .symbol = decl.reg_ids[at] };
+        }
+
+        fn names(self: Vacant, value: Operand) bool {
+            return self.slot == value.slot and self.symbol == value.symbol;
+        }
+    };
+
     // This is a local observation, not a receipt from the target. Only
     // the resolved operand accepted by the typed call may open a prefix.
     pub const Input = struct {
@@ -799,19 +822,16 @@ pub const PendingReadExits = union(enum) {
                 (target.return_cap orelse .by_value) != .by_value or target.return_nominal != null or
                 target.return_ty != caller.return_ty or !sig.isScalarPrimType(target.return_ty)) return null;
             const view = View.snapshotFor(vb, true) catch return null;
-            const dest = destination orelse return null;
-            if (argument != view.slot or dest == view.slot or dest >= caller.reg_ids.len or dest >= vb.state.len or
-                vb.state[dest] != 0 or vb.flags[dest] != 0 or vb.origins[dest] != null or vb.locks[dest] != 0 or
-                vb.interior_parent[dest] != null or vb.interior_root[dest] != null or
-                vb.interior_first_child[dest] != null or vb.local_owners.current(dest) != null) return null;
+            const dest = Vacant.take(vb, destination orelse return null) orelse return null;
+            if (argument != view.slot or dest.slot == view.slot) return null;
             return .{
                 .issuer = vb.metadata,
                 .declaration = caller.id,
                 .formal = .{ .declaration = target.id, .symbol = target.param_ids[0] },
                 .argument_use = if (prefix == .borrow) .checked_loan else .unknown,
                 .view = view,
-                .dest = dest,
-                .symbol = caller.reg_ids[dest],
+                .dest = dest.slot,
+                .symbol = dest.symbol,
             };
         }
     };
@@ -854,7 +874,7 @@ pub const PendingReadExits = union(enum) {
         declaration: usize,
         header: *const isa.Instruction,
         source: u32,
-        payload: u32,
+        payload: Vacant,
         early: ExitFacts,
         success: ?PayloadWrite = null,
         return_input: ?Operand = null,
@@ -905,11 +925,11 @@ pub const PendingReadExits = union(enum) {
         if (self.* != .observed) return;
         const p = &self.observed;
         if (p.issuer != vb.metadata or p.header != &vb.instructions[vb.current_function_start]) return;
-        if (p.success == null or p.return_input != null or id != p.payload) {
+        if (p.success == null or p.return_input != null or id != p.payload.slot) {
             self.* = .incomplete;
             return;
         }
-        p.return_input = Operand.take(vb, p.payload, regs.maskOf(.active));
+        p.return_input = Operand.take(vb, p.payload.slot, regs.maskOf(.active));
     }
 
     // A worker supplies only its own complete, contiguous body. The
@@ -923,11 +943,11 @@ pub const PendingReadExits = union(enum) {
             p.prefix.call.instruction != &input[1] or p.early.site.instruction != &input[2] or
             expanded.site.instruction != &input[2] or terminal.site.instruction != &input[3] or
             p.early.use != .propagate_before_payload or terminal.use != .return_separate_scalar or
-            p.early.operand.slot != p.source or terminal.operand.slot != p.payload or
+            p.early.operand.slot != p.source or !p.payload.names(terminal.operand) or
             p.prefix.result.after != p.early.operand.state or
             !std.meta.eql(expanded.value, terminal.operand) or
-            expanded.edit.reg != p.payload or expanded.edit.after != terminal.use.return_separate_scalar.before or
-            terminal.use.return_separate_scalar.reg != p.payload or
+            expanded.edit.reg != p.payload.slot or expanded.edit.after != terminal.use.return_separate_scalar.before or
+            terminal.use.return_separate_scalar.reg != p.payload.slot or
             !std.meta.eql(p.early.site.view, expanded.site.view) or !std.meta.eql(expanded.site.view, terminal.site.view))
             return null;
         return p.*;
@@ -939,8 +959,9 @@ pub const PendingReadExits = union(enum) {
         const decl = &vb.current_sig.?;
         const candidate = self.*;
         self.* = .incomplete;
-        if (candidate != .awaiting or !vb.check_exit_leaks or src == dst or src >= vb.flags.len or dst >= vb.state.len or
-            vb.flags[src] != regs.regFlagEphemeralScalar or vb.state[dst] != 0) return;
+        if (candidate != .awaiting or !vb.check_exit_leaks or src == dst or src >= vb.flags.len or
+            vb.flags[src] != regs.regFlagEphemeralScalar) return;
+        const payload = Vacant.take(vb, dst) orelse return;
         const prefix = candidate.awaiting;
         if (prefix.input.issuer != vb.metadata or prefix.input.declaration != decl.id or
             prefix.header != &vb.instructions[vb.current_function_start] or raw != prefix.question or
@@ -954,7 +975,7 @@ pub const PendingReadExits = union(enum) {
             .declaration = decl.id,
             .header = &vb.instructions[vb.current_function_start],
             .source = src,
-            .payload = dst,
+            .payload = payload,
             .early = .{
                 .site = .{ .instruction = raw, .view = view },
                 .operand = Operand.take(vb, src, vb.state[src]) orelse return,
@@ -978,7 +999,7 @@ pub const PendingReadExits = union(enum) {
         // In this bounded prefix each action has one scalar edit. Any
         // other edit, including one on the read formal, is unaccounted.
         if (pair.issuer != vb.metadata or !sig_matches or pair.returned != null or
-            edits.len != 1 or edits[0].reg != pair.payload or edits[0].after != vb.state[pair.payload])
+            edits.len != 1 or edits[0].reg != pair.payload.slot or edits[0].after != vb.state[pair.payload.slot])
         {
             self.* = .incomplete;
             return;
@@ -1000,10 +1021,14 @@ pub const PendingReadExits = union(enum) {
                 self.* = .incomplete;
                 return;
             }
-            const payload = Operand.take(vb, pair.payload, edits[0].after) orelse {
+            const payload = Operand.take(vb, pair.payload.slot, edits[0].after) orelse {
                 self.* = .incomplete;
                 return;
             };
+            if (!pair.payload.names(payload)) {
+                self.* = .incomplete;
+                return;
+            }
             pair.success = .{
                 .site = .{ .instruction = raw, .view = current },
                 .value = payload,
@@ -1013,7 +1038,7 @@ pub const PendingReadExits = union(enum) {
         }
         // A return is another real endpoint, not implied by a write.
         if (raw.kind != .return_ or index == 0 or &vb.instructions[index - 1] != pair.success.?.site.instruction or
-            !vb.terminated or vb.fatal_terminated or returned != pair.payload or
+            !vb.terminated or vb.fatal_terminated or returned != pair.payload.slot or
             edits[0].before != pair.success.?.edit.after or edits[0].after != regs.maskOf(.consumed)) {
             self.* = .incomplete;
             return;
@@ -1120,6 +1145,7 @@ pub const CheckReadBody = struct {
     const Context = PendingReadExits.Context;
     const View = ReadTrail.View;
     const Operand = PendingReadExits.Operand;
+    const Vacant = PendingReadExits.Vacant;
     const Formal = @import("ownership_ledger.zig").Formal;
     const max_bodies = 4;
     const max_steps = 6;
@@ -1170,7 +1196,7 @@ pub const CheckReadBody = struct {
     const Early = struct {
         instruction: *const isa.Instruction,
         source: Operand,
-        destination: u32,
+        destination: Vacant,
         original: View,
         // Half-open prefix of actions complete before any payload write.
         through: usize,
@@ -1400,7 +1426,7 @@ pub const CheckReadBody = struct {
         const site = raw orelse return;
         const target = resolved orelse return;
         const caller = if (vb.current_sig) |*d| d else return;
-        const dest = destination orelse return;
+        const dest = Vacant.take(vb, destination orelse return) orelse return;
         if (row.gap or row.used == 0 or row.used + 2 >= row.input.len or row.pending_scalar != null or
             site != &row.input[row.used + 1] or site.kind != .call or
             effects.rule(row.input[row.used + 2].kind) != .success_or_early_exit) return;
@@ -1412,19 +1438,15 @@ pub const CheckReadBody = struct {
         if (!std.meta.eql(actual, read.value) or target.id == row.declaration or
             target.id >= row.issuer.sigs.items.len or target != &row.issuer.sigs.items[target.id] or
             target.id >= starts.len or starts[target.id] >= vb.instructions.len or
-            !valueTarget(target, read.ty, caller.return_ty) or dest == arg or dest == read.original.slot or
-            dest >= caller.reg_ids.len or dest >= vb.state.len or vb.state[dest] != 0 or
-            vb.flags[dest] != 0 or vb.origins[dest] != null or vb.locks[dest] != 0 or
-            vb.interior_parent[dest] != null or vb.interior_root[dest] != null or
-            vb.interior_first_child[dest] != null or vb.local_owners.current(dest) != null) return;
+            !valueTarget(target, read.ty, caller.return_ty) or dest.slot == arg or dest.slot == read.original.slot) return;
         row.pending_scalar = .{
             .site = site,
             .load_site = load.instruction,
             .actual = actual,
             .target_header = &vb.instructions[starts[target.id]],
             .formal = .{ .declaration = target.id, .symbol = target.param_ids[0] },
-            .dest = dest,
-            .symbol = caller.reg_ids[dest],
+            .dest = dest.slot,
+            .symbol = dest.symbol,
         };
     }
 
@@ -1434,14 +1456,14 @@ pub const CheckReadBody = struct {
         if (row.gap) return;
         row.gap = true;
         if (row.early != null or row.used + 1 >= row.input.len or &row.input[row.used + 1] != raw or
-            src == dst or src >= vb.state.len or dst >= vb.state.len or vb.state[dst] != 0 or
-            vb.state[src] & regs.maskOf(.fallible) == 0) return;
+            src == dst or src >= vb.state.len or vb.state[src] & regs.maskOf(.fallible) == 0) return;
+        const payload = Vacant.take(vb, dst) orelse return;
         const view = View.snapshotFor(vb, true) catch return;
         if (view.symbol != row.formal or view.slot == src or view.slot == dst) return;
         row.early = .{
             .instruction = raw,
             .source = Operand.take(vb, src, vb.state[src]) orelse return,
-            .destination = dst,
+            .destination = payload,
             .original = view,
             .through = row.used,
         };
@@ -1525,10 +1547,11 @@ pub const CheckReadBody = struct {
                     break :known .{ .scalar_read = .{ .original = before, .value = value, .ty = ty } };
                 }
                 if (row.early) |cut| {
-                    if (cut.instruction == raw and cut.through == row.used and cut.destination == edit.reg and
+                    if (cut.instruction == raw and cut.through == row.used and cut.destination.slot == edit.reg and
                         std.meta.eql(cut.original, before))
                     {
                         const payload = Operand.take(vb, edit.reg, regs.maskOf(.active)) orelse break :known .unknown;
+                        if (!cut.destination.names(payload)) break :known .unknown;
                         break :known .{ .payload_write = payload };
                     }
                 }
@@ -1560,7 +1583,7 @@ pub const CheckReadBody = struct {
         const value = produced.effect.payload_write;
         const write = produced.edit orelse return false;
         const consume = final.edit orelse return false;
-        if (value.slot != early.destination or value.slot >= d.reg_ids.len or
+        if (!early.destination.names(value) or value.slot >= d.reg_ids.len or
             d.reg_ids[value.slot] != value.symbol or value.symbol == early.source.symbol or
             value.symbol == row.formal or !std.meta.eql(value, final.effect.scalar_return) or
             write.reg != value.slot or write.before != 0 or write.after != value.state or
