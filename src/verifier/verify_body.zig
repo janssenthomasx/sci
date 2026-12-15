@@ -501,6 +501,46 @@ fn activeExitScope(vb: *const VerifyBodyCtx, joins: *const forward.Blocks) ?text
     return sealed;
 }
 
+/// Bind the real release operand to the receiving declaration while its
+/// local slot map is live. A ledger can prove this holder was released,
+/// but its issuer-local numbers cannot identify a formal in another body.
+const FormalRelease = struct {
+    const ledger = @import("ownership_ledger.zig");
+    owner: ledger.Ledger.Single,
+    formal: ledger.Formal,
+
+    fn capture(vb: *const VerifyBodyCtx, joins: *const forward.Blocks, raw: *const inst.Instruction, item: *const inst.Instruction) !?FormalRelease {
+        const gate = if (joins.exits) |*value| value else return null;
+        const goal = gate.plan;
+        if (!goal.receivesParameter() or goal.readOnly() or goal.send != null) return null;
+        const receiver = if (goal.receive) |*edge| edge else return error.MissingTextReceiver;
+        if (receiver.relay != null) return null;
+        const decl = if (vb.current_sig) |*d| d else return error.MissingTextReceiver;
+        if (decl.return_fallible or decl.return_nominal != null or
+            (decl.return_cap orelse .by_value) != .by_value or !sig.isScalarPrimType(decl.return_ty)) return null;
+        const scope = if (vb.current_scope) |*s| s else return error.MissingTextReceiver;
+        if (decl.params.len != 1 or decl.param_ids.len != 1 or
+            decl.params[0].cap != .move or decl.params[0].ty != .ptr or
+            raw.kind != .release or raw.operands[0] != .reg or item.operands[0] != .reg)
+            return error.WrongTextReceiver;
+        const formal = ledger.Formal{ .declaration = decl.id, .symbol = decl.param_ids[0] };
+        const at = item.operands[0].reg;
+        if (!std.meta.eql(receiver.target, formal) or raw.operands[0].reg != formal.symbol or
+            scope.slotOf(formal.symbol) != at or at >= decl.reg_ids.len or decl.reg_ids[at] != formal.symbol)
+            return error.WrongTextReceiver;
+        const owner = ledger.Ledger.Single.captureAt(&vb.local_owners, .owned_parameter, at) orelse
+            return error.MissingTextReceiver;
+        return .{ .owner = owner, .formal = formal };
+    }
+
+    fn committed(self: FormalRelease, vb: *const VerifyBodyCtx, plan: text_effects.LocalPlan, edits: []const @import("reg_state_change.zig").RegStateChange) bool {
+        if (plan != .action or plan.action != .release or !self.owner.ref.same(plan.action.release) or
+            edits.len != 1 or edits[0].reg != self.owner.ref.place or
+            edits[0].before != maskOf(.active) or edits[0].after != maskOf(.consumed)) return false;
+        return self.owner.ended(&vb.local_owners, self.formal);
+    }
+};
+
 /// Worker-local, adjacent store -> transfer consistency. Only a real
 /// checked store with a known local field start can supply this record.
 /// Neither a full field width nor container cleanup is inferred here.
@@ -906,6 +946,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         null;
 
     // Capture before the typed arm mutates any live register metadata.
+    var formal_release: ?FormalRelease = null;
     var borrowed_argument: ?schedule.ReadTrail.Argument = null;
     var pending_input: schedule.PendingReadExits.Attempt = .none;
     const original_view = if (joins.exits) |*gate|
@@ -967,7 +1008,10 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             if (try armAssign(vb, item, classified)) |r| return r;
         },
         .release => {
+            const before_release = FormalRelease.capture(vb, joins, &vb.instructions[inst_idx], &item);
             if (try armRelease(vb, item, classified)) |r| return r;
+            // Preserve the typed arm's diagnostic priority.
+            formal_release = try before_release;
         },
         .raw_cast => {
             if (try armRawCast(vb, item, classified)) |r| return r;
@@ -1054,6 +1098,9 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
                 else => trapReport(.forbidden_syntax, item, vb.current_function_text, false, null, null, null, "local ownership transition lacks matching evidence", null),
             };
         };
+        if (formal_release) |release| {
+            if (!release.committed(vb, step, delta.changes)) return error.WrongTextReceiver;
+        }
         // Only check a selected, already committed local handoff. Missing
         // field evidence and all container actions remain unsignable.
         if (item.kind == .transfer and step == .action and step.action == .handoff) {
