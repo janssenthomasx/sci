@@ -778,7 +778,7 @@ pub const PendingReadExits = union(enum) {
         source: u32,
         payload: u32,
         early: ExitFacts,
-        success: ?Site = null,
+        success: ?PayloadWrite = null,
         return_input: ?Operand = null,
         returned: ?ExitFacts = null,
     };
@@ -801,13 +801,24 @@ pub const PendingReadExits = union(enum) {
         }
     };
 
+    // A success write is a real typed action, not part of the earlier
+    // failure edge. Keep the worker's edit by value, never a mutable slice.
+    const PayloadWrite = struct {
+        site: Site,
+        value: Operand,
+        edit: regs.RegStateChange,
+    };
+
     const ExitFacts = struct {
         site: Site,
         operand: Operand,
         // These name only the local typed actions. The prior borrow was
         // actually passed out, so neither exit may assert global absence
         // of retention, transfer or an alias inside the next function.
-        use: enum { propagate_before_payload, return_separate_scalar },
+        use: union(enum) {
+            propagate_before_payload,
+            return_separate_scalar: regs.RegStateChange,
+        },
     };
 
     // Called before the ordinary typed return consumes its own operand.
@@ -832,10 +843,14 @@ pub const PendingReadExits = union(enum) {
         const terminal = p.returned orelse return null;
         if (@as(*const anyopaque, p.issuer) != issuer or p.header != &input[0] or
             p.prefix.call.instruction != &input[1] or p.early.site.instruction != &input[2] or
-            expanded.instruction != &input[2] or terminal.site.instruction != &input[3] or
+            expanded.site.instruction != &input[2] or terminal.site.instruction != &input[3] or
             p.early.use != .propagate_before_payload or terminal.use != .return_separate_scalar or
             p.early.operand.slot != p.source or terminal.operand.slot != p.payload or
-            !std.meta.eql(p.early.site.view, expanded.view) or !std.meta.eql(expanded.view, terminal.site.view))
+            p.prefix.result.after != p.early.operand.state or
+            !std.meta.eql(expanded.value, terminal.operand) or
+            expanded.edit.reg != p.payload or expanded.edit.after != terminal.use.return_separate_scalar.before or
+            terminal.use.return_separate_scalar.reg != p.payload or
+            !std.meta.eql(p.early.site.view, expanded.site.view) or !std.meta.eql(expanded.site.view, terminal.site.view))
             return null;
         return p.*;
     }
@@ -869,13 +884,23 @@ pub const PendingReadExits = union(enum) {
         } };
     }
 
-    pub fn afterAction(self: *PendingReadExits, vb: *const Context, index: usize, returned: ?u32) void {
+    pub fn afterAction(
+        self: *PendingReadExits,
+        vb: *const Context,
+        index: usize,
+        returned: ?u32,
+        edits: []const regs.RegStateChange,
+    ) void {
         if (self.* != .observed) return;
         const pair = &self.observed;
         if (pair.header != &vb.instructions[vb.current_function_start]) return;
         const raw = &vb.instructions[index];
         const sig_matches = if (vb.current_sig) |*decl| decl.id == pair.declaration else false;
-        if (pair.issuer != vb.metadata or !sig_matches or pair.returned != null) {
+        // In this bounded prefix each action has one scalar edit. Any
+        // other edit, including one on the read formal, is unaccounted.
+        if (pair.issuer != vb.metadata or !sig_matches or pair.returned != null or
+            edits.len != 1 or edits[0].reg != pair.payload or edits[0].after != vb.state[pair.payload])
+        {
             self.* = .incomplete;
             return;
         }
@@ -892,17 +917,25 @@ pub const PendingReadExits = union(enum) {
             // never read it to manufacture evidence for the other edge.
             if (raw != pair.early.site.instruction or raw != pair.prefix.question or index == 0 or
                 &vb.instructions[index - 1] != pair.prefix.call.instruction or pair.source != pair.prefix.result.reg or
-                vb.state[pair.payload] != regs.maskOf(.active) or
-                vb.flags[pair.payload] != regs.regFlagEphemeralScalar) {
+                edits[0].before != 0 or edits[0].after != regs.maskOf(.active)) {
                 self.* = .incomplete;
                 return;
             }
-            pair.success = .{ .instruction = raw, .view = current };
+            const payload = Operand.take(vb, pair.payload, edits[0].after) orelse {
+                self.* = .incomplete;
+                return;
+            };
+            pair.success = .{
+                .site = .{ .instruction = raw, .view = current },
+                .value = payload,
+                .edit = edits[0],
+            };
             return;
         }
         // A return is another real endpoint, not implied by a write.
-        if (raw.kind != .return_ or index == 0 or &vb.instructions[index - 1] != pair.success.?.instruction or
-            !vb.terminated or vb.fatal_terminated or returned != pair.payload) {
+        if (raw.kind != .return_ or index == 0 or &vb.instructions[index - 1] != pair.success.?.site.instruction or
+            !vb.terminated or vb.fatal_terminated or returned != pair.payload or
+            edits[0].before != pair.success.?.edit.after or edits[0].after != regs.maskOf(.consumed)) {
             self.* = .incomplete;
             return;
         }
@@ -910,10 +943,14 @@ pub const PendingReadExits = union(enum) {
             self.* = .incomplete;
             return;
         };
+        if (!std.meta.eql(value, pair.success.?.value)) {
+            self.* = .incomplete;
+            return;
+        }
         pair.returned = .{
             .site = .{ .instruction = raw, .view = current },
             .operand = value,
-            .use = .return_separate_scalar,
+            .use = .{ .return_separate_scalar = edits[0] },
         };
     }
 };

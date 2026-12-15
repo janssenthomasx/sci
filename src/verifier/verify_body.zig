@@ -1121,7 +1121,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     }
     if (pending_input != .none) walk.readCall(vb, inst_idx, pending_input, delta.changes);
     if (read_exits.* == .observed)
-        read_exits.afterAction(vb, inst_idx, if (operand == .binding) operand.binding.id else null);
+        read_exits.afterAction(vb, inst_idx, if (operand == .binding) operand.binding.id else null, delta.changes);
     try vb.annotated.append(.{
         .base = item,
         .delta = delta,
