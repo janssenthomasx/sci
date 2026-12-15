@@ -207,7 +207,7 @@ pub fn verifyBody(
         if (metadata.text_borrow_params and text_effects.site(raw_item.kind) == .declaration)
             walk.endBody(joins.closed(), joins.seal());
         var event: schedule.Event = .boundary;
-        if (try verifyBodyStep(&vb, &joins, raw_item.*, inst_idx, &event, &walk.span.read_exits)) |r| return r;
+        if (try verifyBodyStep(&vb, &joins, raw_item.*, inst_idx, &event, &walk.read_window)) |r| return r;
         if (metadata.text_borrow_params) walk.accept(raw_item, event);
     }
     if (metadata.text_borrow_params) walk.endBody(joins.closed(), joins.seal());
@@ -930,6 +930,8 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             if (question) |pair| plan = .{ .scalar_unwrap = pair };
         },
         .return_ => {
+            if (read_exits.* == .observed)
+                read_exits.returning(vb, if (operand == .binding) operand.binding.id else null);
             if (armReturn(vb, item, operand, account)) |r| return r;
             // The result has now been handed off. Scan any remaining
             // obligations while this return's own registers are still live.

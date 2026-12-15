@@ -65,7 +65,7 @@ pub const Span = struct {
     gap: bool = false,
     sealed: bool = false,
     // Internal only; never exported in VerifyOk or Handoff.
-    read_exits: PendingReadExits = .none,
+    read_exits: ReadWindows = .none,
     // All terminal paths in each worker must have this stronger evidence.
     // A complete ordinary walk may include handoffs, calls or other
     // legitimate exits and is not interchangeable with a local discharge.
@@ -647,7 +647,9 @@ pub const PendingReadExits = union(enum) {
         dest: u32,
         symbol: u32,
 
-        pub fn capture(vb: *const Context, resolved: ?*const sig.FunctionSig, argument: ?u32, destination: ?u32) ?Input {
+        argument_use: enum { checked_loan, unknown },
+
+        pub fn capture(vb: *const Context, resolved: ?*const sig.FunctionSig, argument: ?u32, destination: ?u32, prefix: anytype) ?Input {
             if (!vb.isOrdinaryTextBody() or !vb.check_exit_leaks) return null;
             const caller = if (vb.current_sig) |*s| s else return null;
             const target = resolved orelse return null;
@@ -670,6 +672,7 @@ pub const PendingReadExits = union(enum) {
                 .issuer = vb.metadata,
                 .declaration = caller.id,
                 .formal = .{ .declaration = target.id, .symbol = target.param_ids[0] },
+                .argument_use = if (prefix == .borrow) .checked_loan else .unknown,
                 .view = view,
                 .dest = dest,
                 .symbol = caller.reg_ids[dest],
@@ -716,16 +719,67 @@ pub const PendingReadExits = union(enum) {
         header: *const isa.Instruction,
         source: u32,
         payload: u32,
-        early: Site,
+        early: ExitFacts,
         success: ?Site = null,
-        returned: ?Site = null,
+        return_input: ?Operand = null,
+        returned: ?ExitFacts = null,
     };
 
-    // Keep a single independent window. Two different questions cannot
-    // contribute one exit each, either serially or in different workers.
-    fn merge(self: *PendingReadExits, other: PendingReadExits) void {
-        if (other == .none) return;
-        self.* = if (self.* == .none) other else .incomplete;
+    // Operand evidence is copied before the particular terminal action,
+    // independently of whether the other successor ever has a value.
+    const Operand = struct {
+        slot: u32,
+        symbol: u32,
+        state: u16,
+        flags: u8,
+
+        fn take(vb: *const Context, id: u32, state: u16) ?Operand {
+            const decl = if (vb.current_sig) |*s| s else return null;
+            if (id >= decl.reg_ids.len or id >= vb.state.len or vb.state[id] != state or
+                vb.flags[id] != regs.regFlagEphemeralScalar or vb.origins[id] != null or vb.locks[id] != 0 or
+                vb.interior_parent[id] != null or vb.interior_root[id] != null or vb.interior_first_child[id] != null or
+                vb.local_owners.current(id) != null) return null;
+            return .{ .slot = id, .symbol = decl.reg_ids[id], .state = vb.state[id], .flags = vb.flags[id] };
+        }
+    };
+
+    const ExitFacts = struct {
+        site: Site,
+        operand: Operand,
+        // These name only the local typed actions. The prior borrow was
+        // actually passed out, so neither exit may assert global absence
+        // of retention, transfer or an alias inside the next function.
+        use: enum { propagate_before_payload, return_separate_scalar },
+    };
+
+    // Called before the ordinary typed return consumes its own operand.
+    // It is not recorded as an exit until armReturn and commit succeed.
+    pub fn returning(self: *PendingReadExits, vb: *const Context, id: ?u32) void {
+        if (self.* != .observed) return;
+        const p = &self.observed;
+        if (p.issuer != vb.metadata or p.header != &vb.instructions[vb.current_function_start]) return;
+        if (p.success == null or p.return_input != null or id != p.payload) {
+            self.* = .incomplete;
+            return;
+        }
+        p.return_input = Operand.take(vb, p.payload, regs.maskOf(.active));
+    }
+
+    // A worker supplies only its own complete, contiguous body. The
+    // immutable input must be exactly header, call, question, return.
+    fn body(self: *const PendingReadExits, issuer: *const anyopaque, input: []const isa.Instruction) ?Pair {
+        if (self.* != .observed or input.len != 4) return null;
+        const p = &self.observed;
+        const expanded = p.success orelse return null;
+        const terminal = p.returned orelse return null;
+        if (@as(*const anyopaque, p.issuer) != issuer or p.header != &input[0] or
+            p.prefix.call.instruction != &input[1] or p.early.site.instruction != &input[2] or
+            expanded.instruction != &input[2] or terminal.site.instruction != &input[3] or
+            p.early.use != .propagate_before_payload or terminal.use != .return_separate_scalar or
+            p.early.operand.slot != p.source or terminal.operand.slot != p.payload or
+            !std.meta.eql(p.early.site.view, expanded.view) or !std.meta.eql(expanded.view, terminal.site.view))
+            return null;
+        return p.*;
     }
 
     pub fn beforePayload(self: *PendingReadExits, vb: *const Context, raw: *const isa.Instruction, src: u32, dst: u32) void {
@@ -753,7 +807,11 @@ pub const PendingReadExits = union(enum) {
             .header = &vb.instructions[vb.current_function_start],
             .source = src,
             .payload = dst,
-            .early = .{ .instruction = raw, .view = view },
+            .early = .{
+                .site = .{ .instruction = raw, .view = view },
+                .operand = Operand.take(vb, src, vb.state[src]) orelse return,
+                .use = .propagate_before_payload,
+            },
         } };
     }
 
@@ -771,14 +829,14 @@ pub const PendingReadExits = union(enum) {
             self.* = .incomplete;
             return;
         };
-        if (!std.meta.eql(current, pair.early.view)) {
+        if (!std.meta.eql(current, pair.early.site.view)) {
             self.* = .incomplete;
             return;
         }
         if (pair.success == null) {
             // The success payload is checked only AFTER its typed write;
             // never read it to manufacture evidence for the other edge.
-            if (raw != pair.early.instruction or raw != pair.prefix.question or index == 0 or
+            if (raw != pair.early.site.instruction or raw != pair.prefix.question or index == 0 or
                 &vb.instructions[index - 1] != pair.prefix.call.instruction or pair.source != pair.prefix.result.reg or
                 vb.state[pair.payload] != regs.maskOf(.active) or
                 vb.flags[pair.payload] != regs.regFlagEphemeralScalar) {
@@ -794,7 +852,93 @@ pub const PendingReadExits = union(enum) {
             self.* = .incomplete;
             return;
         }
-        pair.returned = .{ .instruction = raw, .view = current };
+        const value = pair.return_input orelse {
+            self.* = .incomplete;
+            return;
+        };
+        pair.returned = .{
+            .site = .{ .instruction = raw, .view = current },
+            .operand = value,
+            .use = .return_separate_scalar,
+        };
+    }
+};
+
+/// Non-authoritative body correlation, not another receiver pass. A
+/// synchronous signed leaf without its own question cannot supply either
+/// of the target's exits. Never combine two partial declarations.
+const ReadWindows = union(enum) {
+    none,
+    incomplete,
+    one: PendingReadExits.Pair,
+    linked: struct {
+        caller: PendingReadExits.Pair,
+        target: PendingReadExits.Pair,
+        early: Effect,
+        normal: Effect,
+    },
+
+    const Effect = struct {
+        actual: PendingReadExits.ExitFacts,
+        borrowed_out_to: @import("ownership_ledger.zig").Formal,
+        // Passing a borrow is not a local ownership handoff. The action
+        // stream says nothing about retention by the nested target.
+        retention: enum { loan_forwarded_unverified, unknown },
+        transfer: enum { no_local_move, unknown },
+        return_alias: enum { no_success_payload, distinct_scalar, unknown },
+
+        fn local(p: *const PendingReadExits.Pair, exit: PendingReadExits.ExitFacts) Effect {
+            const loan = p.prefix.input.argument_use == .checked_loan;
+            const same_formal = std.meta.eql(p.prefix.input.view, exit.site.view);
+            const separate = exit.operand.slot != exit.site.view.slot and exit.operand.symbol != exit.site.view.symbol;
+            return .{
+                .actual = exit,
+                .borrowed_out_to = p.prefix.input.formal,
+                .retention = if (loan) .loan_forwarded_unverified else .unknown,
+                .transfer = if (loan and same_formal and separate) .no_local_move else .unknown,
+                .return_alias = if (!separate) .unknown else switch (exit.use) {
+                    .propagate_before_payload => .no_success_payload,
+                    .return_separate_scalar => .distinct_scalar,
+                },
+            };
+        }
+    };
+
+    fn across(caller: *const PendingReadExits.Pair, target: *const PendingReadExits.Pair) bool {
+        const actual = caller.prefix.input.formal;
+        return caller.issuer == target.issuer and caller.header != target.header and
+            caller.declaration != target.declaration and actual.declaration == target.declaration and
+            target.prefix.input.formal.declaration != caller.declaration and
+            actual.symbol == target.prefix.input.view.symbol and actual.symbol == target.early.site.view.symbol and
+            actual.symbol == target.returned.?.site.view.symbol;
+    }
+
+    fn merge(self: *ReadWindows, other: ReadWindows) void {
+        if (other == .none) return;
+        if (self.* == .none) {
+            self.* = other;
+            return;
+        }
+        if (self.* != .one or other != .one) {
+            self.* = .incomplete;
+            return;
+        }
+        // Worker completion order is not a call graph.
+        const a = self.one;
+        const b = other.one;
+        const forward = across(&a, &b);
+        const backward = across(&b, &a);
+        if (forward == backward) {
+            self.* = .incomplete;
+            return;
+        }
+        const target = if (forward) &b else &a;
+        self.* = .{ .linked = .{
+            .caller = if (forward) a else b,
+            .target = target.*,
+            .early = Effect.local(target, target.early),
+            .normal = Effect.local(target, target.returned.?),
+        } };
     }
 };
 
@@ -1125,6 +1269,10 @@ pub const Walk = struct {
     rest: []const isa.Instruction,
     state: enum { idle, body, edge, settled } = .idle,
     entry: ?[]const isa.Instruction = null,
+    // Unlike the strict entry token, this cursor also applies to a
+    // compatible declaration. It never contributes to terminal credit.
+    read_start: ?[]const isa.Instruction = null,
+    read_window: PendingReadExits = .none,
 
     pub fn start(issuer: *const anyopaque, input: []const isa.Instruction) Walk {
         return .{ .span = .{ .issuer = issuer, .input = input }, .rest = input };
@@ -1135,6 +1283,7 @@ pub const Walk = struct {
             self.span.gap = true;
             return;
         }
+        if (effects.site(item.kind) == .declaration) self.read_start = self.rest;
         if (event == .enter) self.entry = self.rest;
         self.rest = self.rest[1..];
         const reason = effects.rule(item.kind);
@@ -1157,6 +1306,15 @@ pub const Walk = struct {
     }
 
     pub fn endBody(self: *Walk, closed: bool, evidence: ?effects.ExitPlan.Scope) void {
+        if (self.read_window != .none) {
+            const observed = if (self.read_start) |body| blk: {
+                if (body.len <= self.rest.len) break :blk null;
+                break :blk self.read_window.body(self.span.issuer, body[0 .. body.len - self.rest.len]);
+            } else null;
+            self.span.read_exits.merge(if (observed) |pair| .{ .one = pair } else .incomplete);
+        }
+        self.read_window = .none;
+        self.read_start = null;
         if (self.state == .idle) return;
         if (!closed) self.span.pending.insert(.join);
         if (self.state != .settled) self.span.pending.insert(.normal_exit);

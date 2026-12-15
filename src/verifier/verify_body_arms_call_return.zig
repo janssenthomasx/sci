@@ -261,7 +261,7 @@ pub fn armCallWithReadArgument(
     if (pending_input) |out| {
         if (item.kind == .call and !parsed.is_indirect and builtin_spec == null and
             parsed.args.len == 1 and parsed.args[0].prefix == .borrow)
-            out.* = @import("text_schedule.zig").PendingReadExits.Input.capture(vb, sig_match, read_argument, destination);
+            out.* = @import("text_schedule.zig").PendingReadExits.Input.capture(vb, sig_match, read_argument, destination, parsed.args[0].prefix);
     }
 
     // A pair can refine a call boundary only after its actual argument
