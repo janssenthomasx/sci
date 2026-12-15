@@ -209,6 +209,8 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
                 const CguEmitWorker = struct {
                     alloc_val: std.mem.Allocator,
                     verified_ptr: *const VerifiedType,
+                    credential_val: emit_llvm_llvmc.EmitCredential,
+                    strict_val: bool,
                     def_dict_ptr: ?*const flattener.DefDict,
                     loc_table_val: @TypeOf(owned.flat.loc_table),
                     source_path_val: []const u8,
@@ -228,6 +230,7 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
                     pub fn run(self: *@This()) void {
                         emit_llvm_llvmc.emitLlvmcToObject(
                             self.alloc_val,
+                            self.credential_val,
                             self.verified_ptr.*,
                             self.def_dict_ptr,
                             self.loc_table_val,
@@ -243,6 +246,7 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
                                 .fast_math = self.fast_math_val,
                                 .std_root = self.std_root_val,
                                 .target_triple = self.target_triple_val,
+                                .strict_text = self.strict_val,
                             },
                             self.object_path_val,
                             self.opt_level_val,
@@ -259,6 +263,8 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
                     cgu_emit_workers[i] = .{
                         .alloc_val = allocator,
                         .verified_ptr = &owned.verified,
+                        .credential_val = owned.emitCredential(),
+                        .strict_val = compile_options.strict_text != null,
                         .def_dict_ptr = &owned.flat.def_dict,
                         .loc_table_val = owned.flat.loc_table,
                         .source_path_val = source_path,
@@ -388,7 +394,7 @@ pub fn executeBuildExe(allocator: std.mem.Allocator, source_path: []const u8, ou
             } else {
                 try ensureParentDir(artifact_path);
                 const emit_start = if (compile_options.profile) std.Io.Clock.awake.now(sio.io()) else null;
-                emit_llvm_llvmc.emitLlvmcToFile(allocator, owned.verified, &owned.flat.def_dict, owned.flat.loc_table, source_path, size_bits, .{ .debug = debug, .jobs = compile_options.jobs, .opt_level = emitOptLevel(debug, optimization), .dce = compile_options.dce, .fast_math = compile_options.fast_math, .std_root = emit_std_root, .target_triple = compile_options.target_triple }, artifact_path) catch |err| {
+                emit_llvm_llvmc.emitLlvmcToFile(allocator, owned.emitCredential(), owned.verified, &owned.flat.def_dict, owned.flat.loc_table, source_path, size_bits, .{ .debug = debug, .jobs = compile_options.jobs, .opt_level = emitOptLevel(debug, optimization), .dce = compile_options.dce, .fast_math = compile_options.fast_math, .std_root = emit_std_root, .target_triple = compile_options.target_triple, .strict_text = compile_options.strict_text != null }, artifact_path) catch |err| {
                     try printLlvmcEmitError(stderr, err, diagnostics_mode);
                     return 1;
                 };
@@ -492,12 +498,12 @@ pub fn executeBuildObj(allocator: std.mem.Allocator, source_path: []const u8, ou
             if (incremental) {
                 const incremental_key = try computeProjectBuildKey(allocator, &project_context, project_root, source_path, "obj", "", .build_obj_incremental, debug, optimization, true, null, false, compile_options.offline, compile_options.dce, compile_options.default_immutable, compile_options.fast_math);
                 try buildIncrementalObject(allocator, project_root, incremental_key, owned, source_path, out_path, debug, optimization, compile_options, stderr);
-                emit_llvm_llvmc.emitLlvmcToFile(allocator, owned.verified, &owned.flat.def_dict, owned.flat.loc_table, source_path, size_bits, .{ .debug = debug, .jobs = compile_options.jobs, .opt_level = opt_level, .dce = compile_options.dce, .fast_math = compile_options.fast_math, .std_root = emit_std_root, .target_triple = compile_options.target_triple }, artifact_path) catch |err| {
+                emit_llvm_llvmc.emitLlvmcToFile(allocator, owned.emitCredential(), owned.verified, &owned.flat.def_dict, owned.flat.loc_table, source_path, size_bits, .{ .debug = debug, .jobs = compile_options.jobs, .opt_level = opt_level, .dce = compile_options.dce, .fast_math = compile_options.fast_math, .std_root = emit_std_root, .target_triple = compile_options.target_triple, .strict_text = compile_options.strict_text != null }, artifact_path) catch |err| {
                     try printLlvmcEmitError(stderr, err, diagnostics_mode);
                     return 1;
                 };
             } else {
-                emit_llvm_llvmc.emitLlvmcToArtifacts(allocator, owned.verified, &owned.flat.def_dict, owned.flat.loc_table, source_path, size_bits, .{ .debug = debug, .jobs = compile_options.jobs, .opt_level = opt_level, .dce = compile_options.dce, .fast_math = compile_options.fast_math, .std_root = emit_std_root, .target_triple = compile_options.target_triple }, artifact_path, out_path, opt_level) catch |err| {
+                emit_llvm_llvmc.emitLlvmcToArtifacts(allocator, owned.emitCredential(), owned.verified, &owned.flat.def_dict, owned.flat.loc_table, source_path, size_bits, .{ .debug = debug, .jobs = compile_options.jobs, .opt_level = opt_level, .dce = compile_options.dce, .fast_math = compile_options.fast_math, .std_root = emit_std_root, .target_triple = compile_options.target_triple, .strict_text = compile_options.strict_text != null }, artifact_path, out_path, opt_level) catch |err| {
                     try printLlvmcEmitError(stderr, err, diagnostics_mode);
                     return 1;
                 };
@@ -834,6 +840,7 @@ pub fn buildIncrementalObject(
                         };
                         try emit_llvm_llvmc.emitLlvmcToObject(
                             allocator,
+                            compiled.emitCredential(),
                             compiled.verified,
                             &compiled.flat.def_dict,
                             compiled.flat.loc_table,
@@ -847,6 +854,7 @@ pub fn buildIncrementalObject(
                                 .dce = compile_options.dce,
                                 .fast_math = compile_options.fast_math,
                                 .std_root = emit_std_root,
+                                .strict_text = compile_options.strict_text != null,
                             },
                             destination,
                             opt_level,

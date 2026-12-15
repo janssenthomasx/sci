@@ -81,6 +81,15 @@ const NativeInput = union(enum) {
             .text => |*unit| if (!binary) try (try unit.take(job)).borrow(&job.request.source.options) else return error.WrongCompilation,
             .binary => |*other| if (binary and job.request.source.options.strict_text == null) other else return error.WrongCompilation,
         };
+        // First-emission credential, minted while the flat input is live:
+        // a strict request yields a seal only from this module's permit.
+        switch (self.*) {
+            .text => |*unit| {
+                const product = &unit.payload.product;
+                product.emit_credential = try @import("types.zig").EmitCredential.mint(unit.payload.admission, product.flat.instructions, &product.verified, job.request.source.options.strict_text);
+            },
+            .binary => |*other| other.emit_credential = @import("types.zig").EmitCredential.defaultMode(&other.verified),
+        }
         const cmd = switch (kind) {
             .object => "sa build-obj",
             .executable => "sa build-exe",

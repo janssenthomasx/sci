@@ -171,10 +171,16 @@ pub const LibContractEntry = struct {
     return_type: []const u8,
 };
 
+pub const EmitCredential = @import("../verifier/text_schedule.zig").EmitCredential;
+
 pub const CompileOk = struct {
     flat: flattener.FlattenResult,
     verified: referee.VerifyOk,
     metrics: CompileMetrics,
+    /// Minted only by the native job's take(), while the flat input is
+    /// still live. Null for every other route, which can then hand
+    /// emission only the explicit default-mode token (emitCredential).
+    emit_credential: ?EmitCredential = null,
     /// Set by releaseFlatInstructions(): the flat.instructions storage was
     /// freed at the emit seam, so the per-item allocations it shares with
     /// verified.annotated[].base (upstream_loc.file, native_reg_names) are
@@ -206,6 +212,10 @@ pub const CompileOk = struct {
     /// Per-item allocations shared with annotated[].base
     /// (upstream_loc.file, native_reg_names) deliberately stay alive for
     /// emit; deinit releases them (see above).
+    pub fn emitCredential(self: *const CompileOk) EmitCredential {
+        return self.emit_credential orelse EmitCredential.defaultMode(&self.verified);
+    }
+
     pub     fn releaseFlatInstructions(self: *CompileOk, allocator: std.mem.Allocator) void {
         for (self.flat.instructions) |ins| {
             if (ins.package_identity) |identity| allocator.free(identity);

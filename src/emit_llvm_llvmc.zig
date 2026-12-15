@@ -9,6 +9,7 @@ pub const sa_llvmc_free = @import("emit_llvm_llvmc/sa_llvmc_free.zig").sa_llvmc_
 pub const recordLlvmcError = @import("emit_llvm_llvmc/sa_llvmc_free.zig").recordLlvmcError;
 pub const emitLlvmc = @import("emit_llvm_llvmc/emit_llvmc_internal.zig").emitLlvmc;
 pub const emitLlvmcToObject = @import("emit_llvm_llvmc/emit_llvmc_internal.zig").emitLlvmcToObject;
+pub const EmitCredential = @import("emit_llvm_llvmc/emit_llvmc_internal.zig").EmitCredential;
 pub const emitLlvmcToArtifacts = @import("emit_llvm_llvmc/emit_llvmc_internal.zig").emitLlvmcToArtifacts;
 pub const emitLlvmcToFile = @import("emit_llvm_llvmc/emit_llvmc_internal.zig").emitLlvmcToFile;
 const _mod_atomic_rmw_op = @import("emit_llvm_llvmc/atomic_rmw_op.zig");

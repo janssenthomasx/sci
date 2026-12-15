@@ -9,6 +9,9 @@ const sig = @import("../common/signature.zig");
 const const_decl = @import("../common/const_decl.zig");
 const upstream = @import("../common/upstream_loc.zig");
 const sio = @import("sio");
+/// Required next to the result by every native emission entry below.
+pub const EmitCredential = @import("../verifier/text_schedule.zig").EmitCredential;
+const VerifyOk = referee.VerifyOk;
 
 const CConst = @import("sa_llvmc_free.zig").CConst;
 const CFuncKind = @import("sa_llvmc_free.zig").CFuncKind;
@@ -42,8 +45,10 @@ const sourceDirName = @import("sa_llvmc_free.zig").sourceDirName;
 const sourceFileName = @import("sa_llvmc_free.zig").sourceFileName;
 const takeOwnedBitcode = @import("sa_llvmc_free.zig").takeOwnedBitcode;
 
-pub fn emitLlvmcInternal(allocator: std.mem.Allocator, verified: anytype, def_dict: ?*const flattener.DefDict, loc_table: upstream.LocTable, source_path: []const u8, size_bits: u16, options: EmitOptions, obj_path: ?[]const u8, opt_level: u8) ![]const u8 {
+pub fn emitLlvmcInternal(allocator: std.mem.Allocator, credential: EmitCredential, verified: VerifyOk, def_dict: ?*const flattener.DefDict, loc_table: upstream.LocTable, source_path: []const u8, size_bits: u16, options: EmitOptions, obj_path: ?[]const u8, opt_level: u8) ![]const u8 {
     _ = def_dict;
+    // First emission: no lowering before this compilation's credential opens.
+    try credential.open(&verified, options.strict_text);
     // Extern variadic batch: the shim's va_list layout is the x86_64
     // SysV __va_list_tag; the wasm target has a different va_list model
     // and stays loudly unsupported in this batch.
@@ -344,16 +349,18 @@ pub fn emitLlvmcInternal(allocator: std.mem.Allocator, verified: anytype, def_di
     }
 }
 
-pub fn emitLlvmc(allocator: std.mem.Allocator, verified: anytype, def_dict: ?*const flattener.DefDict, loc_table: upstream.LocTable, source_path: []const u8, size_bits: u16, options: EmitOptions) ![]const u8 {
-    return emitLlvmcInternal(allocator, verified, def_dict, loc_table, source_path, size_bits, options, null, 0);
+pub fn emitLlvmc(allocator: std.mem.Allocator, credential: EmitCredential, verified: VerifyOk, def_dict: ?*const flattener.DefDict, loc_table: upstream.LocTable, source_path: []const u8, size_bits: u16, options: EmitOptions) ![]const u8 {
+    return emitLlvmcInternal(allocator, credential, verified, def_dict, loc_table, source_path, size_bits, options, null, 0);
 }
 
-pub fn emitLlvmcToObject(allocator: std.mem.Allocator, verified: anytype, def_dict: ?*const flattener.DefDict, loc_table: upstream.LocTable, source_path: []const u8, size_bits: u16, options: EmitOptions, obj_path: []const u8, opt_level: u8) !void {
-    _ = try emitLlvmcInternal(allocator, verified, def_dict, loc_table, source_path, size_bits, options, obj_path, opt_level);
+pub fn emitLlvmcToObject(allocator: std.mem.Allocator, credential: EmitCredential, verified: VerifyOk, def_dict: ?*const flattener.DefDict, loc_table: upstream.LocTable, source_path: []const u8, size_bits: u16, options: EmitOptions, obj_path: []const u8, opt_level: u8) !void {
+    _ = try emitLlvmcInternal(allocator, credential, verified, def_dict, loc_table, source_path, size_bits, options, obj_path, opt_level);
 }
 
-pub fn emitLlvmcToArtifacts(allocator: std.mem.Allocator, verified: anytype, def_dict: ?*const flattener.DefDict, loc_table: upstream.LocTable, source_path: []const u8, size_bits: u16, options: EmitOptions, bitcode_path: []const u8, object_path: []const u8, opt_level: u8) !void {
+pub fn emitLlvmcToArtifacts(allocator: std.mem.Allocator, credential: EmitCredential, verified: VerifyOk, def_dict: ?*const flattener.DefDict, loc_table: upstream.LocTable, source_path: []const u8, size_bits: u16, options: EmitOptions, bitcode_path: []const u8, object_path: []const u8, opt_level: u8) !void {
     _ = def_dict;
+    // First emission: no lowering before this compilation's credential opens.
+    try credential.open(&verified, options.strict_text);
     if (options.debug and loc_table.len != verified.annotated.len) return error.InvalidOperand;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -619,8 +626,8 @@ pub fn emitLlvmcToArtifacts(allocator: std.mem.Allocator, verified: anytype, def
     }
 }
 
-pub fn emitLlvmcToFile(allocator: std.mem.Allocator, verified: anytype, def_dict: ?*const flattener.DefDict, loc_table: upstream.LocTable, source_path: []const u8, size_bits: u16, options: EmitOptions, path: []const u8) !void {
-    const verified_bitcode = try emitLlvmc(allocator, verified, def_dict, loc_table, source_path, size_bits, options);
+pub fn emitLlvmcToFile(allocator: std.mem.Allocator, credential: EmitCredential, verified: VerifyOk, def_dict: ?*const flattener.DefDict, loc_table: upstream.LocTable, source_path: []const u8, size_bits: u16, options: EmitOptions, path: []const u8) !void {
+    const verified_bitcode = try emitLlvmc(allocator, credential, verified, def_dict, loc_table, source_path, size_bits, options);
     defer allocator.free(verified_bitcode);
     var file = if (std.fs.path.isAbsolute(path)) try sio.createFileAbsolute(path, .{ .truncate = true }) else try sio.cwd().createFile(path, .{ .truncate = true });
     defer file.close();

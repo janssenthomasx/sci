@@ -365,6 +365,90 @@ pub const Admission = union(enum) {
     };
 };
 
+/// First-emission credential. Native lowering takes one of these next to
+/// the VerifyOk it lowers, never a bare result: there is no `anytype`
+/// path into emission. A compilation that requested --strict-text can
+/// only mint `.strict`, and only from a permit that requireFor() accepted
+/// for this exact module at the job's take(). `.default_mode` is the
+/// explicit token for a compilation that never asked for strict text.
+/// Both variants are bound to the identity of the three live slices of
+/// the result they were minted for; the strict seal also carries a value
+/// digest that emission recomputes. Neither may outlive that result or
+/// be serialized.
+pub const EmitCredential = union(enum) {
+    default_mode: Identity,
+    strict: Seal,
+
+    pub const Identity = struct {
+        annotated: usize,
+        annotated_len: usize,
+        signatures: usize,
+        signatures_len: usize,
+        constants: usize,
+        constants_len: usize,
+
+        pub fn of(checked: *const regs.VerifyOk) Identity {
+            return .{
+                .annotated = @intFromPtr(checked.annotated.ptr),
+                .annotated_len = checked.annotated.len,
+                .signatures = @intFromPtr(checked.function_sigs.ptr),
+                .signatures_len = checked.function_sigs.len,
+                .constants = @intFromPtr(checked.const_decls.ptr),
+                .constants_len = checked.const_decls.len,
+            };
+        }
+    };
+
+    pub const Seal = struct {
+        identity: Identity,
+        digest: [32]u8,
+    };
+
+    fn digest(checked: *const regs.VerifyOk) [32]u8 {
+        var h = Handoff.Hash.init(.{});
+        h.update("SA/strict-first-emission-seal");
+        Handoff.feed(&h, checked.function_sigs);
+        Handoff.feed(&h, checked.symbols.names.items);
+        Handoff.feed(&h, checked.annotated);
+        Handoff.feed(&h, @as([]const ConstDecl, checked.const_decls));
+        return h.finalResult();
+    }
+
+    /// The only way to obtain a strict seal. Call before the flat
+    /// instruction storage is released: the permit is checked against it.
+    pub fn mint(admission: Admission, input: []const isa.Instruction, checked: *const regs.VerifyOk, request: ?*StrictRequest) !EmitCredential {
+        const strict = request orelse {
+            try admission.require(input, checked);
+            return .{ .default_mode = Identity.of(checked) };
+        };
+        try admission.requireFor(input, checked, strict);
+        return .{ .strict = .{ .identity = Identity.of(checked), .digest = digest(checked) } };
+    }
+
+    /// Routes that refuse --strict-text before compiling (binary .sab,
+    /// C, wasm, js, an existing test product) carry only this token.
+    pub fn defaultMode(checked: *const regs.VerifyOk) EmitCredential {
+        return .{ .default_mode = Identity.of(checked) };
+    }
+
+    /// First thing every native emission entry does. `strict_requested`
+    /// comes from the caller's compile options, independently of how the
+    /// credential was obtained.
+    pub fn open(self: EmitCredential, checked: *const regs.VerifyOk, strict_requested: bool) !void {
+        const live = Identity.of(checked);
+        switch (self) {
+            .default_mode => |bound| {
+                if (strict_requested) return error.MissingStrictTextPermit;
+                if (!std.meta.eql(bound, live)) return error.WrongEmitCredential;
+            },
+            .strict => |seal| {
+                if (!std.meta.eql(seal.identity, live)) return error.WrongTextAdmission;
+                if (!std.mem.eql(u8, &seal.digest, &digest(checked))) return error.WrongTextAdmission;
+            },
+        }
+    }
+};
+
 // verify_body seeds parameters and restores label snapshots outside the
 // executable delta stream. Check that contract once at the merge, before
 // using any plan-specific receipt. A zero-edit executable is still a step;
@@ -3355,5 +3439,101 @@ test "text dispatch: a single read borrows one initialized field and returns a n
             try std.testing.expectEqual(strict, out.admission == .strict);
             if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
         }
+    }
+}
+
+test "first emission: strict emission needs a current permit for this compilation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const flattener = @import("../flattener.zig");
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    // good: strict permit; again: same source, separate verification;
+    // compat: legal module that strict cannot prove (flat_fee -> 7).
+    const sources = [_][]const u8{ plainSibling, plainSibling, detachedSibling };
+    const Unit = struct { flat: flattener.FlattenResult, admission: Admission, checked: regs.VerifyOk };
+    var units: [sources.len]Unit = undefined;
+    for (&units, sources) |*unit, source| {
+        const flat = try flattener.flatten(a, source);
+        unit.* = switch (try verify(a, flat.instructions, flat.const_decls, .{})) {
+            .ok => |out| .{ .flat = flat, .admission = out.admission, .checked = out.checked },
+            .trap => return error.TestUnexpectedResult,
+        };
+    }
+    const good = &units[0];
+    const again = &units[1];
+    const compat = &units[2];
+    try std.testing.expect(good.admission == .strict and compat.admission == .compatibility);
+
+    // Proven module: the seal opens on its own result, strict or not.
+    var request = StrictRequest{};
+    const seal = try EmitCredential.mint(good.admission, good.flat.instructions, &good.checked, &request);
+    try std.testing.expect(seal == .strict);
+    try seal.open(&good.checked, true);
+    try seal.open(&good.checked, false);
+
+    // Missing: an unproven module cannot mint a strict credential, and an
+    // explicit default token is refused once strict text was requested.
+    var missing = StrictRequest{};
+    try std.testing.expectError(error.MissingStrictTextPermit, EmitCredential.mint(compat.admission, compat.flat.instructions, &compat.checked, &missing));
+    try std.testing.expectEqualStrings("result_binding", missing.missing.?.reason);
+    try std.testing.expectError(error.MissingStrictTextPermit, EmitCredential.defaultMode(&compat.checked).open(&compat.checked, true));
+    try std.testing.expectError(error.MissingStrictTextPermit, EmitCredential.defaultMode(&good.checked).open(&good.checked, true));
+
+    // Stale: a seal from another verification, even of the same bytes, or
+    // from another module, never opens a different result.
+    try std.testing.expectError(error.WrongTextAdmission, seal.open(&again.checked, true));
+    try std.testing.expectError(error.WrongTextAdmission, seal.open(&compat.checked, true));
+    var other = StrictRequest{};
+    const other_seal = try EmitCredential.mint(again.admission, again.flat.instructions, &again.checked, &other);
+    try std.testing.expectError(error.WrongTextAdmission, other_seal.open(&good.checked, true));
+    // A permit cannot be minted against a foreign result either.
+    try std.testing.expectError(error.WrongTextAdmission, EmitCredential.mint(good.admission, again.flat.instructions, &again.checked, &other));
+
+    // Forged: right identity with a made-up digest, or a real digest on
+    // another result's identity.
+    var forged = seal;
+    forged.strict.digest = @splat(0);
+    try std.testing.expectError(error.WrongTextAdmission, forged.open(&good.checked, true));
+    var moved = seal;
+    moved.strict.identity = EmitCredential.Identity.of(&compat.checked);
+    try std.testing.expectError(error.WrongTextAdmission, moved.open(&compat.checked, true));
+    var swapped = other_seal;
+    swapped.strict.identity = seal.strict.identity;
+    try std.testing.expectError(error.WrongTextAdmission, swapped.open(&again.checked, true));
+}
+
+test "first emission: default mode is unchanged and bound to its own result" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const flattener = @import("../flattener.zig");
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    var checked: [2]regs.VerifyOk = undefined;
+    for (&checked, [_][]const u8{ plainSibling, detachedSibling }) |*slot, source| {
+        const flat = try flattener.flatten(a, source);
+        const out = switch (try verify(a, flat.instructions, flat.const_decls, .{})) {
+            .ok => |o| o,
+            .trap => return error.TestUnexpectedResult,
+        };
+        // Default mode: strict and compatibility admissions alike mint
+        // the explicit default token and open without a permit.
+        const token = try EmitCredential.mint(out.admission, flat.instructions, &out.checked, null);
+        try std.testing.expect(token == .default_mode);
+        slot.* = out.checked;
+        try token.open(&slot.*, false);
+        try EmitCredential.defaultMode(&slot.*).open(&slot.*, false);
+    }
+    try std.testing.expectError(error.WrongEmitCredential, EmitCredential.defaultMode(&checked[0]).open(&checked[1], false));
+}
+
+test "first emission: every native emission entry takes the credential, never anytype" {
+    const emit = @import("../emit_llvm_llvmc/emit_llvmc_internal.zig");
+    const VerifyOk = regs.VerifyOk;
+    inline for (.{ emit.emitLlvmcInternal, emit.emitLlvmc, emit.emitLlvmcToObject, emit.emitLlvmcToFile, emit.emitLlvmcToArtifacts }) |entry| {
+        const info = @typeInfo(@TypeOf(entry)).@"fn";
+        try std.testing.expect(!info.is_generic and info.param_types.len > 2);
+        try std.testing.expect(info.param_types[1] != null and info.param_types[1].? == EmitCredential);
+        try std.testing.expect(info.param_types[2] != null and info.param_types[2].? == VerifyOk);
     }
 }

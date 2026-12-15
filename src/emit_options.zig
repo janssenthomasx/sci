@@ -88,6 +88,9 @@ pub const EmitOptions = struct {
     /// the optimizer can vectorize floating-point reductions (matmul 3x).
     /// Changes IEEE float semantics (reassociation / NaN); opt-in only.
     fast_math: bool = false,
+    /// The compilation requested --strict-text. Emission then refuses any
+    /// credential but a strict seal for this exact result.
+    strict_text: bool = false,
 };
 
 const std = @import("std");

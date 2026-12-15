@@ -36,7 +36,7 @@ pub fn main() !void {
             switch (verified) {
                 .ok => |ok| {
                     const tmp_bc = "/tmp/bench_tmp.sa.bc";
-                    try emit_llvm_llvmc.emitLlvmcToFile(alloc, ok, &flat.def_dict, flat.loc_table, file_path, 64, .{}, tmp_bc);
+                    try emit_llvm_llvmc.emitLlvmcToFile(alloc, emit_llvm_llvmc.EmitCredential.defaultMode(&ok), ok, &flat.def_dict, flat.loc_table, file_path, 64, .{}, tmp_bc);
                     const t4 = std.time.nanoTimestamp();
                     total_emit_ns += @intCast(t4 - t2);
 

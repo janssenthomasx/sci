@@ -214,7 +214,7 @@ pub fn executeBuildLib(allocator: std.mem.Allocator, source_path: []const u8, ou
             const size_bits = sizeBitsForTriple(compile_options.target_triple);
 
             try ensureParentDir(artifact_path);
-            emit_llvm_llvmc.emitLlvmcToArtifacts(allocator, owned.verified, &owned.flat.def_dict, owned.flat.loc_table, compile_path, size_bits, .{ .debug = debug, .jobs = compile_options.jobs, .opt_level = emitOptLevel(debug, optimization), .dce = compile_options.dce, .fast_math = compile_options.fast_math, .std_root = emit_std_root, .target_triple = compile_options.target_triple }, artifact_path, object_path, emitOptLevel(debug, optimization)) catch |err| {
+            emit_llvm_llvmc.emitLlvmcToArtifacts(allocator, owned.emitCredential(), owned.verified, &owned.flat.def_dict, owned.flat.loc_table, compile_path, size_bits, .{ .debug = debug, .jobs = compile_options.jobs, .opt_level = emitOptLevel(debug, optimization), .dce = compile_options.dce, .fast_math = compile_options.fast_math, .std_root = emit_std_root, .target_triple = compile_options.target_triple, .strict_text = compile_options.strict_text != null }, artifact_path, object_path, emitOptLevel(debug, optimization)) catch |err| {
                 try printLlvmcEmitError(stderr, err, diagnostics_mode);
                 return 1;
             };
