@@ -1120,7 +1120,9 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             frame.committed(vb.metadata.observed_call.?, vb, &vb.instructions[inst_idx], step, delta.changes, if (operand == .binding) operand.binding.id else null);
         };
         event.* = try joins.step(vb, &vb.instructions[inst_idx], &item, step, previous_field);
-        if (original_view) |pending| try pending.committed(vb, step, event.*);
+        if (original_view) |pending| try pending.committed(
+            vb, step, event.*, &item, if (operand == .binding) operand.binding.id else null, delta.changes,
+        );
         if (borrowed_argument) |arg| try arg.committed(vb, inst_idx, step, event.*);
     }
     if (checked_body) |cursor| cursor.committed(vb, &item, plan, pending_input, delta.changes);

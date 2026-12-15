@@ -396,12 +396,77 @@ pub const ReadTrail = struct {
         }
     };
 
+    // The read formal and the scalar result are different obligations.
+    // No edit on the formal cannot stand in for a present result edit.
+    const ValueSite = union(enum) {
+        loaded: Binding,
+        returned: Binding,
+        literal,
+
+        const Binding = struct {
+            symbol: u32,
+            edit: regs.RegStateChange,
+        };
+
+        fn record(vb: *const Context, view: View, item: *const isa.Instruction, returned: ?u32, edits: []const regs.RegStateChange) !ValueSite {
+            const decl = if (vb.current_sig) |*d| d else return error.MissingTextReadView;
+            const slot = switch (item.kind) {
+                .load => blk: {
+                    if (item.operands[1] != .reg or item.operands[1].reg != view.slot or
+                        item.operands[0] != .reg) return error.WrongTextReadView;
+                    break :blk item.operands[0].reg;
+                },
+                // Use the actual return resolution, including named locals.
+                // A checked immediate is never evidence of a consumed slot.
+                .return_ => returned orelse {
+                    if (item.operands[0] == .reg or edits.len != 0) return error.WrongTextReadView;
+                    return .literal;
+                },
+                else => return error.WrongTextReadView,
+            };
+            if (slot == view.slot or slot >= decl.reg_ids.len or slot >= vb.state.len or
+                edits.len != 1 or edits[0].reg != slot or edits[0].after != vb.state[slot])
+                return error.WrongTextReadView;
+            const fact = Binding{ .symbol = decl.reg_ids[slot], .edit = edits[0] };
+            return if (item.kind == .load) .{ .loaded = fact } else .{ .returned = fact };
+        }
+
+        fn require(self: ValueSite, decl: *const sig.FunctionSig, row: *const regs.AnnotatedInstruction, prior: ?Binding) !void {
+            const edits = row.delta.changes;
+            const value = switch (self) {
+                .literal => {
+                    if (prior == null or row.base.kind != .return_ or row.base.operands[0] == .reg or edits.len != 0)
+                        return error.WrongTextReadView;
+                    return;
+                },
+                .loaded => |bound| blk: {
+                    if (prior != null or row.base.kind != .load or row.base.operands[0] != .reg or
+                        row.base.operands[0].reg != bound.edit.reg or bound.edit.before != 0 or
+                        bound.edit.after != regs.maskOf(.active)) return error.WrongTextReadView;
+                    break :blk bound;
+                },
+                .returned => |bound| blk: {
+                    const input = prior orelse return error.MissingTextReadView;
+                    if (row.base.kind != .return_ or bound.symbol != input.symbol or
+                        bound.edit.reg != input.edit.reg or bound.edit.before != input.edit.after or
+                        bound.edit.after != regs.maskOf(.consumed) or
+                        (row.base.operands[0] == .reg and row.base.operands[0].reg != bound.edit.reg))
+                        return error.WrongTextReadView;
+                    break :blk bound;
+                },
+            };
+            if (value.edit.reg >= decl.reg_ids.len or decl.reg_ids[value.edit.reg] != value.symbol or
+                edits.len != 1 or !std.meta.eql(edits[0], value.edit)) return error.WrongTextReadView;
+        }
+    };
+
     const Transition = struct {
         issuer: *const regs.CollectResult,
         header: *const isa.Instruction,
         instruction: *const isa.Instruction,
         before: View,
         after: View,
+        value: ValueSite,
     };
 
     const ledger = @import("ownership_ledger.zig");
@@ -573,7 +638,15 @@ pub const ReadTrail = struct {
 
         // Publish only after the typed action, ledger commit and real
         // endpoint check all succeeded. A read is not a transfer.
-        pub fn committed(self: Pending, vb: *const Context, action: effects.LocalPlan, event: Event) !void {
+        pub fn committed(
+            self: Pending,
+            vb: *const Context,
+            action: effects.LocalPlan,
+            event: Event,
+            item: *const isa.Instruction,
+            returned: ?u32,
+            edits: []const regs.RegStateChange,
+        ) !void {
             const index: usize = switch (self.raw.kind) {
                 .load => if (event == .step and action == .inspect and action.inspect.field == null) 0 else return error.WrongTextReadView,
                 .return_ => if (event == .settled and action == .scalar_result) 1 else return error.WrongTextReadView,
@@ -587,6 +660,7 @@ pub const ReadTrail = struct {
                 .instruction = self.raw,
                 .before = self.before,
                 .after = try View.snapshot(vb),
+                .value = try ValueSite.record(vb, self.before, item, returned, edits),
             };
         }
     };
@@ -608,6 +682,7 @@ pub const ReadTrail = struct {
         if (self.declaration != decl.id or decl.return_fallible or decl.params.len != 1 or decl.param_ids.len != 1 or
             decl.params[0].cap != .borrow or input.len != 3 or annotated.len != input.len) return error.WrongTextReadView;
         var previous: ?View = null;
+        var result: ?ValueSite.Binding = null;
         for (&self.history.leaf, 1..) |entry, j| {
             const row = entry orelse return error.MissingTextReadView;
             if (row.issuer != issuer or row.header != &input[0] or row.instruction != &input[j] or
@@ -618,6 +693,8 @@ pub const ReadTrail = struct {
                 return error.WrongTextReadView;
             if (previous) |prior| if (!std.meta.eql(prior, view)) return error.WrongTextReadView;
             for (annotated[j].delta.changes) |edit| if (edit.reg == view.slot) return error.WrongTextReadView;
+            try row.value.require(decl, &annotated[j], result);
+            if (row.value == .loaded) result = row.value.loaded;
             previous = row.after;
         }
     }
