@@ -4,6 +4,7 @@ const std = @import("std");
 pub fn isKnownShim(name: []const u8) bool {
     if (std.mem.eql(u8, name, "sa_print_bytes")) return true;
     if (std.mem.eql(u8, name, "sa_io_writev_all")) return true;
+    if (std.mem.eql(u8, name, "sa_io_writev_pairs")) return true;
     if (std.mem.eql(u8, name, "sa_std_compress_supported")) return true;
     if (std.mem.eql(u8, name, "sa_std_compress_encode")) return true;
     if (std.mem.eql(u8, name, "sa_std_compress_decode")) return true;

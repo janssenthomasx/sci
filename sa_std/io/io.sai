@@ -14,6 +14,7 @@
 @extern sa_io_write(handle: u64, &buf: ptr, len: u64, &out_written: ptr) -> i32
 @extern sa_io_write_all(handle: u64, &buf: ptr, len: u64) -> i32
 @extern sa_io_writev_all(handle: u64, &base: ptr, iov_count: u64, stride: u64) -> i32
+@extern sa_io_writev_pairs(handle: u64, &base: ptr, base_len: u64, &pairs: ptr, pair_count: u64) -> i32
 @extern sa_io_flush(handle: u64) -> i32
 @extern sa_io_close(handle: u64) -> i32
 

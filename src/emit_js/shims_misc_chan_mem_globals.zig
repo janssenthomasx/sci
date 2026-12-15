@@ -301,6 +301,44 @@ pub fn emitShim(writer: anytype, name: []const u8) !bool {
         );
         return true;
     }
+    if (std.mem.eql(u8, name, "sa_io_writev_pairs")) {
+        try writer.writeAll(
+            \\function sa_io_writev_pairs(handle, base_ptr, base_len, pairs_ptr, pair_count) {
+            \\  try {
+            \\    const base = __sa_addr(base_ptr);
+            \\    const blen = __sa_num(base_len);
+            \\    const pairs = __sa_addr(pairs_ptr);
+            \\    const n = __sa_num(pair_count);
+            \\    const parts = [];
+            \\    let total = 0;
+            \\    for (let i = 0; i < n; i++) {
+            \\      let lo = Number(__sa_view.getBigInt64(pairs + i * 16, true));
+            \\      let hi = Number(__sa_view.getBigInt64(pairs + i * 16 + 8, true));
+            \\      if (lo < 0) lo = 0;
+            \\      if (hi < 0) hi = 0;
+            \\      if (lo > blen) lo = blen;
+            \\      if (hi > blen) hi = blen;
+            \\      if (hi < lo) hi = lo;
+            \\      const b = __sa_mem_bytes(base + lo, hi - lo);
+            \\      parts.push(b);
+            \\      total += b.length;
+            \\    }
+            \\    const out = new Uint8Array(total);
+            \\    let w = 0;
+            \\    for (const b of parts) { out.set(b, w); w += b.length; }
+            \\    const s = new globalThis.TextDecoder().decode(out);
+            \\    const h = __sa_num(handle);
+            \\    if (h !== 1 && h !== 2) { return 1; }
+            \\    if (typeof globalThis.process !== "undefined" && globalThis.process.stdout) { (h === 2 ? globalThis.process.stderr : globalThis.process.stdout).write(s); }
+            \\    else { globalThis.console.log(s); }
+            \\    return 0;
+            \\  } catch (e) { return 1; }
+            \\}
+            \\
+
+        );
+        return true;
+    }
     if (std.mem.eql(u8, name, "sa_print_bytes")) {
         try writer.writeAll(
             \\function sa_print_bytes(ptr, len) {
