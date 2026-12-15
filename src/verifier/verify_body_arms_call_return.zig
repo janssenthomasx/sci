@@ -65,7 +65,7 @@ fn scalarPair(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed: *
 }
 
 pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, next: ?*const inst.Instruction, checked: *?effects.ScalarPair, returned: *?effects.ReturnedInput, visit: ?effects.ReadVisit, plain: ?*effects.PlainCall) !?VerifyBodyResult {
-    return armCallWithReadArgument(vb, item, classified, next, checked, returned, visit, plain, null);
+    return armCallWithReadArgument(vb, item, classified, next, checked, returned, visit, plain, null, null);
 }
 
 const ReadArgument = @import("text_schedule.zig").ReadTrail.Argument;
@@ -80,6 +80,7 @@ pub fn armCallWithReadArgument(
     visit: ?effects.ReadVisit,
     plain: ?*effects.PlainCall,
     argument_out: ?*?ReadArgument,
+    pending_input: ?*?@import("text_schedule.zig").PendingReadExits.Input,
 ) !?VerifyBodyResult {
     _ = classified;
     var parsed = parseInstructionCallForLocalizedVerifier(vb.allocator, &vb.metadata.symbols, if (vb.current_scope) |*scope| scope else null, item) catch {
@@ -253,6 +254,14 @@ pub fn armCallWithReadArgument(
         // Capture the actual typed slot only after both the argument read
         // and the selected receiver contract have succeeded.
         if (argument_out) |out| out.* = try ReadArgument.resolved(vb, sig_match, read_argument, destination);
+    }
+
+    // Available only to a pending local observation. Never set checked,
+    // returned, visit or a receiver's signed effect from this candidate.
+    if (pending_input) |out| {
+        if (item.kind == .call and !parsed.is_indirect and builtin_spec == null and
+            parsed.args.len == 1 and parsed.args[0].prefix == .borrow)
+            out.* = @import("text_schedule.zig").PendingReadExits.Input.capture(vb, sig_match, read_argument, destination);
     }
 
     // A pair can refine a call boundary only after its actual argument

@@ -827,6 +827,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
 
     // Capture before the typed arm mutates any live register metadata.
     var borrowed_argument: ?schedule.ReadTrail.Argument = null;
+    var pending_input: ?schedule.PendingReadExits.Input = null;
     const original_view = if (joins.exits) |*gate|
         try schedule.ReadTrail.begin(vb, gate.plan, &vb.instructions[inst_idx])
     else
@@ -916,8 +917,10 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             const next = if (plan != null and inst_idx + 1 < vb.instructions.len) &vb.instructions[inst_idx + 1] else null;
             var returned: ?text_effects.ReturnedInput = null;
             const capture = if (joins.exits) |*gate| schedule.ReadTrail.sends(gate.plan) else false;
+            const observe_prefix = inst_idx == vb.current_function_start + 1 and next != null and
+                text_effects.rule(next.?.kind) == .success_or_early_exit;
             if (try armCall(vb, item, classified, next, &joins.next_question, &returned, evidence.visit, evidence.plain,
-                if (capture) &borrowed_argument else null)) |r| return r;
+                if (capture) &borrowed_argument else null, if (observe_prefix) &pending_input else null)) |r| return r;
             if (joins.next_question) |pair| plan = .{ .scalar_call = pair };
             if (returned) |direct| plan = .{ .returned_input = direct };
         },
@@ -975,6 +978,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         if (original_view) |pending| try pending.committed(vb, step, event.*);
         if (borrowed_argument) |arg| try arg.committed(vb, inst_idx, step, event.*);
     }
+    if (pending_input) |input| read_exits.afterCall(vb, inst_idx, input, delta.changes);
     if (read_exits.* == .observed)
         read_exits.afterAction(vb, inst_idx, if (operand == .binding) operand.binding.id else null);
     try vb.annotated.append(.{

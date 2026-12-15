@@ -628,6 +628,7 @@ pub const ReadTrail = struct {
 pub const PendingReadExits = union(enum) {
     none,
     incomplete,
+    awaiting: Prefix,
     observed: Pair,
 
     const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
@@ -636,7 +637,80 @@ pub const PendingReadExits = union(enum) {
         instruction: *const isa.Instruction,
         view: View,
     };
+    // This is a local observation, not a receipt from the target. Only
+    // the resolved operand accepted by the typed call may open a prefix.
+    pub const Input = struct {
+        issuer: *const regs.CollectResult,
+        declaration: usize,
+        formal: @import("ownership_ledger.zig").Formal,
+        view: View,
+        dest: u32,
+        symbol: u32,
+
+        pub fn capture(vb: *const Context, resolved: ?*const sig.FunctionSig, argument: ?u32, destination: ?u32) ?Input {
+            if (!vb.isOrdinaryTextBody() or !vb.check_exit_leaks) return null;
+            const caller = if (vb.current_sig) |*s| s else return null;
+            const target = resolved orelse return null;
+            if (!caller.return_fallible or caller.params.len != 1 or caller.params[0].cap != .borrow or
+                caller.params[0].ty != .ptr or caller.params[0].nominal != null or
+                target.id == caller.id or target.id >= vb.metadata.sigs.items.len or
+                target != &vb.metadata.sigs.items[target.id] or target.kind != .normal or
+                target.is_ffi_wrapper or target.is_variadic or target.ignored or !target.return_fallible or
+                target.params.len != 1 or target.param_ids.len != 1 or target.params[0].cap != .borrow or
+                target.params[0].ty != .ptr or target.params[0].nominal != null or
+                (target.return_cap orelse .by_value) != .by_value or target.return_nominal != null or
+                target.return_ty != caller.return_ty or !sig.isScalarPrimType(target.return_ty)) return null;
+            const view = View.snapshotFor(vb, true) catch return null;
+            const dest = destination orelse return null;
+            if (argument != view.slot or dest == view.slot or dest >= caller.reg_ids.len or dest >= vb.state.len or
+                vb.state[dest] != 0 or vb.flags[dest] != 0 or vb.origins[dest] != null or vb.locks[dest] != 0 or
+                vb.interior_parent[dest] != null or vb.interior_root[dest] != null or
+                vb.interior_first_child[dest] != null or vb.local_owners.current(dest) != null) return null;
+            return .{
+                .issuer = vb.metadata,
+                .declaration = caller.id,
+                .formal = .{ .declaration = target.id, .symbol = target.param_ids[0] },
+                .view = view,
+                .dest = dest,
+                .symbol = caller.reg_ids[dest],
+            };
+        }
+    };
+
+    const Prefix = struct {
+        input: Input,
+        header: *const isa.Instruction,
+        call: Site,
+        result: regs.RegStateChange,
+        question: *const isa.Instruction,
+    };
+
+    // No prior executable action can be silently skipped in this window.
+    // Capture the actual fresh result, not a register name or a callee's
+    // declaration promise. Do not retain any worker-owned delta slices.
+    pub fn afterCall(self: *PendingReadExits, vb: *const Context, index: usize, input: Input, edits: []const regs.RegStateChange) void {
+        const empty = self.* == .none;
+        self.* = .incomplete;
+        const caller = if (vb.current_sig) |*s| s else return;
+        if (!empty or input.issuer != vb.metadata or input.declaration != caller.id or
+            index != vb.current_function_start + 1 or index + 1 >= vb.instructions.len or
+            vb.instructions[index].kind != .call or effects.rule(vb.instructions[index + 1].kind) != .success_or_early_exit or
+            edits.len != 1 or edits[0].reg != input.dest or edits[0].before != 0 or
+            edits[0].after != vb.state[input.dest] or (edits[0].after & regs.maskOf(.fallible)) == 0 or
+            vb.flags[input.dest] != regs.regFlagEphemeralScalar) return;
+        const view = View.snapshotFor(vb, true) catch return;
+        if (!std.meta.eql(input.view, view)) return;
+        self.* = .{ .awaiting = .{
+            .input = input,
+            .header = &vb.instructions[vb.current_function_start],
+            .call = .{ .instruction = &vb.instructions[index], .view = view },
+            .result = edits[0],
+            .question = &vb.instructions[index + 1],
+        } };
+    }
+
     const Pair = struct {
+        prefix: Prefix,
         issuer: *const regs.CollectResult,
         declaration: usize,
         header: *const isa.Instruction,
@@ -661,13 +735,19 @@ pub const PendingReadExits = union(enum) {
             decl.params[0].ty != .ptr or decl.params[0].nominal != null or
             (decl.return_cap orelse .by_value) != .by_value or decl.return_nominal != null or
             !sig.isScalarPrimType(decl.return_ty)) return;
-        const empty = self.* == .none;
+        const candidate = self.*;
         self.* = .incomplete;
-        if (!empty or !vb.check_exit_leaks or src == dst or src >= vb.flags.len or dst >= vb.state.len or
+        if (candidate != .awaiting or !vb.check_exit_leaks or src == dst or src >= vb.flags.len or dst >= vb.state.len or
             vb.flags[src] != regs.regFlagEphemeralScalar or vb.state[dst] != 0) return;
+        const prefix = candidate.awaiting;
+        if (prefix.input.issuer != vb.metadata or prefix.input.declaration != decl.id or
+            prefix.header != &vb.instructions[vb.current_function_start] or raw != prefix.question or
+            prefix.input.dest != src or prefix.result.reg != src or prefix.result.after != vb.state[src] or
+            src >= decl.reg_ids.len or decl.reg_ids[src] != prefix.input.symbol) return;
         const view = View.snapshotFor(vb, true) catch return;
-        if (src == view.slot or dst == view.slot) return;
+        if (src == view.slot or dst == view.slot or !std.meta.eql(prefix.call.view, view)) return;
         self.* = .{ .observed = .{
+            .prefix = prefix,
             .issuer = vb.metadata,
             .declaration = decl.id,
             .header = &vb.instructions[vb.current_function_start],
@@ -698,7 +778,9 @@ pub const PendingReadExits = union(enum) {
         if (pair.success == null) {
             // The success payload is checked only AFTER its typed write;
             // never read it to manufacture evidence for the other edge.
-            if (raw != pair.early.instruction or vb.state[pair.payload] != regs.maskOf(.active) or
+            if (raw != pair.early.instruction or raw != pair.prefix.question or index == 0 or
+                &vb.instructions[index - 1] != pair.prefix.call.instruction or pair.source != pair.prefix.result.reg or
+                vb.state[pair.payload] != regs.maskOf(.active) or
                 vb.flags[pair.payload] != regs.regFlagEphemeralScalar) {
                 self.* = .incomplete;
                 return;
