@@ -561,6 +561,29 @@ const ReceiverPass = struct {
     metadata: *const CollectResult,
     options: VerifyOptions,
 
+    // Frozen coordinates for the strict preflight only. Do NOT install
+    // these as worker exit plans: this pass cannot sign a final body.
+    coordinates: ?[]const @import("text_effects.zig").ExitPlan = null,
+
+    fn directSink(self: ReceiverPass, decl: *const sig.FunctionSig, i: usize, start: usize, end: usize) !bool {
+        const plans = self.coordinates orelse return false;
+        if (decl.return_fallible or decl.return_nominal != null or
+            (decl.return_cap orelse .by_value) != .by_value or !sig.isScalarPrimType(decl.return_ty)) return false;
+        if (i >= plans.len) return error.WrongTextReceiver;
+        const goal = &plans[i];
+        if (!goal.receivesParameter() or goal.readOnly() or goal.send != null) return false;
+        const receiver = if (goal.receive) |*edge| edge else return error.MissingTextReceiver;
+        if (receiver.relay != null) return false;
+        const starts = self.metadata.function_starts.items;
+        if (starts.len != plans.len or decl.id != i or receiver.target.declaration != i or
+            decl.param_ids.len != 1 or receiver.target.symbol != decl.param_ids[0] or
+            start != starts[i] or start >= end or end > self.instructions.len or
+            end != (if (i + 1 < starts.len) starts[i + 1] else self.instructions.len) or
+            goal.scope.issuer != self.metadata or !std.meta.eql(goal.scope.input, self.instructions[start..end]))
+            return error.WrongTextReceiver;
+        return true;
+    }
+
     fn compatibility(self: ReceiverPass, receivers: *Receivers) !void {
         try receivers.compatibility(self.allocator);
         if (receivers.entries.count() == 0) return;
@@ -581,6 +604,7 @@ const ReceiverPass = struct {
     pub fn check(self: ReceiverPass, i: usize, start: usize, end: usize) !?Receivers.Proof {
         const decl = &self.metadata.sigs.items[i];
         const owner = Receivers.formal(decl);
+        const bound_sink = owner != null and try self.directSink(decl, i, start, end);
         const scalar = if (owner == null) Receivers.scalar(decl) else null;
         const read = owner == null and scalar == null and decl.params.len == 1 and decl.params[0].cap == .borrow;
         if (owner == null and scalar == null and !read) return null;
@@ -593,6 +617,10 @@ const ReceiverPass = struct {
             .ok => |checked| {
                 defer freeAnnotatedSlice(self.allocator, checked.annotated);
                 if (checked.annotated.len != body.len) return null;
+                if (bound_sink) {
+                    for (body, checked.annotated, 0..) |*raw, *row, index|
+                        try schedule.requireTypedSite(decl, raw, row, index == 0);
+                }
                 if (owner) |target| return Receivers.ownedProof(decl, target, checked.annotated);
                 if (read) return Receivers.readProof(decl, checked.annotated);
                 if (Receivers.scalarResult(checked.annotated)) return .{ .scalar = scalar.? };
@@ -774,7 +802,9 @@ fn verifyCore(
     if (planned and selection == .strict) {
         receivers.discard(allocator);
         const selected = selection.strict;
-        try selected.calls.preflight(selected.plans, pass, &receivers);
+        var preflight = pass;
+        preflight.coordinates = selected.plans;
+        try selected.calls.preflight(selected.plans, preflight, &receivers);
         if (selected.calls.slots.len != 0) metadata.checked_receivers = &receivers;
         // Preflight cannot discharge a single final body obligation.
         metadata.exit_plans = selected.plans;

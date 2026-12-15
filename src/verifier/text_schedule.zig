@@ -996,6 +996,22 @@ const ReadWindows = union(enum) {
     }
 };
 
+/// Shared by the strict receiving preflight and the final worker join.
+/// Local slot numbers are meaningful only in the original declaration.
+/// Map a copy; never modify the annotation to make it match the input.
+pub fn requireTypedSite(decl: *const sig.FunctionSig, item: *const isa.Instruction, annotation: *const regs.AnnotatedInstruction, header: bool) !void {
+    var raw = annotation.base;
+    if (!header) {
+        for (&raw.operands) |*op| {
+            if (op.* != .reg) continue;
+            if (op.reg >= decl.reg_ids.len) return error.WrongTextAnnotation;
+            op.* = .{ .reg = decl.reg_ids[op.reg] };
+        }
+    }
+    if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
+    try requireMergedSite(effects.site(item.kind), header, annotation.delta.changes.len, annotation.gas_step_cost);
+}
+
 /// Fixed after the declaration pass, before any body is checked. Admit
 /// only entire modules of local fixed-integer leaves with every
 /// scheduled exit individually discharged. Other
@@ -1245,19 +1261,7 @@ pub const Selection = union(enum) {
                     var joined = effects.ExitPlan.DirectDisposition.Joined.init(plan.issuer.sigs.allocator);
                     defer joined.deinit();
                     for (plan.input[start..end], result.annotated[start..end], 0..) |*item, *annotation, j| {
-                        // The typed walk localizes body operands. Recover
-                        // the exact input symbols from THIS signature,
-                        // without modifying the generator's annotations.
-                        var raw = annotation.base;
-                        if (j != 0) {
-                            for (&raw.operands) |*op| {
-                                if (op.* != .reg) continue;
-                                if (op.reg >= decl.reg_ids.len) return error.WrongTextAnnotation;
-                                op.* = .{ .reg = decl.reg_ids[op.reg] };
-                            }
-                        }
-                        if (!std.meta.eql(item.*, raw)) return error.WrongTextAnnotation;
-                        try requireMergedSite(effects.site(item.kind), j == 0, annotation.delta.changes.len, annotation.gas_step_cost);
+                        try requireTypedSite(decl, item, annotation, j == 0);
                         if (j == 0) continue;
                         if (values != null) {
                             try effects.ExitPlan.ValueDelta.consume(&edits, &pending, item, annotation, &joined);
