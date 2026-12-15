@@ -206,12 +206,12 @@ pub fn verifyBody(
     var next_container_store: ?ContainerStore = null;
     for (vb.instructions, 0..) |*raw_item, inst_idx| {
         if (metadata.text_borrow_params and text_effects.site(raw_item.kind) == .declaration)
-            walk.endBody(joins.closed(), joins.seal());
+            walk.endBody(joins.closed(), activeExitScope(&vb, &joins));
         var event: schedule.Event = .boundary;
         if (try verifyBodyStep(&vb, &joins, raw_item.*, inst_idx, &event, &walk, &next_container_store)) |r| return r;
         if (metadata.text_borrow_params) walk.accept(raw_item, event);
     }
-    if (metadata.text_borrow_params) walk.endBody(joins.closed(), joins.seal());
+    if (metadata.text_borrow_params) walk.endBody(joins.closed(), activeExitScope(&vb, &joins));
 
     if (vb.body_seen and !vb.terminated) {
         // ROUTE-B (S4 trap 1014): a trailing `while true` with no `break`
@@ -474,6 +474,31 @@ test "text try: collect ordinary return state before a new block, not twice at t
     try expect(!returnBeforeBlock(true, .external, false, .label));
     try expect(!returnBeforeBlock(true, .normal, true, .label));
     try expect(!returnBeforeBlock(true, null, false, .label));
+}
+
+/// The terminal walk binds the batch and its exact instruction slice.
+/// Only the worker can still compare the scope that resolved the operands
+/// with the *original* declaration: the signature array may move at join.
+/// No scope escapes this check and a mismatch cannot discharge a body.
+fn activeExitScope(vb: *const VerifyBodyCtx, joins: *const forward.Blocks) ?text_effects.ExitPlan.Scope {
+    const sealed = joins.seal() orelse return null;
+    const gate = if (joins.exits) |*value| value else return null;
+    const current = if (vb.current_sig) |*decl| decl else return null;
+    const locals = if (vb.current_scope) |*scope| scope else return null;
+    if (vb.sig_index == 0 or vb.current_function_start >= vb.instructions.len) return null;
+
+    // sig_index is a module ordinal even when instructions is a worker
+    // slice. Never compare the worker-relative offset to a source line.
+    const ordinal = vb.sig_index - 1;
+    if (ordinal >= vb.metadata.sigs.items.len or ordinal >= vb.metadata.exit_plans.len) return null;
+    const original = &vb.metadata.sigs.items[ordinal];
+    const selected = &vb.metadata.exit_plans[ordinal];
+    if (gate.plan != selected or !std.meta.eql(sealed, selected.scope) or
+        sealed.input.len == 0 or &sealed.input[0] != &vb.instructions[vb.current_function_start] or
+        original.id != ordinal or !std.meta.eql(current.*, original.*) or
+        locals.owns_reg_ids or !std.meta.eql(locals.reg_ids, original.reg_ids) or
+        locals.reg_ids.len != vb.state.len) return null;
+    return sealed;
 }
 
 /// Worker-local, adjacent store -> transfer consistency. Only a real
