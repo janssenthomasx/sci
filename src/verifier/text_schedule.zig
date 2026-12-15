@@ -66,6 +66,7 @@ pub const Span = struct {
     sealed: bool = false,
     // Internal only; never exported in VerifyOk or Handoff.
     read_exits: ReadWindows = .none,
+    read_unknown: PendingReadExits.Unknown = .{},
     // All terminal paths in each worker must have this stronger evidence.
     // A complete ordinary walk may include handoffs, calls or other
     // legitimate exits and is not interchangeable with a local discharge.
@@ -637,6 +638,63 @@ pub const PendingReadExits = union(enum) {
         instruction: *const isa.Instruction,
         view: View,
     };
+    // A resolved call can be a valid ordinary action without having a
+    // provable original read view. Do not collapse that case into "no call".
+    pub const Attempt = union(enum) {
+        none,
+        unbound: ?u32, // a resolved register alone does not establish its source
+        bound: Input,
+    };
+
+    pub fn eligible(vb: *const Context) bool {
+        if (!vb.isOrdinaryTextBody()) return false;
+        const decl = if (vb.current_sig) |*s| s else return false;
+        return decl.return_fallible and decl.params.len == 1 and decl.params[0].cap == .borrow and
+            decl.params[0].ty == .ptr and decl.params[0].nominal == null and
+            (decl.return_cap orelse .by_value) == .by_value and decl.return_nominal == null and
+            sig.isScalarPrimType(decl.return_ty);
+    }
+
+    /// Record the first real site of each outstanding effect in this span.
+    /// Completion of a local return and loss of a partial window are both
+    /// independent of these facts. A missing link can never erase them.
+    const Unknown = struct {
+        const Where = struct {
+            header: *const isa.Instruction,
+            instruction: *const isa.Instruction,
+            local_argument: ?u32,
+        };
+
+        forwarded: ?Where = null,
+        origin: ?Where = null,
+
+        fn any(self: Unknown) bool {
+            return self.forwarded != null or self.origin != null;
+        }
+
+        fn merge(self: *Unknown, child: Unknown) void {
+            if (self.forwarded == null) self.forwarded = child.forwarded;
+            if (self.origin == null) self.origin = child.origin;
+        }
+
+        fn observe(self: *Unknown, vb: *const Context, index: usize, attempt: Attempt) void {
+            const site = Where{
+                .header = &vb.instructions[vb.current_function_start],
+                .instruction = &vb.instructions[index],
+                .local_argument = switch (attempt) {
+                    .none => return,
+                    .unbound => |slot| slot,
+                    .bound => |input| input.view.slot,
+                },
+            };
+            switch (attempt) {
+                .none => return,
+                .unbound => self.merge(.{ .origin = site }),
+                .bound => self.merge(.{ .forwarded = site }),
+            }
+        }
+    };
+
     // This is a local observation, not a receipt from the target. Only
     // the resolved operand accepted by the typed call may open a prefix.
     pub const Input = struct {
@@ -783,12 +841,8 @@ pub const PendingReadExits = union(enum) {
     }
 
     pub fn beforePayload(self: *PendingReadExits, vb: *const Context, raw: *const isa.Instruction, src: u32, dst: u32) void {
-        if (!vb.isOrdinaryTextBody()) return;
-        const decl = if (vb.current_sig) |*s| s else return;
-        if (!decl.return_fallible or decl.params.len != 1 or decl.params[0].cap != .borrow or
-            decl.params[0].ty != .ptr or decl.params[0].nominal != null or
-            (decl.return_cap orelse .by_value) != .by_value or decl.return_nominal != null or
-            !sig.isScalarPrimType(decl.return_ty)) return;
+        if (!eligible(vb)) return;
+        const decl = &vb.current_sig.?;
         const candidate = self.*;
         self.* = .incomplete;
         if (candidate != .awaiting or !vb.check_exit_leaks or src == dst or src >= vb.flags.len or dst >= vb.state.len or
@@ -1151,7 +1205,7 @@ pub const Selection = union(enum) {
                 try Span.requireLocal(sealed, plan.issuer, plan.input);
                 // Even matching local snapshots do not prove the original
                 // borrow crossed a verified call, or what the callee retained.
-                if (sealed.?.read_exits != .none) return error.UnconfirmedTextReadExits;
+                if (sealed.?.read_exits != .none or sealed.?.read_unknown.any()) return error.UnconfirmedTextReadExits;
                 // The collector may have moved its signature array. Only
                 // compare the plan slice here, never its old declarations.
                 if (!std.meta.eql(plan.plans, plan.issuer.exit_plans)) return error.WrongTextSchedule;
@@ -1278,6 +1332,17 @@ pub const Walk = struct {
         return .{ .span = .{ .issuer = issuer, .input = input }, .rest = input };
     }
 
+    // Called only after the typed call has succeeded. The prefix may
+    // subsequently fail to link, or be superseded by another declaration.
+    pub fn readCall(self: *Walk, vb: *const PendingReadExits.Context, index: usize, attempt: PendingReadExits.Attempt, edits: []const regs.RegStateChange) void {
+        self.span.read_unknown.observe(vb, index, attempt);
+        switch (attempt) {
+            .none => {},
+            .unbound => self.read_window = .incomplete,
+            .bound => |input| self.read_window.afterCall(vb, index, input, edits),
+        }
+    }
+
     pub fn accept(self: *Walk, item: *const isa.Instruction, event: Event) void {
         if (self.rest.len == 0 or &self.rest[0] != item) {
             self.span.gap = true;
@@ -1341,6 +1406,7 @@ pub const Walk = struct {
                 self.span.outside.setUnion(child.outside);
                 self.span.pending.setUnion(child.pending);
                 self.span.read_exits.merge(child.read_exits);
+                self.span.read_unknown.merge(child.read_unknown);
                 self.span.gap = self.span.gap or child.gap;
                 self.span.terminal(child.locals == .discharged);
                 return;

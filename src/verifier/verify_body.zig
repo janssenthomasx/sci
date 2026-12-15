@@ -207,7 +207,7 @@ pub fn verifyBody(
         if (metadata.text_borrow_params and text_effects.site(raw_item.kind) == .declaration)
             walk.endBody(joins.closed(), joins.seal());
         var event: schedule.Event = .boundary;
-        if (try verifyBodyStep(&vb, &joins, raw_item.*, inst_idx, &event, &walk.read_window)) |r| return r;
+        if (try verifyBodyStep(&vb, &joins, raw_item.*, inst_idx, &event, &walk)) |r| return r;
         if (metadata.text_borrow_params) walk.accept(raw_item, event);
     }
     if (metadata.text_borrow_params) walk.endBody(joins.closed(), joins.seal());
@@ -475,7 +475,8 @@ test "text try: collect ordinary return state before a new block, not twice at t
     try expect(!returnBeforeBlock(true, null, false, .label));
 }
 
-fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Instruction, inst_idx: usize, event: *schedule.Event, read_exits: *schedule.PendingReadExits) !?VerifyBodyResult {
+fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Instruction, inst_idx: usize, event: *schedule.Event, walk: *schedule.Walk) !?VerifyBodyResult {
+    const read_exits = &walk.read_window;
     var item = raw_item;
     // Consume all adjacent evidence even on skipped or non-body steps.
     // A typed fresh integer copy alone may forward an initialized field.
@@ -827,7 +828,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
 
     // Capture before the typed arm mutates any live register metadata.
     var borrowed_argument: ?schedule.ReadTrail.Argument = null;
-    var pending_input: ?schedule.PendingReadExits.Input = null;
+    var pending_input: schedule.PendingReadExits.Attempt = .none;
     const original_view = if (joins.exits) |*gate|
         try schedule.ReadTrail.begin(vb, gate.plan, &vb.instructions[inst_idx])
     else
@@ -918,7 +919,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
             var returned: ?text_effects.ReturnedInput = null;
             const capture = if (joins.exits) |*gate| schedule.ReadTrail.sends(gate.plan) else false;
             const observe_prefix = inst_idx == vb.current_function_start + 1 and next != null and
-                text_effects.rule(next.?.kind) == .success_or_early_exit;
+                text_effects.rule(next.?.kind) == .success_or_early_exit and schedule.PendingReadExits.eligible(vb);
             if (try armCall(vb, item, classified, next, &joins.next_question, &returned, evidence.visit, evidence.plain,
                 if (capture) &borrowed_argument else null, if (observe_prefix) &pending_input else null)) |r| return r;
             if (joins.next_question) |pair| plan = .{ .scalar_call = pair };
@@ -980,7 +981,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         if (original_view) |pending| try pending.committed(vb, step, event.*);
         if (borrowed_argument) |arg| try arg.committed(vb, inst_idx, step, event.*);
     }
-    if (pending_input) |input| read_exits.afterCall(vb, inst_idx, input, delta.changes);
+    if (pending_input != .none) walk.readCall(vb, inst_idx, pending_input, delta.changes);
     if (read_exits.* == .observed)
         read_exits.afterAction(vb, inst_idx, if (operand == .binding) operand.binding.id else null);
     try vb.annotated.append(.{

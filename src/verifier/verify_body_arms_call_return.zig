@@ -80,7 +80,7 @@ pub fn armCallWithReadArgument(
     visit: ?effects.ReadVisit,
     plain: ?*effects.PlainCall,
     argument_out: ?*?ReadArgument,
-    pending_input: ?*?@import("text_schedule.zig").PendingReadExits.Input,
+    pending_input: ?*@import("text_schedule.zig").PendingReadExits.Attempt,
 ) !?VerifyBodyResult {
     _ = classified;
     var parsed = parseInstructionCallForLocalizedVerifier(vb.allocator, &vb.metadata.symbols, if (vb.current_scope) |*scope| scope else null, item) catch {
@@ -261,7 +261,10 @@ pub fn armCallWithReadArgument(
     if (pending_input) |out| {
         if (item.kind == .call and !parsed.is_indirect and builtin_spec == null and
             parsed.args.len == 1 and parsed.args[0].prefix == .borrow)
-            out.* = @import("text_schedule.zig").PendingReadExits.Input.capture(vb, sig_match, read_argument, destination, parsed.args[0].prefix);
+        {
+            const candidate = @import("text_schedule.zig").PendingReadExits.Input.capture(vb, sig_match, read_argument, destination, parsed.args[0].prefix);
+            out.* = if (candidate) |input| .{ .bound = input } else .{ .unbound = read_argument };
+        }
     }
 
     // A pair can refine a call boundary only after its actual argument
