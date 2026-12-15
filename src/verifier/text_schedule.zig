@@ -1149,8 +1149,8 @@ pub const CheckReadBody = struct {
         scalar_argument: ScalarCall,
         forward: Formal,
         local_handoff,
-        payload_write,
-        scalar_return,
+        payload_write: Operand,
+        scalar_return: Operand,
     };
     const Step = struct {
         instruction: *const isa.Instruction,
@@ -1380,7 +1380,9 @@ pub const CheckReadBody = struct {
                         value.symbol == before.symbol or edit.before != value.state or edit.after != regs.maskOf(.consumed))
                         break :known .unknown;
                     row.terminal = row.used;
-                    break :known .scalar_return;
+                    // Keep the actual pre-consume binding, not the state of
+                    // whichever local happens to be live at the end.
+                    break :known .{ .scalar_return = value };
                 }
                 if (edit.before != 0 or vb.flags[edit.reg] != regs.regFlagEphemeralScalar) break :known .unknown;
                 if (item.kind == .call and attempt == .bound and attempt.bound.issuer == row.issuer and
@@ -1411,7 +1413,11 @@ pub const CheckReadBody = struct {
                 }
                 if (row.early) |cut| {
                     if (cut.instruction == raw and cut.through == row.used and cut.destination == edit.reg and
-                        std.meta.eql(cut.original, before)) break :known .payload_write;
+                        std.meta.eql(cut.original, before))
+                    {
+                        const payload = Operand.take(vb, edit.reg, regs.maskOf(.active)) orelse break :known .unknown;
+                        break :known .{ .payload_write = payload };
+                    }
                 }
                 break :known .unknown;
             };
@@ -1430,6 +1436,23 @@ pub const CheckReadBody = struct {
             row.steps[early.through].effect != .payload_write or row.steps[end].effect != .scalar_return) return false;
         const d = &result.function_sigs[row.declaration];
         if (d.id != row.declaration or !candidate(d) or d.param_ids[0] != row.formal) return false;
+
+        // The short forwarded-loan Pair is not available for a scalar
+        // argument derived from a load. Bind this row's success write to
+        // the next checked return without extending the earlier prefix.
+        // A subsequent redefinition of a slot is never the same value.
+        if (end != early.through + 1) return false;
+        const produced = &row.steps[early.through];
+        const final = &row.steps[end];
+        const value = produced.effect.payload_write;
+        const write = produced.edit orelse return false;
+        const consume = final.edit orelse return false;
+        if (value.slot != early.destination or value.slot >= d.reg_ids.len or
+            d.reg_ids[value.slot] != value.symbol or value.symbol == early.source.symbol or
+            value.symbol == row.formal or !std.meta.eql(value, final.effect.scalar_return) or
+            write.reg != value.slot or write.before != 0 or write.after != value.state or
+            consume.reg != write.reg or consume.before != write.after or consume.after != regs.maskOf(.consumed))
+            return false;
         for (row.steps[0..row.used], 1..) |*step, i| {
             const annotation = &result.annotated[row.first + i];
             if (step.instruction != &row.input[i]) return false;
