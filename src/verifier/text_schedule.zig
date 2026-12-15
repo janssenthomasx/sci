@@ -11,15 +11,25 @@ const sig = @import("../common/signature.zig");
 const ConstDecl = @import("../common/const_decl.zig").ConstDecl;
 const ScalarContext = @import("verify_body_ctx.zig").VerifyBodyCtx;
 
-pub const ScalarUse = enum { value, condition };
+pub const ScalarUse = enum { value, condition, fallible, vacant };
 
-// An independent scalar carries no resource duty or address provenance.
-// The real typed branch adds exactly one extra condition flag.
+// None of these scalar slots may carry a resource duty or address
+// provenance. A vacant success slot must already satisfy this before
+// the typed assignment can clear any of its metadata.
 pub fn independentScalar(vb: *const ScalarContext, at: u32, use: ScalarUse) bool {
     if (at >= vb.state.len) return false;
     const binding = @import("clear_borrow_ctx.zig").liveBinding(vb, at);
-    const flags = regs.regFlagEphemeralScalar | (if (use == .condition) regs.regFlagBranchCondition else @as(u8, 0));
-    return binding.state == regs.maskOf(.active) and binding.flags == flags and
+    const state: u16 = switch (use) {
+        .value, .condition => regs.maskOf(.active),
+        .fallible => regs.maskOf(.fallible),
+        .vacant => 0,
+    };
+    const flags: u8 = switch (use) {
+        .value, .fallible => regs.regFlagEphemeralScalar,
+        .condition => regs.regFlagEphemeralScalar | regs.regFlagBranchCondition,
+        .vacant => 0,
+    };
+    return binding.state == state and binding.flags == flags and
         binding.origins == null and binding.locks == 0 and binding.interior_parent == null and
         binding.interior_root == null and binding.interior_first_child == null and
         vb.interior_next_sibling[at] == null and !vb.interior_offset_known[at] and !vb.alloc_size_known[at] and

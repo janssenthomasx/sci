@@ -223,7 +223,13 @@ pub const Blocks = struct {
             .forget_integers => {
                 if (self.exits) |*exits| switch (plan) {
                     .scalar_call => |pair| try exits.question(vb, raw, pair, .call),
-                    .scalar_unwrap => |pair| try exits.question(vb, raw, pair, .success),
+                    .scalar_unwrap => |pair| {
+                        // The typed unwrap is committed. Its new value is
+                        // independent of the fallible propagation source.
+                        if (!schedule.independentScalar(vb, pair.source, .fallible) or
+                            !schedule.independentScalar(vb, pair.payload, .value)) return error.WrongTextQuestionScalar;
+                        try exits.question(vb, raw, pair, .success);
+                    },
                     else => return error.MissingTextQuestion,
                 };
                 self.integers.deinit(vb.allocator);

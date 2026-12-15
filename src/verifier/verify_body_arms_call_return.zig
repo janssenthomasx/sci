@@ -554,9 +554,14 @@ pub fn armTryWithReadExits(
         return trapReport(.early_return_leak, item, vb.current_function_text, vb.current_is_ffi_wrapper, src_name, maskOf(.fallible), src_mask, "early return would leak live registers", null);
     }
 
-    // Both the early ledger and the full register scan succeeded. Record
-    // this successor while the success-only destination is still fresh.
-    if (exits) |gate| try gate.question(vb, raw, pair orelse return error.MissingTextQuestion, .early);
+    // Both the early ledger and the full register scan succeeded. Seal
+    // this successor before assignment can clear destination metadata.
+    if (exits) |gate| {
+        const checked = pair orelse return error.MissingTextQuestion;
+        if (!schedule.independentScalar(vb, src_id, .fallible) or
+            !schedule.independentScalar(vb, dst_id, .vacant)) return error.WrongTextQuestionScalar;
+        try gate.question(vb, raw, checked, .early);
+    }
     // The existing early-exit register scan already succeeded. Capture
     // only what was observed here, before assignValue creates the payload.
     if (read_exits) |record| record.beforePayload(vb, raw, src_id, dst_id);
