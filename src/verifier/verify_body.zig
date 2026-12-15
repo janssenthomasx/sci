@@ -56,7 +56,7 @@ const armNative = @import("verify_body_arms_assign_branch.zig").armNative;
 const armJmp = @import("verify_body_arms_assign_branch.zig").armJmp;
 const armBr = @import("verify_body_arms_assign_branch.zig").armBr;
 const armBrNull = @import("verify_body_arms_assign_branch.zig").armBrNull;
-const armCall = @import("verify_body_arms_call_return.zig").armCall;
+const armCall = @import("verify_body_arms_call_return.zig").armCallWithReadArgument;
 const armTry = @import("verify_body_arms_call_return.zig").armTryWithReadExits;
 const armReturn = @import("verify_body_arms_call_return.zig").armReturn;
 const armVaStart = @import("verify_body_arms_call_return.zig").armVaStart;
@@ -826,6 +826,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         null;
 
     // Capture before the typed arm mutates any live register metadata.
+    var borrowed_argument: ?schedule.ReadTrail.Argument = null;
     const original_view = if (joins.exits) |*gate|
         try schedule.ReadTrail.begin(vb, gate.plan, &vb.instructions[inst_idx])
     else
@@ -914,7 +915,9 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         .call, .call_indirect, .panic, .panic_msg => {
             const next = if (plan != null and inst_idx + 1 < vb.instructions.len) &vb.instructions[inst_idx + 1] else null;
             var returned: ?text_effects.ReturnedInput = null;
-            if (try armCall(vb, item, classified, next, &joins.next_question, &returned, evidence.visit, evidence.plain)) |r| return r;
+            const capture = if (joins.exits) |*gate| schedule.ReadTrail.sends(gate.plan) else false;
+            if (try armCall(vb, item, classified, next, &joins.next_question, &returned, evidence.visit, evidence.plain,
+                if (capture) &borrowed_argument else null)) |r| return r;
             if (joins.next_question) |pair| plan = .{ .scalar_call = pair };
             if (returned) |direct| plan = .{ .returned_input = direct };
         },
@@ -970,6 +973,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         };
         event.* = try joins.step(vb, &vb.instructions[inst_idx], &item, step, previous_field);
         if (original_view) |pending| try pending.committed(vb, step, event.*);
+        if (borrowed_argument) |arg| try arg.committed(vb, inst_idx, step, event.*);
     }
     if (read_exits.* == .observed)
         read_exits.afterAction(vb, inst_idx, if (operand == .binding) operand.binding.id else null);

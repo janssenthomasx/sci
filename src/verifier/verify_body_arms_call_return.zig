@@ -65,6 +65,22 @@ fn scalarPair(vb: *const VerifyBodyCtx, item: *const inst.Instruction, parsed: *
 }
 
 pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine, next: ?*const inst.Instruction, checked: *?effects.ScalarPair, returned: *?effects.ReturnedInput, visit: ?effects.ReadVisit, plain: ?*effects.PlainCall) !?VerifyBodyResult {
+    return armCallWithReadArgument(vb, item, classified, next, checked, returned, visit, plain, null);
+}
+
+const ReadArgument = @import("text_schedule.zig").ReadTrail.Argument;
+
+pub fn armCallWithReadArgument(
+    vb: *VerifyBodyCtx,
+    item: inst.Instruction,
+    classified: classifier.ClassifiedLine,
+    next: ?*const inst.Instruction,
+    checked: *?effects.ScalarPair,
+    returned: *?effects.ReturnedInput,
+    visit: ?effects.ReadVisit,
+    plain: ?*effects.PlainCall,
+    argument_out: ?*?ReadArgument,
+) !?VerifyBodyResult {
     _ = classified;
     var parsed = parseInstructionCallForLocalizedVerifier(vb.allocator, &vb.metadata.symbols, if (vb.current_scope) |*scope| scope else null, item) catch {
         return trapReport(.forbidden_syntax, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "invalid call syntax", null);
@@ -232,8 +248,12 @@ pub fn armCall(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
         }
     }
 
-    if (visit) |read| if (!read.matchesCall(&parsed, sig_match, read_argument, destination))
-        return error.WrongTextReceiver;
+    if (visit) |read| {
+        if (!read.matchesCall(&parsed, sig_match, read_argument, destination)) return error.WrongTextReceiver;
+        // Capture the actual typed slot only after both the argument read
+        // and the selected receiver contract have succeeded.
+        if (argument_out) |out| out.* = try ReadArgument.resolved(vb, sig_match, read_argument, destination);
+    }
 
     // A pair can refine a call boundary only after its actual argument
     // passed the typed checks, and only for two proved fresh destinations.

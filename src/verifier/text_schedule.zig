@@ -356,7 +356,10 @@ fn requireMergedSite(site: effects.Site, header: bool, edits: usize, cost: u32) 
 /// callers share its resolved leaf. No row outlives Selection.finish.
 pub const ReadTrail = struct {
     declaration: usize,
-    events: [2]?Transition = .{ null, null },
+    history: union(enum) {
+        leaf: [2]?Transition,
+        caller: [2]?Invocation,
+    },
 
     const borrow = @import("clear_borrow_ctx.zig");
     const Context = @import("verify_body_ctx.zig").VerifyBodyCtx;
@@ -400,21 +403,163 @@ pub const ReadTrail = struct {
         after: View,
     };
 
+    const ledger = @import("ownership_ledger.zig");
+    const Generation = @TypeOf(@as(ledger.Ref, undefined).generation);
+
+    /// Pending only within this typed arm. Its Session pointer must not be
+    /// retained by the declaration or compared with a callee Session.
+    pub const Argument = struct {
+        owner: ledger.Ledger.Single,
+        formal: ledger.Formal,
+        destination: u32,
+
+        pub fn resolved(vb: *const Context, target: ?*const sig.FunctionSig, argument: ?u32, destination: ?u32) !Argument {
+            const callee = target orelse return error.MissingTextReadArgument;
+            const at = argument orelse return error.MissingTextReadArgument;
+            const dest = destination orelse return error.MissingTextReadArgument;
+            if (callee.return_fallible or callee.params.len != 1 or callee.param_ids.len != 1 or
+                callee.params[0].cap != .borrow or at == dest) return error.WrongTextReadArgument;
+            const owner = ledger.Ledger.Single.captureAt(&vb.local_owners, .heap, at) orelse
+                return error.MissingTextReadArgument;
+            if (try vb.local_owners.directCount(owner.ref) != 0) return error.WrongTextReadArgument;
+            return .{
+                .owner = owner,
+                .formal = .{ .declaration = callee.id, .symbol = callee.param_ids[0] },
+                .destination = dest,
+            };
+        }
+
+        pub fn committed(self: Argument, vb: *const Context, index: usize, action: effects.LocalPlan, event: Event) !void {
+            if (event != .step or action != .inspect or action.inspect.field == null) return error.WrongTextReadArgument;
+            const decl = if (vb.current_sig) |*d| d else return error.MissingTextReadArgument;
+            const row = find(vb.metadata.read_trails, decl.id) orelse return error.MissingTextReadArgument;
+            if (row.history != .caller or index <= vb.current_function_start or vb.instructions[index].kind != .call)
+                return error.WrongTextReadArgument;
+            const at = self.owner.ref.place;
+            const live = ledger.Ledger.Single.captureAt(&vb.local_owners, .heap, at) orelse return error.MissingTextReadArgument;
+            if (!live.ref.same(self.owner.ref) or live.root != self.owner.root or try vb.local_owners.directCount(live.ref) != 0)
+                return error.WrongTextReadArgument;
+            if (at >= decl.reg_ids.len or self.destination >= decl.reg_ids.len) return error.WrongTextReadArgument;
+            const slots = &row.history.caller;
+            const ordinal: usize = if (slots[0] == null) 0 else 1;
+            if (slots[ordinal] != null) return error.WrongTextReadArgument;
+            slots[ordinal] = .{
+                .issuer = vb.metadata,
+                .header = &vb.instructions[vb.current_function_start],
+                .instruction = &vb.instructions[index],
+                .offset = index - vb.current_function_start,
+                .formal = self.formal,
+                .place = at,
+                .symbol = decl.reg_ids[at],
+                .root = live.root,
+                .generation = live.ref.generation,
+                .destination = self.destination,
+                .result_symbol = decl.reg_ids[self.destination],
+            };
+        }
+    };
+
+    const Invocation = struct {
+        issuer: *const regs.CollectResult,
+        header: *const isa.Instruction,
+        instruction: *const isa.Instruction,
+        offset: usize,
+        formal: ledger.Formal,
+        place: u32,
+        symbol: u32,
+        root: ledger.ResourceId,
+        generation: Generation,
+        destination: u32,
+        result_symbol: u32,
+
+        // The existing DAG has resolved the independent body first. Only
+        // this edge can link its actual owner to that leaf's original view.
+        fn require(self: Invocation, issuer: *const regs.CollectResult, result: *const regs.VerifyOk, id: usize, edge: anytype, ordinal: usize) !void {
+            const input = issuer.exit_plans[id].scope.input;
+            const decl = &result.function_sigs[id];
+            if (self.issuer != issuer or self.header != &input[0] or self.offset >= input.len or
+                self.instruction != &input[self.offset] or self.instruction.kind != .call or
+                self.place >= decl.reg_ids.len or decl.reg_ids[self.place] != self.symbol or
+                self.destination >= decl.reg_ids.len or decl.reg_ids[self.destination] != self.result_symbol or
+                edge.caller != id or edge.ordinal != ordinal or edge.relay != null or !std.meta.eql(edge.target, self.formal))
+                return error.WrongTextReadArgument;
+            const point = edge.point orelse return error.MissingTextReadArgument;
+            if (point.call != self.offset or point.root != self.place) return error.WrongTextReadArgument;
+            const proof = edge.proof orelse return error.MissingTextReadArgument;
+            if (proof.final != .claimed) return error.MissingTextReadArgument;
+            const claim = &proof.final.claimed;
+            if (claim.via != null or claim.source.effect != .observes or claim.actual.edge != edge or
+                claim.actual.root != self.root or claim.actual.generation != self.generation) return error.WrongTextReadArgument;
+            const callee = find(issuer.read_trails, self.formal.declaration) orelse return error.MissingTextReadView;
+            if (callee.history != .leaf) return error.WrongTextReadView;
+            const read = callee.history.leaf[0] orelse return error.MissingTextReadView;
+            const end = callee.history.leaf[1] orelse return error.MissingTextReadView;
+            if (read.issuer != issuer or read.before.symbol != self.formal.symbol or end.after.symbol != self.formal.symbol)
+                return error.WrongTextReadView;
+            const index = issuer.function_starts.items[id] + self.offset;
+            const annotation = &result.annotated[index];
+            if (annotation.base.kind != .call) return error.WrongTextReadArgument;
+            var result_seen = false;
+            for (annotation.delta.changes) |edit| {
+                if (edit.reg == self.place) return error.WrongTextReadArgument;
+                if (edit.reg == self.destination) {
+                    if (result_seen or edit.before != 0 or edit.after != regs.maskOf(.active))
+                        return error.WrongTextReadArgument;
+                    result_seen = true;
+                }
+            }
+            if (!result_seen) return error.MissingTextReadArgument;
+        }
+    };
+
+    fn requireLinks(issuer: *const regs.CollectResult, result: *const regs.VerifyOk) !void {
+        for (issuer.read_trails) |*row| {
+            if (row.history != .caller) continue;
+            const goal = &issuer.exit_plans[row.declaration];
+            const edge = if (goal.send) |*e| e else return error.MissingTextReadArgument;
+            const first = row.history.caller[0] orelse return error.MissingTextReadArgument;
+            try first.require(issuer, result, row.declaration, edge, 0);
+            if (goal.following) |*next| {
+                const second = row.history.caller[1] orelse return error.MissingTextReadArgument;
+                if (second.offset <= first.offset) return error.WrongTextReadArgument;
+                try second.require(issuer, result, row.declaration, next, 1);
+            } else if (row.history.caller[1] != null) return error.WrongTextReadArgument;
+        }
+    }
+
+    fn find(rows: []ReadTrail, id: usize) ?*ReadTrail {
+        var range = rows;
+        while (range.len != 0) {
+            const mid = range.len / 2;
+            const row = &range[mid];
+            if (row.declaration == id) return row;
+            range = if (row.declaration < id) range[mid + 1 ..] else range[0..mid];
+        }
+        return null;
+    }
+
     fn applies(goal: *const effects.ExitPlan) bool {
         return goal.receivesParameter() and goal.readOnly();
+    }
+
+    pub fn sends(goal: *const effects.ExitPlan) bool {
+        return goal.send != null and !goal.receivesParameter() and goal.readOnly();
     }
 
     pub fn allocate(allocator: std.mem.Allocator, plans: []const effects.ExitPlan) ![]ReadTrail {
         var count: usize = 0;
         for (plans) |*goal| {
-            if (applies(goal)) count += 1;
+            if (applies(goal) or sends(goal)) count += 1;
         }
         if (count == 0) return &.{};
         const rows = try allocator.alloc(ReadTrail, count);
         var next: usize = 0;
         for (plans, 0..) |*goal, i| {
-            if (!applies(goal)) continue;
-            rows[next] = .{ .declaration = i };
+            if (!applies(goal) and !sends(goal)) continue;
+            rows[next] = .{
+                .declaration = i,
+                .history = if (applies(goal)) .{ .leaf = .{ null, null } } else .{ .caller = .{ null, null } },
+            };
             next += 1;
         }
         return rows;
@@ -433,9 +578,9 @@ pub const ReadTrail = struct {
                 .return_ => if (event == .settled and action == .scalar_result) 1 else return error.WrongTextReadView,
                 else => return error.WrongTextReadView,
             };
-            if (self.row.events[index] != null or (index == 1 and self.row.events[0] == null))
+            if (self.row.history.leaf[index] != null or (index == 1 and self.row.history.leaf[0] == null))
                 return error.WrongTextReadView;
-            self.row.events[index] = .{
+            self.row.history.leaf[index] = .{
                 .issuer = vb.metadata,
                 .header = &vb.instructions[vb.current_function_start],
                 .instruction = self.raw,
@@ -450,14 +595,9 @@ pub const ReadTrail = struct {
         const id = if (vb.current_sig) |*decl| decl.id else return error.MissingTextReadView;
         if (id >= vb.metadata.exit_plans.len or goal != &vb.metadata.exit_plans[id]) return error.WrongTextReadView;
         // Only immutable declaration indices are shared across workers.
-        var range = vb.metadata.read_trails;
-        while (range.len != 0) {
-            const mid = range.len / 2;
-            const row = &range[mid];
-            if (row.declaration == id) return .{ .row = row, .raw = raw, .before = try View.snapshot(vb) };
-            range = if (row.declaration < id) range[mid + 1 ..] else range[0..mid];
-        }
-        return error.MissingTextReadView;
+        const row = find(vb.metadata.read_trails, id) orelse return error.MissingTextReadView;
+        if (row.history != .leaf) return error.WrongTextReadView;
+        return .{ .row = row, .raw = raw, .before = try View.snapshot(vb) };
     }
 
     /// The outer merge checks every localized operand against its original
@@ -467,7 +607,7 @@ pub const ReadTrail = struct {
         if (self.declaration != decl.id or decl.return_fallible or decl.params.len != 1 or decl.param_ids.len != 1 or
             decl.params[0].cap != .borrow or input.len != 3 or annotated.len != input.len) return error.WrongTextReadView;
         var previous: ?View = null;
-        for (&self.events, 1..) |entry, j| {
+        for (&self.history.leaf, 1..) |entry, j| {
             const row = entry orelse return error.MissingTextReadView;
             if (row.issuer != issuer or row.header != &input[0] or row.instruction != &input[j] or
                 annotated[j].base.kind != row.instruction.kind) return error.WrongTextReadView;
@@ -867,9 +1007,14 @@ pub const Selection = union(enum) {
                     if (!edits.complete()) return error.WrongTextValueDelta;
                     try plan.plans[i].requireSharedTrace();
                     try plan.plans[i].requireLoopTrace();
-                    if (ReadTrail.applies(goal)) {
+                    if (ReadTrail.applies(goal) or ReadTrail.sends(goal)) {
                         if (remaining_reads.len == 0) return error.MissingTextReadView;
-                        try remaining_reads[0].requireMerged(plan.issuer, decl, plan.input[start..end], result.annotated[start..end]);
+                        const row = &remaining_reads[0];
+                        if (row.declaration != i) return error.WrongTextReadView;
+                        if (ReadTrail.applies(goal)) {
+                            if (row.history != .leaf) return error.WrongTextReadView;
+                            try row.requireMerged(plan.issuer, decl, plan.input[start..end], result.annotated[start..end]);
+                        } else if (row.history != .caller) return error.WrongTextReadArgument;
                         remaining_reads = remaining_reads[1..];
                     }
                 }
@@ -879,6 +1024,7 @@ pub const Selection = union(enum) {
                 // match. Follow the pre-bound dependencies, not declaration
                 // order or worker completion order.
                 if (!plan.calls.resolve(plan.issuer, plan.input, result)) return error.MissingTextReceiver;
+                try ReadTrail.requireLinks(plan.issuer, result);
                 return .{ .strict = .{
                     .input = plan.input,
                     .annotated = result.annotated,
