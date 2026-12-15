@@ -253,6 +253,18 @@ pub export fn sa_string_last_byte(hay_ptr: ?[*]const u8, hay_len: u64, from: u64
     return @as(i32, @intCast(hit));
 }
 
+/// Relative single-byte index (Muse 54671): newline Index in
+/// dense-hit scans paid index_rel -> index_of dispatch
+/// (~32ns/hit) for a line-length memchr. Direct scalar search
+/// from `from`, relative result, -1 absent, from > hay_len -1.
+pub export fn sa_string_index_byte(hay_ptr: ?[*]const u8, hay_len: u64, from: u64, byte: u64) i32 {
+    if (from > hay_len) return -1;
+    const hay = constBytes(hay_ptr, hay_len) catch return -1;
+    const start: usize = @as(usize, @intCast(from));
+    const hit = std.mem.indexOfScalarPos(u8, hay, start, @truncate(byte)) orelse return -1;
+    return @as(i32, @intCast(hit - start));
+}
+
 inline fn skipCacheLookup(caches: *SkipCaches, ndl: []const u8) ?*SkipCache {
     if (skipCacheHit(&caches.slots[caches.mru], ndl)) {
         return &caches.slots[caches.mru];
