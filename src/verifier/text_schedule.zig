@@ -9,6 +9,22 @@ const Rules = std.enums.EnumSet(effects.Rule);
 const regs = @import("reg_state_change.zig");
 const sig = @import("../common/signature.zig");
 const ConstDecl = @import("../common/const_decl.zig").ConstDecl;
+const ScalarContext = @import("verify_body_ctx.zig").VerifyBodyCtx;
+
+pub const ScalarUse = enum { value, condition };
+
+// An independent scalar carries no resource duty or address provenance.
+// The real typed branch adds exactly one extra condition flag.
+pub fn independentScalar(vb: *const ScalarContext, at: u32, use: ScalarUse) bool {
+    if (at >= vb.state.len) return false;
+    const binding = @import("clear_borrow_ctx.zig").liveBinding(vb, at);
+    const flags = regs.regFlagEphemeralScalar | (if (use == .condition) regs.regFlagBranchCondition else @as(u8, 0));
+    return binding.state == regs.maskOf(.active) and binding.flags == flags and
+        binding.origins == null and binding.locks == 0 and binding.interior_parent == null and
+        binding.interior_root == null and binding.interior_first_child == null and
+        vb.interior_next_sibling[at] == null and !vb.interior_offset_known[at] and !vb.alloc_size_known[at] and
+        vb.local_owners.current(at) == null;
+}
 
 /// Selected *after* commit. A request for more evidence is not an empty
 /// step. Only the ordinary branch machinery may promote an edge; only
@@ -396,19 +412,6 @@ pub const ReadTrail = struct {
         }
     };
 
-    // The active mask alone also describes values that can carry an
-    // ownership duty or an alias. Both ends of a known read edge require
-    // the actual typed, independent scalar, not a declaration promise.
-    fn independentScalar(vb: *const Context, at: u32) bool {
-        if (at >= vb.state.len) return false;
-        const binding = borrow.liveBinding(vb, at);
-        return binding.state == regs.maskOf(.active) and binding.flags == regs.regFlagEphemeralScalar and
-            binding.origins == null and binding.locks == 0 and binding.interior_parent == null and
-            binding.interior_root == null and binding.interior_first_child == null and
-            vb.interior_next_sibling[at] == null and !vb.interior_offset_known[at] and !vb.alloc_size_known[at] and
-            vb.local_owners.current(at) == null;
-    }
-
     // The read formal and the scalar result are different obligations.
     // No edit on the formal cannot stand in for a present result edit.
     const ValueSite = union(enum) {
@@ -440,7 +443,7 @@ pub const ReadTrail = struct {
             if (slot == view.slot or slot >= decl.reg_ids.len or slot >= vb.state.len or
                 edits.len != 1 or edits[0].reg != slot or edits[0].after != vb.state[slot])
                 return error.WrongTextReadView;
-            if (item.kind == .load and !independentScalar(vb, slot)) return error.WrongTextReadView;
+            if (item.kind == .load and !independentScalar(vb, slot, .value)) return error.WrongTextReadView;
             const fact = Binding{ .symbol = decl.reg_ids[slot], .edit = edits[0] };
             return if (item.kind == .load) .{ .loaded = fact } else .{ .returned = fact };
         }
@@ -541,7 +544,7 @@ pub const ReadTrail = struct {
             if (at >= decl.reg_ids.len or self.destination >= decl.reg_ids.len)
                 return error.WrongTextReadArgument;
             try requireCallWrite(item, at, self.destination, edits);
-            if (!independentScalar(vb, self.destination)) return error.WrongTextReadArgument;
+            if (!independentScalar(vb, self.destination, .value)) return error.WrongTextReadArgument;
             const slots = &row.history.caller;
             const ordinal: usize = if (slots[0] == null) 0 else 1;
             if (slots[ordinal] != null) return error.WrongTextReadArgument;

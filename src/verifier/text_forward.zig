@@ -241,9 +241,19 @@ pub const Blocks = struct {
                 return if (settled) .settled else .needs;
             },
             .needs, .boundary => return pendingStep(vb),
-            .successors => if (item.kind != .jmp and
-                (item.kind != .br or vb.flags[item.operands[0].reg] & regs.regFlagEphemeralScalar == 0))
-                return pendingStep(vb),
+            .successors => if (item.kind != .jmp) {
+                if (item.kind != .br) return pendingStep(vb);
+                const condition = item.operands[0];
+                if (condition != .reg or condition.reg >= vb.flags.len) return pendingStep(vb);
+                if (self.exits != null) {
+                    // A scalar bit alone says nothing about associated
+                    // address metadata or ownership. Require the actual
+                    // branch value before submitting either successor.
+                    if (!schedule.independentScalar(vb, condition.reg, .condition)) return error.WrongTextSuccessor;
+                } else if (vb.flags[condition.reg] & regs.regFlagEphemeralScalar == 0) {
+                    return pendingStep(vb);
+                }
+            },
         }
         // Validate the entire backedge before either arm can be forwarded,
         // even when the exit is the first successor.
