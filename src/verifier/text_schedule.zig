@@ -1181,6 +1181,93 @@ pub const CheckReadBody = struct {
     incoming: ?*const isa.Instruction = null,
     multiple_senders: bool = false,
 
+    // A compatibility receiver can expose one real scalar return before
+    // its typed body is freed. Keep coordinates and numeric facts only.
+    // The temporary body, text, metadata and signatures are not retained.
+    // This table belongs to one synchronous explicit check invocation.
+    pub const ScalarReturns = struct {
+        const Location = struct {
+            formal: Formal,
+            header: usize,
+            ordinary_return: usize,
+            param_ty: sig.PrimType,
+            result_ty: sig.PrimType,
+            edit: ?regs.RegStateChange,
+        };
+        sites: [max_bodies]Location = undefined,
+        count: usize = 0,
+        truncated: bool = false,
+
+        pub fn capture(self: *ScalarReturns, decl: *const sig.FunctionSig, start: usize, body: []const isa.Instruction, typed: []const regs.AnnotatedInstruction) void {
+            if (self.truncated or body.len != 2 or typed.len != 2 or body[1].kind != .return_ or
+                decl.params.len != 1 or !valueTarget(decl, decl.params[0].ty, decl.return_ty)) return;
+            requireTypedSite(decl, &body[0], &typed[0], true) catch return;
+            requireTypedSite(decl, &body[1], &typed[1], false) catch return;
+            const changes = typed[1].delta.changes;
+            if (changes.len > 1) return;
+            if (self.count == self.sites.len) {
+                // Never resolve just the prefix of an oversized table.
+                self.truncated = true;
+                return;
+            }
+            self.sites[self.count] = .{
+                .formal = .{ .declaration = decl.id, .symbol = decl.param_ids[0] },
+                .header = start,
+                .ordinary_return = start + 1,
+                .param_ty = decl.params[0].ty,
+                .result_ty = decl.return_ty,
+                .edit = if (changes.len == 1) changes[0] else null,
+            };
+            self.count += 1;
+        }
+
+        fn locate(self: *const ScalarReturns, row: *const CheckReadBody, call: ScalarCall, input: []const isa.Instruction, checked: *const regs.VerifyOk) ?Location {
+            if (self.truncated or checked.annotated.len != input.len) return null;
+            const id = call.source.formal.declaration;
+            const starts = row.issuer.function_starts.items;
+            if (id >= checked.function_sigs.len or id >= starts.len or id == row.declaration) return null;
+            const d = &checked.function_sigs[id];
+            const end = if (id + 1 < starts.len) starts[id + 1] else input.len;
+            var found: ?Location = null;
+            for (self.sites[0..self.count]) |site| {
+                if (site.formal.declaration != id) continue;
+                if (found != null or d.id != id or !std.meta.eql(site.formal, call.source.formal) or
+                    !valueTarget(d, site.param_ty, site.result_ty) or d.param_ids[0] != site.formal.symbol or
+                    site.header != starts[id] or site.header >= input.len or &input[site.header] != call.source.target_header or
+                    site.ordinary_return >= input.len or site.ordinary_return + 1 != end or
+                    input[site.ordinary_return].kind != .return_) return null;
+                const actual = &checked.annotated[site.ordinary_return];
+                requireTypedSite(d, &input[site.ordinary_return], actual, false) catch return null;
+                const edits = actual.delta.changes;
+                if (site.edit) |saved| {
+                    if (edits.len != 1 or !std.meta.eql(edits[0], saved)) return null;
+                } else if (edits.len != 0) return null;
+                found = site;
+            }
+            return found;
+        }
+
+        // A checked return is an independently located action, not evidence
+        // for the caller's early edge. There is no second callee exit in
+        // this two-instruction receiver, even if its type is fallible.
+        pub fn report(self: *const ScalarReturns, rows: []const CheckReadBody, reporter: regs.VerifyStageReporter, input: []const isa.Instruction, checked: *const regs.VerifyOk) void {
+            for (rows) |*row| {
+                if (row.gap or row.unknownAction() or row.multiple_senders) continue;
+                for (row.steps[0..row.used], 1..) |*step, offset| {
+                    if (step.effect != .scalar_argument) continue;
+                    const at = row.first + offset;
+                    const site = self.locate(row, step.effect.scalar_argument, input, checked) orelse {
+                        reporter.report(if (self.truncated) "text_read_unproved_scalar_limit" else "text_read_unproved_scalar_unknown", at, input.len);
+                        continue;
+                    };
+                    reporter.report("text_read_unproved_scalar_call", at, input.len);
+                    reporter.report("text_read_unproved_scalar_declaration", site.header, input.len);
+                    reporter.report("text_read_unproved_scalar_return_only", site.ordinary_return, input.len);
+                }
+            }
+        }
+    };
+
     // Kept only during this check. There is no "complete" state: a
     // positionally complete row still says nothing about remote effects.
     pub const Observation = struct {

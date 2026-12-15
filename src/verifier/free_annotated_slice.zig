@@ -564,6 +564,8 @@ const ReceiverPass = struct {
     // Frozen coordinates for the strict preflight only. Do NOT install
     // these as worker exit plans: this pass cannot sign a final body.
     coordinates: ?[]const @import("text_effects.zig").ExitPlan = null,
+    // Optional diagnostic sink, never installed on a selected strict plan.
+    scalar_returns: ?*schedule.CheckReadBody.ScalarReturns = null,
 
     fn directSink(self: ReceiverPass, decl: *const sig.FunctionSig, i: usize, start: usize, end: usize) !bool {
         const plans = self.coordinates orelse return false;
@@ -623,7 +625,10 @@ const ReceiverPass = struct {
                 }
                 if (owner) |target| return Receivers.ownedProof(decl, target, checked.annotated);
                 if (read) return Receivers.readProof(decl, checked.annotated);
-                if (Receivers.scalarResult(checked.annotated)) return .{ .scalar = scalar.? };
+                if (Receivers.scalarResult(checked.annotated)) {
+                    if (self.scalar_returns) |notes| notes.capture(decl, start, body, checked.annotated);
+                    return .{ .scalar = scalar.? };
+                }
                 return null;
             },
         }
@@ -805,6 +810,7 @@ fn verifyCore(
     const selection = if (planned) try schedule.Selection.choose(&metadata, instructions, const_decls, options.default_immutable) else {};
     defer if (planned) selection.deinit(allocator);
     defer allocator.free(metadata.read_trails);
+    var scalar_returns: schedule.CheckReadBody.ScalarReturns = .{};
     const pass = ReceiverPass{
         .allocator = allocator,
         .instructions = instructions,
@@ -812,6 +818,10 @@ fn verifyCore(
         .const_decls = const_decls,
         .metadata = &metadata,
         .options = options,
+        .scalar_returns = if (planned and request != null and selection == .compatibility and options.stage_reporter != null)
+            &scalar_returns
+        else
+            null,
     };
     if (planned and selection == .strict) {
         receivers.discard(allocator);
@@ -827,8 +837,8 @@ fn verifyCore(
         try pass.compatibility(&receivers);
         if (receivers.entries.count() != 0) metadata.checked_receivers = &receivers;
     }
-    // The independently selected route is final before collecting any
-    // negative evidence. No observer runs during a receiver preflight.
+    // Receiver notes contain no worker body. Install read-body rows
+    // only after preflight, for the ordinary declaration workers.
     const read_observation: schedule.CheckReadBody.Observation = if (planned and request != null and selection == .compatibility)
         schedule.CheckReadBody.reserve(allocator, &metadata, instructions)
     else
@@ -924,8 +934,10 @@ fn verifyCore(
                 }
                 // A schedule status describes the ordinary verifier walk,
                 // not observation coverage or a borrowed-call permit.
-                if (planned and request != null and admission == .compatibility)
+                if (planned and request != null and admission == .compatibility) {
                     read_observation.report(reporter, instructions.len);
+                    scalar_returns.report(read_observation.rows, reporter, instructions, &checked);
+                }
                 reporter.report("after_finalize", owned_body.annotated.len, instructions.len);
             }
             if (planned) return .{ .ok = .{ .checked = checked, .admission = admission } };
