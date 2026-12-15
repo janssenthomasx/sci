@@ -466,6 +466,16 @@ fn currentOwnerLoan(exit: ExitKind, decl: *const sig.FunctionSig, view: LabelSta
     return owner.state == maskOf(.locked_read) or owner.state == maskOf(.locked_mut);
 }
 
+/// A plain, unaliased owner (no view, FFI loan, interior link, raw or
+/// stack flag) whose current path state is exactly Active. At an early
+/// (`?`) exit such a register still carries its release duty.
+fn earlyExitPlainOwnerLive(vb: *const VerifyBodyCtx, idx: usize, mask: u16, flags: u8) bool {
+    if (mask != maskOf(.active) or flags != 0) return false;
+    if (vb.origins[idx] != null or vb.locks[idx] != 0) return false;
+    if (vb.interior_parent[idx] != null or vb.interior_root[idx] != null or vb.interior_first_child[idx] != null) return false;
+    return true;
+}
+
 /// Use the same live register, declaration, lock count and child links
 /// at both exits. Keep the existing path-specific exceptions explicit.
 pub fn exitRegisterSettled(vb: *const VerifyBodyCtx, idx: usize, exit: ExitKind) bool {
@@ -505,6 +515,14 @@ pub fn exitRegisterSettled(vb: *const VerifyBodyCtx, idx: usize, exit: ExitKind)
     if (exit != .early and (flags & regFlagBranchCondition) != 0) return true;
     if (isStackAllocated(vb.flags, vb.origins, vb.state, @intCast(idx))) return true;
     if (idx >= vb.consumed_in_function.len or !vb.consumed_in_function[idx]) return false;
+    // ERR-PATH CLEANUP (hark stage2 item 4): consumed_in_function is a
+    // whole-function pre-scan, so a `!owner` written AFTER a `?` marked
+    // the owner settled at the `?` itself, and the failure edge returned
+    // with the allocation still live (a real leak at runtime). A plain
+    // owner that is still Active at this early exit has not been
+    // released, moved or returned on this path; function history cannot
+    // discharge it.
+    if (exit == .early and earlyExitPlainOwnerLive(vb, idx, mask, flags)) return false;
     // Only narrow the legacy fallback. A settled or exempt register
     // above must never acquire an obligation from function history.
     if (!vb.isOrdinaryTextBody()) return true;

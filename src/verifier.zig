@@ -24,6 +24,67 @@ const _mod_tests_cfg_integrity_pbt_keeps_matching_b = @import("verifier/tests_cf
 const _mod_tests_assume_safe_of_owned_alloc_still_t = @import("verifier/tests_assume_safe_of_owned_alloc_still_t.zig");
 const _mod_tests_bfull_scalar_ownership = @import("verifier/tests_bfull_scalar_ownership.zig");
 
+fn expectEarlyLeakVerdict(source: []const u8, want_leak: bool) !void {
+    const std = @import("std");
+    const a = std.testing.allocator;
+    var flat = try @import("flattener.zig").flatten(a, source);
+    defer flat.deinit(a);
+    const result = try verify(a, flat.instructions, flat.const_decls);
+    switch (result) {
+        .trap => |report| {
+            if (!want_leak) return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@import("common/trap.zig").Trap.early_return_leak, report.trap);
+        },
+        .ok => |ok| {
+            var owned = ok;
+            owned.deinit(a);
+            if (want_leak) return error.TestUnexpectedResult;
+        },
+    }
+}
+
+// ERR-PATH CLEANUP (hark stage2 item 4). Before the fix the whole-function
+// consumed pre-scan saw the later `!buf` and settled buf at the `?`; the
+// failure edge returned with the allocation live. Measured on a native
+// object with a failing extern: 1000 calls, 1000 malloc, 0 free.
+test "err-path cleanup: an owner released only after ? still leaks on the failure edge" {
+    try expectEarlyLeakVerdict(
+        \\@fail() -> i32!:
+        \\    return 1
+        \\
+        \\@main() -> i32!:
+        \\    buf = alloc 8
+        \\    res = call @fail()
+        \\    ok = ?res
+        \\    !buf
+        \\    return ok
+    , true);
+    // Same with the owner lent to the fallible callee (the extern shape).
+    try expectEarlyLeakVerdict(
+        \\@peek(&p: ptr) -> i32!:
+        \\    return 1
+        \\
+        \\@main() -> i32!:
+        \\    buf = alloc 8
+        \\    res = call @peek(&buf)
+        \\    ok = ?res
+        \\    !buf
+        \\    return ok
+    , true);
+    // Control: the owner released before the `?` is admitted.
+    try expectEarlyLeakVerdict(
+        \\@peek(&p: ptr) -> i32!:
+        \\    return 1
+        \\
+        \\@main() -> i32!:
+        \\    buf = alloc 8
+        \\    res = call @peek(&buf)
+        \\    !buf
+        \\    ok = ?res
+        \\    return ok
+    , false);
+}
+
 test "text try: a caller-borrowed catalog survives the quote's fallible subtotal" {
     const std = @import("std");
     const a = std.testing.allocator;
