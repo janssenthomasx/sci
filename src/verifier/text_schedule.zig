@@ -124,11 +124,86 @@ pub const Span = struct {
     }
 };
 
+/// Immutable module constants as strict evidence. A byte literal (utf8,
+/// hex, repeat), a struct of such fields, or a vtable whose slots name
+/// declared functions is read-only data with no ownership duty. Such a
+/// table is admitted only while *no* instruction of the module names any
+/// constant: then nothing can borrow, write, move or release it, and the
+/// permit's handoff binds the table itself. A named use is a gap at its
+/// site (constant_use) until a plan proves it. The reference test is
+/// deliberately conservative: an identifier token in the raw line or any
+/// text operand, or a register/symbol operand whose name is a constant.
+const InertConstants = struct {
+    fn classify(constants: []const ConstDecl, signatures: []const sig.FunctionSig) bool {
+        for (constants) |*decl| if (!inertValue(&decl.value, signatures)) return false;
+        return true;
+    }
+
+    fn inertValue(value: *const @import("../common/const_decl.zig").ConstValue, signatures: []const sig.FunctionSig) bool {
+        return switch (value.*) {
+            .hex, .utf8, .repeat => true,
+            .struct_ => |literal| {
+                for (literal.fields) |*field| if (!inertValue(&field.value, signatures)) return false;
+                return true;
+            },
+            .vtable => |literal| {
+                for (literal.slots) |slot| {
+                    const known = for (signatures) |*decl| {
+                        if (std.mem.eql(u8, decl.name, slot.func_name)) break true;
+                    } else false;
+                    if (!known) return false;
+                }
+                return true;
+            },
+        };
+    }
+
+    fn token(text: []const u8, name: []const u8) bool {
+        if (name.len == 0) return false;
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, name)) |at| {
+            const end = at + name.len;
+            const before_ok = at == 0 or !isIdent(text[at - 1]);
+            const after_ok = end == text.len or !isIdent(text[end]);
+            if (before_ok and after_ok) return true;
+            from = at + 1;
+        }
+        return false;
+    }
+
+    fn isIdent(c: u8) bool {
+        return std.ascii.isAlphanumeric(c) or c == '_';
+    }
+
+    fn names(item: isa.Instruction, constants: []const ConstDecl, symbols: []const []const u8) bool {
+        for (constants) |*decl| {
+            if (token(item.raw_text, decl.name)) return true;
+            for (item.operands) |op| switch (op) {
+                .text, .native_text => |text| if (token(text, decl.name)) return true,
+                .reg, .symbol => |id| if (id < symbols.len and std.mem.eql(u8, symbols[id], decl.name)) return true,
+                else => {},
+            };
+        }
+        return false;
+    }
+
+    /// Recomputed at every admission check, never cached.
+    fn unused(input: []const isa.Instruction, result: *const regs.VerifyOk) bool {
+        if (result.const_decls.len == 0) return true;
+        if (!classify(result.const_decls, result.function_sigs)) return false;
+        for (input) |item| if (names(item, result.const_decls, result.symbols.names.items)) return false;
+        return true;
+    }
+};
+
 /// First unmet pre-body requirement. Locations are absolute offsets
 /// into this invocation's flattened instructions, not source line IDs.
 const Gap = union(enum) {
     empty,
     constants,
+    /// An instruction names an immutable module constant. Constant data
+    /// carries no ownership, but no plan proves a use of it yet.
+    constant_use: usize,
     declaration: usize,
     exit_plan: struct { site: Site, end: usize, requirement: effects.ExitPlan.Requirement },
     call_link: Site,
@@ -152,9 +227,13 @@ const Gap = union(enum) {
 
     fn anchored(self: Gap, input: []const isa.Instruction, result: *const regs.VerifyOk) bool {
         if (input.len == 0) return self == .empty and result.annotated.len == 0 and result.function_sigs.len == 0;
-        if (result.const_decls.len != 0) return self == .constants;
+        // Constants that are not inert data keep the module-wide gap;
+        // inert constants leave the ordinary per-site reasons in force.
+        if (result.const_decls.len != 0 and !InertConstants.classify(result.const_decls, result.function_sigs)) return self == .constants;
         return switch (self) {
             .empty, .constants => false,
+            .constant_use => |at| at < input.len and result.const_decls.len != 0 and
+                InertConstants.names(input[at], result.const_decls, result.symbols.names.items),
             .declaration => |at| at < input.len and effects.rule(input[at].kind) != .function,
             .call_link => |site| site.anchored(input, result),
             .exit_plan => |gap| gap.site.anchored(input, result) and gap.site.start < gap.end and gap.end <= input.len and
@@ -170,6 +249,7 @@ const Gap = union(enum) {
         switch (self) {
             .empty => reporter.report("text_compat_empty", 0, len),
             .constants => reporter.report("text_compat_constants", 0, len),
+            .constant_use => |at| reporter.report("text_compat_constant_use", at, len),
             .declaration => |at| reporter.report("text_compat_declaration", at, len),
             .exit_plan => |gap| {
                 // Keep the declaration event and locate the obligation
@@ -199,7 +279,7 @@ pub const StrictRequest = struct {
     fn describe(gap: Gap) Missing {
         const at: ?usize = switch (gap) {
             .empty, .constants => null,
-            .declaration => |i| i,
+            .declaration, .constant_use => |i| i,
             .call_link => |site| site.start,
             .label_owner => |pair| pair.again,
             .exit_plan => |plan| return .{
@@ -267,6 +347,7 @@ const Handoff = union(enum) {
         feed(&h, result.function_sigs);
         feed(&h, result.symbols.names.items);
         feed(&h, result.annotated);
+        feed(&h, @as([]const ConstDecl, result.const_decls));
         const value = h.finalResult();
         return if (all_straight) .{ .straight = value } else .{ .other_plans = value };
     }
@@ -358,7 +439,7 @@ pub const Admission = union(enum) {
             if (!std.meta.eql(self.input, input) or
                 !std.meta.eql(self.annotated, @as([]const regs.AnnotatedInstruction, result.annotated)) or
                 !std.meta.eql(self.signatures, @as([]const sig.FunctionSig, result.function_sigs)) or
-                result.const_decls.len != 0)
+                !InertConstants.unused(input, result))
                 return error.WrongTextAdmission;
             try self.handoff.require(input, result);
         }
@@ -1856,7 +1937,7 @@ pub const Selection = union(enum) {
     pub fn choose(metadata: *const regs.CollectResult, input: []const isa.Instruction, constants: []const ConstDecl, default_immutable: bool) !Selection {
         const origin = Origin{ .issuer = metadata, .input = input, .constants = constants };
         if (input.len == 0) return origin.outside(.empty);
-        if (constants.len != 0) return origin.outside(.constants);
+        if (constants.len != 0 and !InertConstants.classify(constants, metadata.sigs.items)) return origin.outside(.constants);
         if (effects.rule(input[0].kind) != .function) return origin.outside(.{ .declaration = 0 });
         const decls = metadata.sigs.items;
         const starts = metadata.function_starts.items;
@@ -1880,6 +1961,11 @@ pub const Selection = union(enum) {
                 return error.WrongTextDeclaration;
             if (decl.id != i or decl.kind != kind or metadata.sig_index_by_name.get(decl.name) != i)
                 return error.WrongTextDeclaration;
+            // A body that names a constant never reaches a plan: no plan
+            // was built for constant operands, so none may accept one.
+            if (constants.len != 0) for (input[start..end], start..) |*item, at| {
+                if (InertConstants.names(item.*, constants, metadata.symbols.names.items)) return origin.outside(.{ .constant_use = at });
+            };
             const goal = switch (try effects.ExitPlan.choose(metadata, decl, input[start..end], default_immutable)) {
                 .selected => |plan| plan,
                 .missing => |requirement| return origin.outside(.{ .exit_plan = .{
@@ -2053,7 +2139,7 @@ pub const Selection = union(enum) {
                         const next = gap.site.ordinal + 1;
                         if (gap.end != (if (next < starts.len) starts[next] else origin.input.len)) return error.WrongTextCompatibility;
                     },
-                    .declaration, .constants, .label_owner => {},
+                    .declaration, .constants, .constant_use, .label_owner => {},
                     .empty => return error.WrongTextCompatibility, // No walk exists for an empty module.
                 }
                 // Account for actual local sites after every worker has
@@ -2072,7 +2158,7 @@ pub const Selection = union(enum) {
                 if (!std.meta.eql(plan.plans, plan.issuer.exit_plans)) return error.WrongTextSchedule;
                 const starts = plan.issuer.function_starts.items;
                 if (result.annotated.len != plan.input.len or starts.len == 0 or plan.plans.len != starts.len or
-                    result.function_sigs.len != starts.len or result.const_decls.len != 0) return error.WrongTextAdmission;
+                    result.function_sigs.len != starts.len or !InertConstants.unused(plan.input, result)) return error.WrongTextAdmission;
                 var all_straight = true;
                 var remaining_locals = plan.local_declarations;
                 var remaining_reads: []const ReadTrail = plan.issuer.read_trails;
@@ -2431,6 +2517,7 @@ test "text dispatch: the actual scalar exit receipt is required across all chunk
 // Returning an unrelated literal with a parameter stays out of domain;
 // a module never earns admission from just its other bodies.
 const plainSibling = "@export quote(value: i64) -> i64:\n    return value\n\n";
+const constantRead = "@const HELLO = utf8:\"hello\"\n@export charge() -> u8:\n    b = load HELLO+0 as u8\n    return b\n\n";
 const detachedSibling = "@export flat_fee(value: i64) -> i64:\n    return 7\n\n";
 const sumSibling = "@export charge() -> i64:\n    total = add 7, 3\n    return total\n\n";
 
@@ -2631,7 +2718,7 @@ test "text dispatch: compatibility keeps the actual gap and only the original re
     const variable = "@export preview(weight: u64) -> u64:\n    total = add weight, weight\n    return total\n\n";
     for ([_]Case{
         .{ .source = "", .reason = .empty, .event = "text_compat_empty", .at = 0 },
-        .{ .source = "@const HELLO = utf8:\"hello\"\n" ++ sumSibling, .reason = .constants, .event = "text_compat_constants", .at = 0 },
+        .{ .source = constantRead, .reason = .{ .constant_use = 1 }, .event = "text_compat_constant_use", .at = 1 },
         // Both siblings are legal. Their order determines the first
         // unmet obligation; neither can result in a strict permit.
         .{ .source = sumSibling ++ detachedSibling ++ variable, .reason = .{ .exit_plan = .{
@@ -2681,7 +2768,7 @@ test "text dispatch: compatibility keeps the actual gap and only the original re
         mixed = out.checked;
         mixed.annotated = other_result.checked.annotated;
         try std.testing.expectError(error.WrongTextCompatibility, out.admission.require(flat.instructions, &mixed));
-        if (case.reason == .constants) {
+        if (case.reason == .constant_use) {
             mixed = out.checked;
             mixed.const_decls = other.const_decls;
             try std.testing.expectError(error.WrongTextCompatibility, out.admission.require(flat.instructions, &mixed));
@@ -3536,4 +3623,75 @@ test "first emission: every native emission entry takes the credential, never an
         try std.testing.expect(info.param_types[1] != null and info.param_types[1].? == EmitCredential);
         try std.testing.expect(info.param_types[2] != null and info.param_types[2].? == VerifyOk);
     }
+}
+
+test "strict constants: unused inert constants are admitted, every named use stays a gap" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const flattener = @import("../flattener.zig");
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const Out = struct { flat: flattener.FlattenResult, admission: Admission, checked: regs.VerifyOk };
+    const run = struct {
+        fn f(al: std.mem.Allocator, source: []const u8) !Out {
+            const flat = try flattener.flatten(al, source);
+            return switch (try verify(al, flat.instructions, flat.const_decls, .{})) {
+                .ok => |out| .{ .flat = flat, .admission = out.admission, .checked = out.checked },
+                .trap => error.TestUnexpectedResult,
+            };
+        }
+    }.f;
+    const hello = "@const HELLO = utf8:\"hello\"\n";
+    const table = "@const T = vtable { call = @charge }\n";
+
+    // Inert and unnamed: utf8, a vtable over a declared function, and the
+    // sibling body itself already proven without constants.
+    for ([_][]const u8{ hello ++ sumSibling, table ++ sumSibling, hello ++ table ++ sumSibling }) |source| {
+        const out = try run(a, source);
+        try std.testing.expect(out.checked.const_decls.len != 0);
+        try std.testing.expect(out.admission == .strict);
+        var request = StrictRequest{};
+        try out.admission.requireFor(out.flat.instructions, &out.checked, &request);
+        const seal = try EmitCredential.mint(out.admission, out.flat.instructions, &out.checked, &request);
+        try seal.open(&out.checked, true);
+
+        // The permit binds this constant table by value: different bytes
+        // under the same names are not the admitted module.
+        const changed = try run(a, "@const HELLO = utf8:\"world\"\n@const T = vtable { call = @charge }\n" ++ sumSibling);
+        var mixed = out.checked;
+        mixed.const_decls = changed.checked.const_decls;
+        try std.testing.expect(std.meta.isError(out.admission.requireStrict(out.flat.instructions, &mixed)));
+        try std.testing.expectError(error.WrongTextAdmission, seal.open(&mixed, true));
+    }
+
+    // Any named use (read, borrow argument, address) is a site gap, in
+    // strict and in the explanation; default verification is unchanged.
+    const uses = [_]struct { source: []const u8, at: usize }{
+        .{ .source = constantRead, .at = 1 },
+        .{ .source = plainSibling ++ constantRead, .at = 3 },
+        .{ .source = hello ++ "@peek(&tag: ptr) -> u8:\n    b = load tag+0 as u8\n    return b\n\n@export charge() -> u8:\n    v = call @peek(&HELLO)\n    return v\n\n", .at = 4 },
+    };
+    for (uses) |case| {
+        const out = try run(a, case.source);
+        try std.testing.expect(out.admission == .compatibility);
+        try std.testing.expect(out.admission.compatibility.reason == .constant_use);
+        try std.testing.expectEqual(case.at, out.admission.compatibility.reason.constant_use);
+        try out.admission.require(out.flat.instructions, &out.checked);
+        var request = StrictRequest{};
+        try std.testing.expectError(error.MissingStrictTextPermit, out.admission.requireFor(out.flat.instructions, &out.checked, &request));
+        try std.testing.expectEqualStrings("constant_use", request.missing.?.reason);
+        try std.testing.expectEqual(@as(?usize, case.at), request.missing.?.instruction);
+        try std.testing.expectError(error.MissingStrictTextPermit, EmitCredential.mint(out.admission, out.flat.instructions, &out.checked, &request));
+    }
+
+    // Writing, releasing or moving constant data stays a default trap.
+    for ([_][]const u8{
+        hello ++ "@export charge() -> i64:\n    !HELLO\n    return 0\n\n",
+        hello ++ "@export charge() -> i64:\n    store HELLO+0, 7 as u8\n    return 0\n\n",
+    }) |source| try std.testing.expectError(error.TestUnexpectedResult, run(a, source));
+
+    // The reference test is conservative: a token anywhere in the line.
+    try std.testing.expect(InertConstants.token("call @f(&HELLO, 5)", "HELLO"));
+    try std.testing.expect(!InertConstants.token("call @f(&HELLO_2, 5)", "HELLO"));
+    try std.testing.expect(!InertConstants.token("xHELLO", "HELLO"));
 }
