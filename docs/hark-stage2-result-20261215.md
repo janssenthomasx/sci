@@ -1,9 +1,143 @@
 # sci 第二阶段候选 + 漏洞修复 结果记录 — 2026-12-15
 
-- 作者：Hark（代 janssenthomasx），第一轮写于 2026-12-15 23:40 CST 前后（数值读于 2026-12-15 22:00 – 2026-12-16 00:00 CST）；第二轮（§0）写于 2026-12-16 00:00 – 02:4x CST。
+- 作者：Hark（代 janssenthomasx），第一轮写于 2026-12-15 23:40 CST 前后（数值读于 2026-12-15 22:00 – 2026-12-16 00:00 CST）；第二轮（§0）写于 2026-12-16 00:00 – 02:4x CST；第三 / 四轮见 §R3 / §R4；第五 / 六轮（§R6，含全轮逐项总表与开放清单）写于 2026-12-16 13:5x CST。
 - 诊断（为什么慢、分组、编制、并入门禁）：同目录 `docs/hark-stage2-diagnosis-20261215.md`。
 - 原始证据：`/workspace/work/stage2-evidence/`（下文 `E/`）。宿主 Linux aarch64，2 核，Zig 0.17.0，LLVM 14。
 - 上游 `layola13/*` 只读；本记录所有提交只推到 `janssenthomasx/*` 的新分支，未动 main/master，未 force push。
+
+## R6. 第五 / 第六轮（2026-12-16 11:xx – 2026-12-16 13:5x CST）— e7dd543d 之后的全部变化
+
+本节置于最前，覆盖 `e7dd543d`（R4 文档）之后的一切：sci `e8cacadb`、`d0d66bb0`，sa_plugin_sla `30a02889`、`73b36144`，以及两项阻塞（strict 项 4 `L_ENTRY`、项 1 可失败借用）。本节的「项 N」沿用第五轮简报编号（项 1 = 可失败借用读，即 §0 的「项 2」；项 2a = extern 头声明计划；项 3 = match/select 臂内 `return` 泄漏；项 4 = `L_ENTRY` 入口标记）。时间 CST；`git log` 为 UTC。
+
+### R6.0 一句话结论
+- 新关：strict 项 2a（`e8cacadb`）、sa_plugin_sla match/select 臂内 `return` 泄漏（`30a02889`）、**panic 退出码别名**（`d0d66bb0`，native panic 码 ≡ 128 mod 256 时退出 0、`sa test` 把它读成通过）。
+- `d0d66bb0` 揭示了此前被别名掩盖的真实失败（R6.4 清单），其中 `test_unit_async_thread_pool` 的 3/3「通过」是假象：有界版与 `task::poll` 版在新 sci 上都 `panic 9600`（R6.5）。
+- 阻塞：项 4 `L_ENTRY`（两次尝试，均未提交）、项 1 可失败借用（设计 400–700 行，未实施）。
+- **strict 准入仍为 0 / 1935**，这一点没有变。
+
+### R6.1 sci `e8cacadb` — 项 2a：无体 extern 头的免认领计划
+- 改动：`src/verifier/text_effects.zig` +12，`src/verifier/text_schedule.zig` +99/−5。`@extern` 头选一个 bodiless ExitPlan：无事件、无收据、无本地终结，永不作接收者或链接目标；walk 让它空闲，只含此类头的 worker 段不记终结，commit 检查类型化头无变化。仍在 strict 之外：只有 extern 的模块、可失败 extern、重复 extern 头（同一 `.sai` 引入两次）、以及任何调用 extern 的点。
+- 前 / 后：新单元用例在 `12aa3d0c` 上失败（`E/logs/r4-bodiless-before.log`：2 过 1 败 `TestExpectedEqual`），后 4 套单元 579 / 19 / 580 / 580 全过（`E/logs/unit-r4bodiless3-*`）。
+- 一次被门禁拦下的版本：v1（`1e307b7e`，未推送）默认语料 3 个新拒（文件 1677 / 1747 / 1750，`E/logs/cmp-r4bodiless-v1-3newrej.txt`），根因是同一 `.sai` 重复引入的 extern 头；v3 把重复头留在 strict 之外后新拒归零。
+- 门禁：ReleaseFast rc=0，827 s（`E/logs/build-r4bodiless3.log`，`dirty=0`）；默认语料 1935 / 57，逐文件差异 0，新拒 ∅（vs `12aa3d0c`，`E/logs/cmp-r4bodiless3.txt`，675 s）；strict 855 s。
+- strict 首拒因分布（`E/slacorpus/strict-dist-r4bodiless3.txt`）：
+
+| 首拒因 | `12aa3d0c` | `e8cacadb` |
+|---|---|---|
+| `MissingStrictTextPermit (explicit_terminator)` | 434 | **1685** |
+| `MissingStrictTextPermit (declaration)` | 1500 | **127** |
+| `MissingStrictTextPermit (constant_use)` | 0 | **122** |
+| `MissingStrictTextPermit (empty)` | 1 | 1 |
+| 默认即拒的错误类（UndefinedMacro 42、UnknownRegister 5、ForbiddenSyntax 3、MemoryLeak 2、StackEscape / UseAfterMove / PhiStateConflict / CapabilityMismatch / InteriorPtrEscape 各 1） | 57 | 57 |
+| **准入（默认接受的 1935 中）** | **0** | **0** |
+
+  解读：1373 个文件越过了 declaration 门，随即落到下一道门（主要是 explicit_terminator，其次是点名字符串常量的 `constant_use`）。准入率没有提高。
+
+### R6.2 sa_plugin_sla `30a02889` — 项 3：match / select 臂内 `return` 退役臂内临时值
+- 根因（match）：scrutinee 是拥有的临时值（call / match / if 结果）时，臂内 `return` 在合并标签之前离开函数，而外壳在合并标签处才退役（REG2-D3）→ `MemoryLeak: live registers remain at function exit`。修：codegen 维护一个打开的拥有型 scrutinee 外壳栈，`return` 路径从内到外释放，永不释放被返回的寄存器；嵌套函数体从空栈开始。
+- 根因（select）：臂内 `return` 跳过了合成 `__sel` handles / ops / slots 数组的块出口退役（检查器看不到这些 let）。修：lowerer 把它们追加到臂体内所有可达 `return` 的清理列表；recv 臂绑定别名到槽区时保留槽数组。
+- 测试（`26f74e33` 上失败 → 后通过，`E/logs/r4i3-newtests.txt`）：`tests/test_unit_match_arm_return_scrutinee_shell.sla` rc=1 `MemoryLeak` → 6/6；`tests/test_unit_select_arm_return_retires_arrays.sla` rc=1 `MemoryLeak` → 4/4。
+- 宽回归（137 文件，`E/logs/treg-r4i3-{before,after}-{0,1}.tsv`）：无 rc 0→1，先前能编译的文件失败集无增长。5 个文件结果变化：
+  - 3 个转为通过（R4.4 列为既有泄漏的三项均关）：`test_unit_def_xlvi_chan_select_text` 2/2、`test_unit_go_select_tail` 2/2、`test_unit_text_mpsc_channel_destructure_drop` 1/1。
+  - 2 个由「编译期 MemoryLeak」变为「能编译、运行有失败」——**不是回归，是此前被编译错误挡住的既有运行失败露出**：
+    - `test_unit_fallible_extern_payload_direct`：1 过 2 败。
+    - `test_unit_reg2_net_sys`：无策略 3 过 11 败（panic 25308 / 25313 / 25322 / 25329 / 25351 / 25352 / 25364 等）；`SA_POLICY_ALLOW_ALL=1` 下 9 过 5 败（`E/fsprobe/reg2-policy.txt`）。
+  - fs 策略解释：`sla test` 运行器默认不授予 fs / time 能力；在基线二进制上用探针 `E/fsprobe/test_fsprobe.sla` 同样读到 fs 拒绝（`E/fsprobe/probe-baseline.txt`），所以无策略下的大部分失败是运行器策略造成的，与 `30a02889` 无关。
+  - 允许全部策略后仍失败的 5 个是 `reg2_net_sys` 的**真实缺陷**：1 个 `panic 25329`、3 个 SIGSEGV、1 个 SIGABRT。未修，列入开放。
+- `tools/run_diag_checks.sh`：59 过 / 3 败（同 3 个既有 workspace 文案检查），无新败。
+
+### R6.3 sci `d0d66bb0` — panic 退出码别名；`sa test` 不再把 panic 读成通过；时钟被拒时说一次
+- 发现过程：`test_unit_async_thread_pool` 无策略挂起，`SA_POLICY_ALLOW_ALL=1` 下 3/3「通过」。两种读数都错。
+- 三处修改（`src/emit_llvm_llvmc_shim.c`、`src/test_result.zig`、`src/runtime/sa_std/time.zig`）：
+  1. llvmc 原生 panic 退出码原为 `code + 128` 截断到 8 位 → 凡 `code ≡ 128 (mod 256)` 的 panic 退出 0（`panic(9600)`：9600+128 = 9728 = 38·256）。现为 `128 + (code & 0x7f)`，与解释器、Zig 降级器一致，永不为 0。
+  2. `sa test` 以前把退出 0 判为通过，即使 stderr 有 PANIC；现在 panic 一律判失败。
+  3. 无策略授予 time 时 `sa_time_instant_ns / unix_s / unix_ms` 静默返回 0；现在每进程首次被拒时在 stderr 打一行 `[sa-policy] time denied`，值仍为 0（策略不变）。
+- 测试 fail-before / pass-after：
+  - `tests/panic_exit_status.sh`：前（`e8cacadb` 二进制，`E/logs/panic-exit-before.txt`）FAIL p9600（解释器 128 / 原生 0）、FAIL p9601（129 / 1）、FAIL alias（`sa test` rc=0）、FAIL time（诊断 0 次）；后（`E/bin/r5b/sa` = `d0d66bb0`，`E/logs/panic-exit-after.txt`）PASS p9600（128 == 128）、PASS p9601（129 == 129）、PASS alias（rc=1）、PASS time（1 次），脚本 rc=0。
+  - `src/test_result.zig`「a panic that exited 0 is still a failure」：前 8 过 1 败（`E/logs/unit-tr-before.log`），后 9/9（`E/logs/unit-tr-after.log`）。
+- 门禁：4 套单元 579 / 19 / 580 / 580，失败集 ∅；ReleaseFast rc=0，1323 s（`E/logs/build-r5b.log`，`head=d0d66bb0`，`dirty=0`）；默认语料 1935 / 57，逐文件差异 0，新拒 ∅（vs `e8cacadb`；rc=124/127 行 0；800 s，与 sweep 并发）（`E/logs/cmp-r5b.txt`）；strict 0 / 1992（默认接受的 1935 全部拒），首拒因分布与 `e8cacadb` 逐类相同、逐文件差异 0（`E/logs/cmp-r5bstrict.txt`，701 s）（`E/slacorpus/strict-dist-r5b.txt`）。
+- 推送：默认语料门禁通过后推送，`git ls-remote` → `d0d66bb0742837f15cea19d788f1d92dd69aca94 refs/heads/stage2-hark-candidate-20261215`。
+
+### R6.4 `d0d66bb0` 揭示的、此前被别名掩盖的失败（前通过 / 后失败）
+方法：`E/sweep.sh` 逐文件串行运行（无策略，sci 为 `sa test`，sa_plugin_sla 为 `sla test`），前读数为 `e8cacadb` 二进制（`E/logs/sweep-sci-before.tsv`、`E/logs/sweep-spsla-cand-before.tsv`），后读数为 `d0d66bb0` 二进制（`E/logs/sweep-sci-after.tsv`、`E/logs/sweep-spsla-cand-after.tsv`）。对照表：`E/logs/masked-failures-r6.tsv`。
+
+| 仓 | 文件 | 用例 | 前（`e8cacadb`） | 后（`d0d66bb0`） | 后读数 panic 码 / 退出码 | 判定 |
+|---|---|---|---|---|---|---|
+| sci | tests/unit_framework/std_num_macro_surface.sa | sa_std num nonzero narrow and platform macros | PASS（rc=0） | FAIL（rc=1） | panic 128（`L_FAIL_I8_SIGN`，:2253）→ 退出码 128；旧映射 (128+128)&0xff = 0 | 被掩盖的真实失败：i8 sign 宏检查不成立 |
+| spsla | tests/test_unit_decl_sse_http.sla | decl sse http feed refused surfaces error | PASS | FAIL | panic 66432 → 退出码 128；旧映射 66560&0xff = 0 | 被掩盖的真实失败（同文件另 2 例前后均败：panic 66413 / 66427） |
+| spsla | tests/test_unit_async_thread_pool.sla | async future moves across thread and resumes / async task pool two threads plus main / async task pool four threads plus main | PASS 3/3（前读数为当时工作树的 task::poll 版） | FAIL 0/3 | 工作树 `73b36144` 有界版：无策略 panic 9601（退出码 129）；ALLOW_ALL 下 panic 9600（128）；task::poll 版同样 panic 9600（`E/tpool/r7/run-d0d66bb0.txt`）；旧映射 9728&0xff = 0 | 被掩盖的真实失败（R6.5） |
+
+覆盖范围与判读规则：
+- sci：`E/sci-test-list.txt` 全部 662 个文件逐个 `sa test`；非零 rc 文件 59（前）→ 60（后），唯一新增即上表第 1 行；没有任何文件由失败变通过或失败集变化（`E/logs/masked-raw-r6.tsv`）。
+- sa_plugin_sla：只跑了别名候选 `E/spsla-alias-candidates.txt` 36 个文件（按「panic 码 ≡ 128 mod 256 的路径」预筛）；**全量 1019 个文件（`E/spsla-test-list.txt`）本轮预算内未跑**，所以 sa_plugin_sla 侧清单可能不完整。
+- 判读：旧映射 `(code + 128) & 0xff` 只在 `code ≡ 128 (mod 256)` 时为 0，所以「真被掩盖」的失败必须在后读数里出现这样的 panic 码；上表 3 项都满足。`test_smoke1_fs.sla` 在差异脚本里出现 2 行（`sa_fs_file_close` 等），核对后为假阳性：前后均 rc=1，其后读数中唯一退出码 128 的用例是 panic 51200（≡ 0 mod 256，旧映射同为 128，前后都是失败），差异来自前读数失败名列被截断到 400 字符（`E/logs/masked-test_smoke1_fs-after.log`）。
+
+这些都是**真实的既有失败**，不是 `d0d66bb0` 引入的：它们以前 panic 时退出码恰好是 0（或 `sa test` 忽略了 stderr 的 PANIC），被读成通过。
+
+### R6.5 sa_plugin_sla `test_unit_async_thread_pool` — 根因与当前状态
+- 第一层（已关）：无策略时时钟恒 0 → 纯时间驱动的轮询永不结束（挂起）。`73b36144` 把 block_on 循环同时以 4000 次轮询为界，零时钟 `panic 9601`，预算耗尽 `panic 9600`；`d0d66bb0` 让运行时在时钟被拒时打一行诊断。
+- 第二层（已关）：`panic 9600` 的原生退出码是 0，所以 `SA_POLICY_ALLOW_ALL=1` 下 3/3「通过」是假象（R6.3）。
+- 第三层（**开放，真实缺陷**）：`FUTURE_READY_POLL_STATE` 读的是 ReadyFuture 的状态字，而带 `future::defer_ready` await 的 `async fn` 返回的是状态机，没有东西驱动它，所以永不 Ready（计数驱动的 `PANIC 9900` 早就是真实读数）。改用 `task::new` / `task::poll` 驱动的版本（`E/wip/thread_pool-taskpoll.sla`）在 `e8cacadb` 上「3/3 通过」，在 `d0d66bb0` 上同样 `panic 9600`、3 败——那个 3/3 也是别名假象。
+- 新 sci 实测（`E/tpool/r7/run-d0d66bb0.txt`）：
+
+| 版本 | 无策略 | `SA_POLICY_ALLOW_ALL=1` |
+|---|---|---|
+| 有界（`73b36144`） | 0/3，`panic 9601` ×3，退出码 129，`time denied` 诊断 | 0/3，`panic 9600` ×3，退出码 128 |
+| `task::poll`（未提交） | 0/3，`panic 9600` ×3 | 0/3，`panic 9600` ×3 |
+
+- 处理：`task::poll` 版**没有**真正通过，按规则不提交（保存在 `E/wip/thread_pool-taskpoll.sla`）；sa_plugin_sla 工作树已还原该文件。`73b36144` 只改测试（把挂起变成快速、可读的失败），已推送（R6.7）。跨线程移动后 async 状态机不前进的原因未查明，列为开放。
+
+### R6.6 阻塞项（未提交任何代码）
+**项 4 `L_ENTRY` 入口标记挡住 strict 计划**（`E/wip/item4-BLOCKED.md`）
+- 尝试 A：在 flattener 丢弃未被引用的入口标签（`E/wip/0001-flattener-drop-an-unreferenced-entry-label-after-a-f.patch`，本地提交 `abe1cb15`，未推送、已 reset）。4 套单元全绿（19 / 582 / 582 / 581，更新了 3 个 flattener 计数测试并重映射 `FunctionSig.entry_inst_idx`），但 ReleaseFast 构建失败：sa_std `growvec.sa` 的 `sa_mem_set` → `UnknownRegister val`（`E/logs/build-r5.log`）。
+- 根因：校验器 `collectMetadata`（`src/verifier/collect_metadata.zig` ~96–200，`.label => symbols.intern(...)`）按指令顺序从原始文本重新 intern 符号，而操作数携带的是 flattener 的符号 id。flattener 已 intern 标签名之后再丢弃该标签指令，后续所有 id 偏移 1 → 下一个函数的形参解析到错误 id。**最小复现**：两个函数、第一个带 `L_ENTRY:`（`/tmp/i4/v.sa` 探针，zig 探针打印 `TRAP unknown_register 1007`）。
+- 尝试 B：只在校验器侧规范化（`E/wip/item4-entry-marker-wip-r5.diff`）。新 strict 用例 `MissingTextValueDelta`（text_schedule 单元）失败：value-delta / ledger 消费者同样以标签位置为键。
+- 正确做法需二选一：flattener 在 intern 之前丢弃（要在展开后的体上前看标签引用），或让校验器不再依赖 intern 顺序。两者都不小。工作树已还原到 `d0d66bb0`（干净）。其它草稿：`E/wip/item4-flattener-{wip,v2,v3}.diff`、`E/wip/item4-entry-marker-wip.diff`。
+
+**项 1 可失败借用读的 strict 许可**（`E/wip/item1-fallible-borrow-design.md`，`E/entry/fbok.sa`）
+- 今天被拒的原因：`ExitPlan.choose` 把所有 `return_fallible` 声明送进 `fallibleDomain`（`text_effects.zig` ~3930），它只认 (heap,drop) 对 + 一个实参为标量形参的 call / `?` 对。
+- 需要改的 6 层（每层都要 fail-before / pass-after 单元用例）：Receivers（`pointerFormal` / `readProof` / 收据表加 `fallible` 读边）；选择（被调者 `.receive{read_offset, fallible}`、调用者 `.send` Link 带 `fallible = {question_at, payload_slot}`）；`obligation()`；`ExitCoverage.advance` 的 `.question` 臂（现硬连 `plan.adjacent`）；路由（`route(.success_or_early_exit)` 只接受 `.scalar_unwrap`）；commit（strict 收尾循环、Handoff、`stableDispositionSite`）。估算 400–700 行，本轮未实施。须保持拒的反例：`?` 先于 `!`、双 `!`、被调者非只读叶、伪造收据、非可失败被调者配调用者 `?`。
+
+### R6.7 推送与核头（`git ls-remote`）
+- `janssenthomasx/sci` `stage2-hark-candidate-20261215`：`e8cacadb` → `d0d66bb0742837f15cea19d788f1d92dd69aca94`（本轮推送，默认语料门禁之后）→ 本文档提交（见文末 / 最终报告）。
+- `janssenthomasx/sa_plugin_sla` `stage2-hark-fix-20261215`：`30a02889` → `73b3614447644f9d809be84cc21f6557907a9421`（本轮推送）。`task::poll` 版未提交。
+- 两仓均为 fast-forward，未动 main / master，未 force；上游 `layola13/*` 只读。
+
+### R6.8 全轮逐项总表（commit、前 / 后、门禁）
+
+| 轮 | 项 | 仓 / 提交 | 状态 | 前 | 后 | 门禁（单元 / 默认语料 / strict / 推送） |
+|---|---|---|---|---|---|---|
+| 1 | P0-A/B SA 兜底：同一容器槽两次交给 owning 形参 | sci `f48ab381` | 本面已关 | `p0a_*_twice` check ok，运行 double free rc=134 | `UseAfterMove` | 567/19/562/562 ∅ / 1935/57 新拒 ∅ / 0/1992 / ✅ |
+| 1 | P1-A `map→collect` | spsla `c37d1ba4` | 本面已关 | build `CodegenError` | 4/4 | — / — / — / ✅ |
+| 1 | P1-B 顶层 `const String` | spsla `b059b539` | 本面已关 | 打印空、`&NAME` 构建失败 | `abc 3`、3/3 | — / — / — / ✅ |
+| 1 | P1-B `String ==/!=` 比头指针 | spsla `81bfd37b` | 本面已关 | 2/4（panic 7701/7731） | 4/4；12 文件失败名集逐行相同 | — / — / — / ✅ |
+| 2 | strict 首次原生发射凭证 | sci `f5e3f23e` | 已关 | 3 个新测试失败 | `EmitCredential` + 具体 `VerifyOk` | 576/19/577/577 ∅ / 1935/57 差异 0 / 0/1992 / ✅ |
+| 2 | strict 惰性常量前置门 | sci `51397067` | 已关 | 有 `@const` 即拒（1863 文件卡此） | 惰性常量放行，点名落 `constant_use` | 577/19/578/578 ∅ / 1935/57 差异 0 / 0/1935 / ✅ |
+| 2 | `?` 早返回泄漏（默认模式） | sci `324ee4b8` | 已关 | malloc 1000 / free 0 | `EarlyReturnLeak`；合法形 1000/1000 释放 | 578/19/579/579 ∅ / 1935/57 差异 0 / 0/1935 / ✅ |
+| 2 | G2：宏 / `unwrap` / const 按值多次取用 | spsla `f679695e` | 本面已关 | 诊断 6 FAIL / 2 PASS | 9/9；203 文件 check 0 差异 | — / — / — / ✅ |
+| 3 | C 后端丢 `?` 错误路径 | sci `6e43dddc` | 已关 | build-c 与 llvmc 错误路径不同 | 一致 | 578/19/579/579 ∅ / 1935/57 差异 0 / — / ✅ |
+| 3 | llvmc 常量操作数（`constuse.sa`） | sci `c802cabe` | 已关 | llvmc `emit body failed op 4` | 原生 rc == run rc | 同上 / 同上 / — / ✅ |
+| 3 | P0-C SA 层：浅副本后 `transfer` | sci `38308619` | 本面已关 | check ok | `UseAfterMove` | 同上 / 同上 / — / ✅ |
+| 3 | P0-E aarch64 `sa_task` 上下文（`PANIC 60911`） | sci `1f200008` | 已关 | 任务测试 1 过 45 跳 | 46/46 | 同上 / 1935/57 差异 0 / — / ✅ |
+| 3 | P0-C clone 形状守护 | spsla `9e8489c5` | 守护 | 前后均过 | 加测试 | — / — / — / ✅ |
+| 3 | P0-E `mem::forget` 解构 mpsc 别名 | spsla `26f74e33` | 已关 | `MemoryLeak 1012` | 3/3；diag 58/4 → 59/3 | — / 50 文件 0 差异 / — / ✅ |
+| 4 | P0-C `p0c_shallow_take` | sci `12aa3d0c` | 已关 | check ok | `UseAfterMove` | 578/19/579/579 ∅ / 1935/57 差异 0 / 0/1935 / ✅ |
+| 5 | strict 项 2a extern 头免认领计划 | sci `e8cacadb` | 已关（面） | 新单元 1 败；declaration 1500 | 579/19/580/580；declaration 127 | ∅ / 1935/57 差异 0 / 0/1935 / ✅ |
+| 5 | match / select 臂内 `return` 泄漏（项 3） | spsla `30a02889` | 已关 | 2 新测试 `MemoryLeak` | 6/6、4/4；3 既有泄漏文件转过 | — / 137 文件无 0→1 / — / ✅ |
+| 5/6 | panic 退出码别名 + `sa test` + 时钟拒绝诊断 | sci `d0d66bb0` | 已关 | panic_exit_status 4 FAIL；test_result 1 败 | 4 PASS；9/9 | 579/19/580/580 ∅ / 1935/57 差异 0 新拒 ∅ / 0/1935，分布不变 / ✅ `d0d66bb0` |
+| 5/6 | thread_pool 测试：有界 block_on | spsla `73b36144` | 测试改动（挂起 → 快速失败） | 无策略挂起 300 s | 9601 / 9600 快速失败（真实） | — / — / — / ✅ `73b36144` |
+| 5 | strict 项 4 `L_ENTRY` | — | **阻塞** | — | 两次尝试未提交 | — |
+| 5 | strict 项 1 可失败借用读 | — | **阻塞** | `fallible_contract` 拒 | 设计 400–700 行 | — |
+
+### R6.9 如实开放 / 阻塞清单（替代 R3.5）
+1. **strict 准入 0 / 1935**（`e8cacadb` 实测，`d0d66bb0` 复测见 R6.3）。首拒因 explicit_terminator 1685 / declaration 127 / constant_use 122 / empty 1。没有任何文件通过 strict。
+2. **strict 项 4 `L_ENTRY`**：阻塞（R6.6），需 flattener 前看或校验器去 intern 顺序依赖。
+3. **strict 项 1 可失败借用读**：阻塞（R6.6），未实施。
+4. **`test_unit_async_thread_pool`**：async 状态机跨线程不前进，`panic 9600`（真实），开放。
+5. **R6.4 列出的此前被掩盖的失败**：均为既有真实失败，逐个未查。
+6. **`test_unit_reg2_net_sys` 真实缺陷**：允许全部策略后仍 5 败（panic 25329、3 × SIGSEGV、1 × SIGABRT）；`test_unit_fallible_extern_payload_direct` 1 过 2 败。
+7. **测试运行器 fs / time 策略**：`sla test` / `sa test` 默认不授予 fs / time，依赖它们的测试在无策略下必败；`d0d66bb0` 只让时钟拒绝可见，没有改策略。是否给测试运行器默认授予只读 fs / time，属于策略决定，开放。
+8. 其余沿用 R3.5 / §4：SLA 前端提取链 / 闭包 / `unwrap_or`、P1-C/D、P2-*、minims 不在沙箱、上游 main 在 Zig 0.17 不能构建、宿主 aarch64。
 
 ## R4. 第三轮收尾 / 第四轮起点（2026-12-16 11:xx CST）
 
