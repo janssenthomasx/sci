@@ -4065,8 +4065,11 @@ pub const ExitPlan = struct {
         if (decl.kind == .external) {
             // Only the signature exists. Select a claim-free plan; it
             // proves nothing about any caller of this declaration.
+            // A fallible result (`-> T!`) changes nothing here: the plan
+            // claims nothing about the callee, and every call to it,
+            // fallible or not, still needs its own caller-side plan.
             if (input.len != 1 or input[0].kind != .extern_decl or decl.is_variadic or decl.is_ffi_wrapper or
-                decl.ignored or decl.should_panic or decl.return_fallible) return outside(.declaration, 0);
+                decl.ignored or decl.should_panic) return outside(.declaration, 0);
             return .{ .selected = .{ .scope = .{ .issuer = metadata, .input = input, .decl = decl }, .bodiless = true } };
         }
         if (input.len < 2 or (decl.kind != .normal and decl.kind != .exported) or decl.is_variadic or

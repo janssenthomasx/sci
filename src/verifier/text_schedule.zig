@@ -3802,10 +3802,17 @@ test "text dispatch: strict bodiless extern declaration makes no claim and is ne
         calls_ext ++ ext,
         ext_ptr ++ lends_ext,
         ext,
+        // A fallible extern header is header-only too (item 2b).
         "@extern ext_try(cents: u64) -> u64!\n\n" ++ plainSibling,
+        plainSibling ++ "@extern ext_try(cents: u64) -> u64!\n\n" ++ ext_ptr,
+        "@extern sa_std_println(&msg: ptr, len: u64) -> i32!\n\n" ++ sumSibling,
+        // ... but a call to it, unwrapped by `?`, is still no proved callee.
+        "@extern ext_try(cents: u64) -> u64!\n\n@export relay(cents: u64) -> u64!:\n    fee = call @ext_try(cents)\n    q = ?fee\n    return q\n\n",
+        "@extern ext_try(cents: u64) -> u64!\n\n",
+        "@extern ext_try(cents: u64) -> u64!\n\n@extern ext_try(cents: u64) -> u64!\n\n" ++ plainSibling,
         ext ++ ext ++ plainSibling,
         plainSibling ++ ext ++ ext,
-    }, [_]bool{ true, true, true, false, false, false, false, false, false, false }) |source, strict| {
+    }, [_]bool{ true, true, true, false, false, false, false, true, true, true, false, false, false, false, false }) |source, strict| {
         var flat = try @import("../flattener.zig").flatten(a, source);
         defer flat.deinit(a);
         for ([_]usize{ 1, 2 }) |jobs| {
