@@ -5,6 +5,112 @@
 - 原始证据：`/workspace/work/stage2-evidence/`（下文 `E/`）。宿主 Linux aarch64，2 核，Zig 0.17.0，LLVM 14。
 - 上游 `layola13/*` 只读；本记录所有提交只推到 `janssenthomasx/*` 的新分支，未动 main/master，未 force push。
 
+## R11. 第十一轮（2026-12-16 17:3x – 18:1x CST）— 移交形状、后端释放证据键修复、推送
+
+本节置于最前，覆盖 §R10 之后的一切。时间 CST；`git log` 为 UTC。`E/` = `/workspace/work/stage2-evidence/`。
+
+### R11.0 一句话结论
+- §R10 结尾的门禁失败（r10 默认语料 1933 / 59，新拒 {217, 247}）已关：两者是**同一形状**的误拒，`9f96708b` 修复后两者恢复接受。默认语料 r11 1935 / 57，逐文件差异 0，新拒 ∅（`E/logs/cmp-r11.txt`，`E/slacorpus/check-r11.tsv`）。
+- 第 3 项（`a2da9de4` 是否导致泄漏）的答案是**是**：`a2da9de4` 让文本路径上**每一个**用户 `!h` 都不再 `free`（循环 20000 × 1 MiB：RSS 81 MB，r9c 6.5 MB）。根因是证据查找用了错误的寄存器键；`43d8ddd7` 修复，RSS 回到 6.5 MB。§R10.4 原文「不会泄漏，只会在不一致时泄漏」的判断对这一处不成立，已在 §R10.4 更正。
+- 推送：sci `c03c6401..` 本轮四个提交 + 本文档提交已推送（§R11.1）；sa_plugin_sla 未变。
+
+### R11.1 推送与远端
+- sci `janssenthomasx/sci` `stage2-hark-candidate-20261215`：`c03c6401..43d8ddd7` 于 2026-12-16 18:0x CST 推送（默认语料门禁通过之后）——`ef04b182`、`2670b8be`、`a2da9de4`（§R10）、`9f96708b`、`43d8ddd7`（§R11）；`git ls-remote` → `43d8ddd780fe86f216168d503ff4c7bca6b1a66c refs/heads/stage2-hark-candidate-20261215`。本文档提交在其后另行推送（头见最终报告）。
+- sa_plugin_sla `janssenthomasx/sa_plugin_sla` `stage2-hark-fix-20261215`：`git ls-remote` → `8fbac4b1aed94ef3b7688db9cf8caaf29bca5fff`（未变）。
+
+### R11.2 sci `9f96708b` — `r = call @f(x); ^x` 是移交，不是借用
+- 逐行核对（第 1 项）：
+  - w/217 `m.sa` 265–266 行：`tmp_74 = call @sla__sort_insert(tmp_68)` / `^tmp_68`；r10 报 `BorrowConflict … ^tmp_68 … expected Active, actual Locked_Read`（报告行号 317 / expanded 249 是展开后的计数）。
+  - w/247 `m.sa` 385–386 行：`tmp_109 = call @sla__sort_insert(tmp_103)` / `^tmp_103`；r10 报 `^tmp_103 … Locked_Read`（报告「line 438」是展开计数，不是源文件第 438 行；源文件 438 行附近是 `sa_fmt` 打印序列，与此无关）。同一文件 404–405、423–424 行的 `sort_select` / `sort_bubble` 也是同一形状。
+  - 结论：**同一形状**——SLA 按值传数组的惯用法：`alloc 40` + 逐字段 `store`，把缓冲区交给返回同一指针的被调函数，随即 `^x` 放弃。R10 `ef04b182` 让结果成为借用 `x` 的视图，于是紧随的 `^x` 撞上读锁。
+- 修：调用指令的**下一条**恰是 `^arg`，且 `arg` 是普通堆拥有者（活、无视图 / FFI 借用 / untracked / 内部指针 / 已消费 / 锁位，非栈、非帧地址、非 raw、非标量）时，结果取被调函数的返回状态（拥有者），不建 origin 锁（`handsOffArgument`，`src/verifier/verify_body_arms_call_return.zig`，不可失败与可失败两处）。只有「紧随的 `^arg`」移交；视图活着时 `!h` 仍报 BorrowConflict，移交得到的结果若被丢弃仍报退出泄漏。
+- 测试「phi provenance: text body: a pass-through call followed by ^arg hands the owner over」（`src/verifier/tests_phi_provenance.zig`）：走普通文本体路径（`verifyInput(…, ordinary_text = true)`，`text_borrow_params = true`）。上一轮的单元测试用 `verify()`（`text_borrow_params = false`，锁根本不生效），修前修后都过，不能作为门禁；本轮重写。前：`a2da9de4` 上 `unexpected trap borrow_conflict`，1 / 4 败（`E/logs/r11-ho-before.log`）→ 后 4 / 4（`E/logs/r11-ho-after.log`）。三个断言：移交被接受；移交后丢弃结果报错（结果确是拥有者）；`!h` 后经视图读仍报错（R10 dang 不回退）。
+- 最小复现 `E/wip/r11/ho.sa`：r9c `check ok`，r10 BorrowConflict（`^h`），r11 `check ok`。
+
+### R11.3 sci `43d8ddd7` — 后端释放证据按校验器自己的寄存器键查找（第 3 项）
+- 证据（`E/logs/r11-leak-rss.txt`，`E/wip/r11/rt/`）：`leak.sa`（R10 留下的 RSS 用例）不能作证——`churn` 的 `alloc`/`store`/`free` 无外部可见效果，LLVM 整段删除，r9c 与 r10 的 IR 里都没有 `free`，RSS 都是 6.5 MB。本轮改用让指针逃逸到 `sa_print_bytes(&h, 0)` 的三个循环（20000 × 1 MiB，`sa build` 后直接运行，`RUSAGE_CHILDREN` 取峰值；对照：C 程序同规模不释放 80.9 MB、释放 6.5 MB）：
+
+  | 用例 | r9c | r10（`a2da9de4`） | r11（`43d8ddd7` 树） |
+  |---|---|---|---|
+  | `plain`：`alloc; print(&h); !h` | 6.5 MB，循环内 1 个 `free` | **81.3 MB，0 个 `free`** | 6.5 MB，1 个 `free` |
+  | `viewread`：`r = call @mk(h); load r; !r; print(&h); !h` | 6.5 MB，1 | **81.3 MB，0** | 6.5 MB，1 |
+  | `handoff`：`r = call @mk(h); ^h; print(&r); !r` | 81.3 MB，0（旧泄漏） | 校验拒绝（R10 误拒） | 81.3 MB，0（见 R11.6-1） |
+
+  直线代码同样：`E/wip/r11/rt/s1–s3.sa`（main 里 / 普通函数里 / 分支里的 `alloc; print; !h`）在 r10 的 IR 里用户 `free` 全部消失（只剩 std 的 2 个），r9c 有 3 个。
+- 根因：`a2da9de4` 用 `state.regGlobalId(operand)` 去查校验器的逐指令 delta，但普通文本路径上校验器以**函数槽位**为键（`vb.state[item.operands[0].reg]`；`text_schedule.zig` 900 行 `edit.reg == view.slot` 亦为槽位）。查不到 → 无证据 → `in->is_malloc = false` → shim 的 `regs[r].is_malloc && in->is_malloc` 恒假。单元测试手工构造的 delta 用了全局 id，与真实校验器输出不一致，所以没发现。
+- 修：直接用写在指令上的操作数作键（文本路径为槽位，通用路径为全局 id，正是校验器索引 `vb.state` 用的值）。shim 仍要求两把钥匙，故本修复后的 `free` 集合 ⊆ r9c 的 `free` 集合：不会引入新的双重释放。
+- 测试「R11: a text-body release of an owner carries the verifier's owner evidence」（`src/emit_llvm_llvmc/tests_dce_modes_prune_std_and_user_funct.zig`）：真跑文本校验器，取其 `!h` / `!r` 行降级：`!h` 必须带证据、`!r`（原样返回视图）不得带。前 `9f96708b` 败（`E/logs/r11-relkey-before.log`）→ 后过（`E/logs/r11-relkey-after.log`）。R10 的合成测试改用校验器真实使用的槽位键。运行：`E/u_emit.sh <log> R1`（带 `src/emit_llvm_llvmc_stub.c`；不加过滤时「llvmc backend can construct and write bitcode in memory」在桩上必败，修前修后相同，与本改动无关）。
+
+### R11.4 门禁
+- 4 套单元（Debug）：`9f96708b` ownership_ledger 19 / text_forward 593 / text_schedule 593 / verifier 592 全过（`E/logs/unit-r11a-*`）；`43d8ddd7` 同（`E/logs/unit-r11b-*`）。失败集 ∅。
+- ReleaseFast：`rc=0 secs=828 head=9f96708b7b23265eee8897ef597cadd62f196cb8 dirty=2`（`E/logs/build-r11.log`）。说明：构建期间 `43d8ddd7` 的两处改动尚未提交（dirty=2）——二进制已包含 `assign_operand.zig` 的修复（md5 与提交一致，`E/wip/r11/assign_operand.md5`），测试文件不进二进制；所以 r11 二进制 = `43d8ddd7` 的源码树。后端改动不影响 `sa check`。
+- 默认语料（vs r9c）：r11 1935 / 57，逐文件差异 0，新拒 ∅（`E/logs/cmp-r11.txt`，`E/slacorpus/check-r11.tsv`）；217 / 247 恢复 `ok`。
+
+### R11.5 第 6 项
+未做。预算用在第 1–5 项，以及第 3 项中发现并修复的 `a2da9de4` 回归（R11.3）。视图别名多实参的 origin 锁、thread_pool 跨线程 `task::poll`、sa_plugin_sla 1019 全量对照均留到下一轮；另新增开放项 R11.6-1（调用返回拥有者的原生释放）。
+
+### R11.6 如实开放 / 阻塞（第十一轮末）
+1. **调用返回的拥有者在文本路径上从不原生释放（r9c 起即如此，非本轮引入）**：`r = call @mkf()`（被调 `alloc` 后返回）再 `!r`，r9c / r10 / r11 的 IR 里都没有对应 `free`（`E/wip/r11/rt/s4.sa`；`handoff` 行同理）。原因（推断，依据代码阅读，未单独验证）与 R11.3 同类：`call` / `assign` 降级时用全局 id（`symbols.findId` / `regGlobalId`）查 delta 设定寄存器的 `is_malloc`，文本路径上 delta 以槽位为键，查不到。读数：用户 `free` 个数（std 基线 2）s1–s3 r9c 3 / r10 2 / r11 3，s4 三者均 2（`E/logs/r11-leak-rss.txt`）。修法相同（按校验器键查），但会让一大类此前只泄漏的寄存器开始被 `free`；需要先做语料级**运行时**对照（不仅 `sa check`）再落地。本轮未改，开放。
+2. 视图别名多个实参时无 origin 锁（§R10.7-1）：开放。
+3. 后端仍非逐路径所有权位（§R10.7-2）：开放（降级）；R11.3 说明「两把钥匙」的第二把本身也需要测试覆盖到真实校验器输出。
+4. strict 准入 0 / 1935；branch_contract 按约未动（范围决定待用户）。
+5. thread_pool 跨线程 `task::poll`、sa_plugin_sla 1019 全量对照：见 R11.5。
+
+## R10. 第十轮（2026-12-16 16:3x – 17:3x CST）— R9 推送（本轮自身门禁未过，见 §R11）、视图生命周期、可失败原样返回、后端逐释放证据
+
+本节置于最前，覆盖 `c03c6401`（R9 文档）之后的一切。时间 CST；`git log` 为 UTC。`E/` = `/workspace/work/stage2-evidence/`。
+
+### R10.0 一句话结论
+- R9 的三处健全性修复（`a254de28` / `97926d0c` / `f0b5d3b9`）在默认语料门禁通过（1935 / 57，逐文件差异 0，新拒 ∅，`E/logs/cmp-r9c.txt`）后推送；R9 文档（§R9、诊断 §12）以 `c03c6401` 推送。
+- 本轮新关三处（R9.7 开放清单 1–3）：
+  1. `ef04b182`：原样返回的视图**借用**它可能别名的实参——`dang.sa`（`!h` 后经视图读）现报 BorrowConflict；栈视图的本地复制 `b = a; !b` 是「视图移动」，不再误报 StackEscape（R10.2）。
+  2. `2670b8be`：可失败返回 `-> ptr!` 同样做别名摘要，`? r` 解包得到视图而非新鲜拥有者（R10.3）。
+  3. `a2da9de4`：原生后端的 `free` 改为「校验器逐释放证据 ∧ 后端写序标志」双重条件——后端不再能在校验器未见拥有者的路径上释放（R10.4）。
+- 门禁：**未过**——三处合入后 r10 默认语料 1933 / 59，新拒 {217, 247}（`E/logs/cmp-r10.txt`），因此本轮未推送；在 §R11 修复后与 §R11 的两处提交一起推送。
+- strict（r9c，R9 头）：准入 0 / 1935，分布与 r7b 逐文件相同（§R9.6）；branch_contract 按约未动。
+
+### R10.1 推送与远端
+本轮未推送（门禁未过）。`ef04b182` / `2670b8be` / `a2da9de4` 与 §R11 的提交一并推送，远端头见 §R11.1。
+
+### R10.2 sci `ef04b182` — 视图借用它可能别名的实参
+- 缺口（R9.7-2）：`a = call @mk(h)` 的结果是视图但没有 origin，生命周期与 `h` 无关：`h = alloc; a = call @mk(h); !h; v = load a+0` 被接受（悬垂读，`E/wip/r9/dang.sa`，`E/bin/r9c/sa check` → `check ok`，`E/logs/r10-rt-check-r9c.txt`）。
+- 上轮半成品（`E/wip/r9-origin-lock-wip.diff`）只在调用点加了 origin 锁，结果 `b = a` 在栈视图上报 StackEscape：`consumeSourceValue(.assignment)` 用 `isStackAllocated` 判帧，而视图经 origin 指向 `stack_alloc` 即为真，把「本地复制视图」当成「把栈分配移出函数」。
+- 修：
+  - 调用点：摘要恰好命中**一个**实参时，结果对该实参（若实参本身是视图则对其根）建立共享借用（`passThroughOrigin`：标量、raw、untracked、已消费者不加锁）。`!a` 结束视图、锁计数减一；`!h` 在视图活着时报 BorrowConflict。
+  - `consumeSourceValue`：`use == .assignment` 且源是非 raw / 非标量 / 非 untracked 的视图时，跳过帧判定——`armAssign` 随即让目标对同一 origin 重新借用（`97926d0c`），帧来源经 origin 保留，所以 `return b` 仍报 StackEscape，按 move 传参仍被拒。
+- 测试（`src/verifier/tests_phi_provenance.zig`）：「a pass-through view keeps its argument borrowed」（dang、经复制的 dang、正序对照）与「a local copy of a stack view is a view move, not an escape」（`cp` 接受、`leak` 报 StackEscape）。前：`f0b5d3b9` 上 2 / 11 败（`E/logs/r10-lock-before.log`）→ 后 11 / 11（`E/logs/r10-lock-after.log`）。说明：前测里 `leak` 在单元级 `verify()` 中被接受，而 `sa check` CLI 在 r9c 上已报 StackEscape（`E/wip/r10/rt/leakonly.sa`）——CLI 路径另有帧检查；本提交让两条路径一致。
+- `sa check`（r10 二进制）：cp.sa → StackEscape; dang.sa → BorrowConflict; dbl.sa → check ok; leak.sa → check ok; leakonly.sa → StackEscape; st.sa → PhiStateConflict; st2.sa → PhiStateConflict; straight.sa → check ok; un3.sa → PhiStateConflict（`E/logs/r10-rt-check-r10.txt`；r9c 上 dang.sa 为 check ok，`E/logs/r10-rt-check-r9c.txt`）
+
+### R10.3 sci `2670b8be` — 可失败的原样返回
+- 缺口（R9.7-3）：`return_alias.compute` 跳过 `-> ptr!`；`r = call @mk(s); a = ? r` 的 `a` 是新鲜 Active：`return a`（栈槽逃逸）、`!a; !h`（双重释放）、与真分配汇合都被接受。
+- 修：摘要包含可失败函数，函数体内经 `?` 传播别名；调用点把被别名的实参记在可失败寄存器上（`VerifyBodyCtx.fallible_alias`，每函数清空、每次被调用重新定义时覆盖 / 移除）；`armTry` 在解包时让载荷成为视图——借用该实参、保留帧标志，与不可失败情形（`a254de28`、`ef04b182`）完全一致。
+- 测试「a fallible pass-through payload is a view of its argument」（栈逃逸报 StackEscape、汇合报 PhiStateConflict、`!a` 结束视图被接受）：前 `ef04b182` 败（`E/logs/r10-fallible-before.log`）→ 后过（`E/logs/r10-fallible-after.log`）。
+
+### R10.4 sci `a2da9de4` — 原生释放需要校验器的逐释放证据
+- 缺口（R9.7-1，诊断 §12.1）：shim 的 `free` 只看寄存器的 `is_malloc`，它由定义指令按**块书写顺序**写入，不按路径；释放指令本身带的 `is_malloc` 恒为 false 且被忽略。校验器里任何一条「两侧不一致却合并」的补丁都会变成某条路径上对错误地址的 `free`。
+- 修：
+  - `assign_operand.zig`：`.release` 的 `is_malloc` = `releaseFreesOwner(delta, reg)`——校验器在该释放点记录的 before 状态（已在所有入边上合并；拥有者与视图 / untracked 汇合在那里已是 PhiStateConflict）是活的拥有者，且无 BorrowView / FfiBorrow / Untracked / InteriorPtr 位。该寄存器没有被这次释放改变（普通非拥有者）则无证据。
+  - `emit_llvm_llvmc_shim.c`：`if (regs[r].is_malloc && in->is_malloc)` 才 `free`。两者不一致时只会泄漏，不会释放外来地址。
+  - 这是「校验器把每个释放点的是否 malloc 作为证据交给后端」那条修法；后端按 SSA phi 生成逐路径位（彻底方案）未做。
+- 测试「R10: release lowering carries per-release owner evidence」（拥有者 / 不可变拥有者 → 释放；视图、FFI 借用、untracked、内部指针、无变更 → 不释放）：前 `2670b8be` 败（拥有者被降为 `is_malloc=false`，`E/logs/r10-release-before.log`）→ 后过（`E/logs/r10-release-after.log`）。该测试不在 4 套单元里，用 `zig test … src/emit_llvm_llvmc_stub.c --dep sio -Mroot=<含 tests_dce_modes_prune_std_and_user_funct.zig 的根>` 单跑。
+- 原生「仍然释放」的证据（防止证据缺失造成全面泄漏）：**本轮的判断有误，§R11.3 更正**：`a2da9de4` 用全局 id 查校验器 delta，而文本路径的 delta 以槽位为键，证据永远查不到，文本路径上所有用户 `!h` 都不再 `free`（20000 × 1 MiB 循环 RSS 81 MB，r9c 6.5 MB）。R10 留下的 `E/wip/r10/rt/leak.sa` 不能作证（无外部可见效果，LLVM 整段删除 alloc/free）。`43d8ddd7` 修复。
+
+### R10.5 门禁
+- 4 套单元（Debug，ownership_ledger / text_forward / text_schedule / verifier）：`ef04b182` 19 / 591 / 591 / 590（`E/logs/unit-r10a-*`），`2670b8be` 19 / 592 / 592 / 591（`unit-r10b-*`），`a2da9de4` 同（`unit-r10c-*`），失败集 ∅。
+- ReleaseFast：rc=0 1069 s，头 `a2da9de4`，dirty=0（`E/logs/build-r10.log`）
+- 默认语料（vs r9c）：1933 / 59，逐文件差异 2，新拒 {217, 247}（`E/logs/cmp-r10.txt`）——门禁失败；两者同形状，§R11.2 修复。
+- 说明：三处提交各自单元前败后过；ReleaseFast 与语料是在三者合并后的头上跑一次（预算），若出现新拒会按报错定位到具体提交。
+
+### R10.6 第 6 项（预算允许时）
+未做（预算用于第 1–5 项）。
+
+### R10.7 如实开放 / 阻塞（第十轮末）
+1. 视图别名多个实参（摘要命中 ≥2 个参数）时不建立 origin 锁：仍是视图（不会被释放、不能与拥有者汇合），但与任一实参之间没有生命周期约束。单 origin 的锁模型表达不了「借用多个」；语料里未见此形状。开放。
+2. 原生后端仍不按 SSA phi 生成逐路径所有权位；现在的保证是「释放需要校验器证据」，最坏情形是泄漏而非错误释放。开放（降级）。
+3. strict 准入 0 / 1935；branch_contract 按约未动（范围决定待用户）。
+4. thread_pool 跨线程 `task::poll`、constant_use（124）、sa_plugin_sla 1019 文件全量对照：见 R10.6。
+5. 测试运行器 fs / time 默认策略：待上游决定。
+
 ## R9. 第九轮（2026-12-16 15:3x – 17:xx CST）— SA 健全性缺口关闭（三处）、parseFromSlice 审计、8fbac4b1 推送
 
 本节置于最前，覆盖 `c9f7e656`（R8 文档）之后的一切。时间 CST；`git log` 为 UTC。`E/` = `/workspace/work/stage2-evidence/`。
