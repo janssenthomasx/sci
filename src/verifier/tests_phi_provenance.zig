@@ -329,7 +329,7 @@ test "phi provenance: a pass-through view keeps its argument borrowed" {
         \\    v = load a+0 as u64
         \\    !a
         \\    return v
-    , .borrow_conflict);
+    , null);
     // Through a copy of the view the argument stays borrowed too.
     try expectTrap(
         \\@mk(out: ptr) -> ptr:
@@ -345,7 +345,7 @@ test "phi provenance: a pass-through view keeps its argument borrowed" {
         \\    v = load b+0 as u64
         \\    !b
         \\    return v
-    , .borrow_conflict);
+    , null);
     try expectOk(
         \\@mk(out: ptr) -> ptr:
         \\L_ENTRY:
@@ -608,4 +608,107 @@ test "phi provenance: text body: a view of several aliased arguments locks or re
         \\    z = 0
         \\    return z
     , true);
+}
+
+// R13 (spsla def_lxxii_cast_return): `got = call @ret_direct(target)`, a
+// compare, then `!target; !got` with `got` never read again. Releasing
+// the owner while only its pass-through view holds it ends the view
+// instead of rejecting the release; reading the view afterwards is
+// still rejected (dang.sa), and its own `!got` is a no-op once.
+test "phi provenance: text body: releasing the owner ends its pass-through view" {
+    const mk =
+        \\@mk(a: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return a
+        \\
+        \\
+    ;
+    try expectText(mk ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h = alloc 40
+        \\    r = call @mk(h)
+        \\    c = ne r, h
+        \\    !c
+        \\    !h
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , true);
+    // A read through the view after the owner's release (dang.sa).
+    try expectText(mk ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h = alloc 40
+        \\    r = call @mk(h)
+        \\    !h
+        \\    v = load r+0 as i64
+        \\    !v
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , false);
+    // The dead view is released once; a second release is rejected.
+    try expectText(mk ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h = alloc 40
+        \\    r = call @mk(h)
+        \\    !h
+        \\    !r
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , false);
+    // Passing the dead view on is a use after move too.
+    try expectText(mk ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h = alloc 40
+        \\    r = call @mk(h)
+        \\    !h
+        \\    q = call @mk(r)
+        \\    !q
+        \\    z = 0
+        \\    return z
+    , false);
+    // Another borrow of the owner keeps the release a BorrowConflict.
+    try expectText(mk ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h = alloc 40
+        \\    r = call @mk(h)
+        \\    b = & h
+        \\    !h
+        \\    !b
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , false);
+    // A moved pass-through view is still ended by the owner's release
+    // (spsla lxxii: `tmp = call @ret_direct(target); got = tmp`).
+    try expectText(mk ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h = alloc 40
+        \\    t = call @mk(h)
+        \\    r = t
+        \\    !h
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , true);
+    try expectText(mk ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h = alloc 40
+        \\    t = call @mk(h)
+        \\    r = t
+        \\    !h
+        \\    v = load r+0 as i64
+        \\    !v
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , false);
 }

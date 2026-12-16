@@ -478,6 +478,8 @@ pub fn armCallWithReadArgument(
                     // remember it on the fallible register so `? r` yields
                     // the view (armTry), not a fresh owner.
                     _ = vb.fallible_alias.remove(dest_id);
+                    _ = vb.pass_views.remove(dest_id);
+                    _ = vb.dead_views.remove(dest_id);
                     if (!parsed.is_indirect and (ret_state & maskOf(.fallible)) != 0) fa: {
                         const si = vb.metadata.sig_index_by_name.get(parsed.callee) orelse break :fa;
                         if (si >= vb.metadata.param_alias_returns.len) break :fa;
@@ -544,6 +546,7 @@ pub fn armCallWithReadArgument(
                     // only one of them (or one root) has a lifetime to lock.
                     if (!handoff) if (alias_locks.lock) |o| {
                         @import("collect_metadata.zig").setBorrowState(vb.state, vb.flags, vb.origins, vb.locks, dest_id, o, false, false);
+                        try vb.pass_views.put(dest_id, o);
                     };
                     // VERIFIER-BFULL (G2): a call returning a scalar
                     // type (per the callee's SA signature, no nominal
@@ -704,6 +707,7 @@ pub fn armTryWithReadExits(
         vb.state[@intCast(dst_id)] = maskOf(.active) | maskOf(.borrow_view);
         if (kv.value.origin) |o| if (o != dst_id and o < vb.state.len and (vb.state[o] & (maskOf(.consumed) | maskOf(.untracked))) == 0) {
             @import("collect_metadata.zig").setBorrowState(vb.state, vb.flags, vb.origins, vb.locks, dst_id, o, false, false);
+            vb.pass_views.put(dst_id, o) catch {};
         };
         if (kv.value.frame) vb.flags[@intCast(dst_id)] |= @import("reg_state_change.zig").regFlagFrameAddress;
     };

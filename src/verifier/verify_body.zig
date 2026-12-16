@@ -118,6 +118,8 @@ pub fn verifyBody(
         },
         .atomic_history = std.AutoHashMap(u64, u8).init(allocator),
         .fallible_alias = std.AutoHashMap(u32, FallibleAlias).init(allocator),
+        .pass_views = std.AutoHashMap(u32, u32).init(allocator),
+        .dead_views = std.AutoHashMap(u32, void).init(allocator),
         .labels = std.AutoHashMap(u32, LabelSnapshot).init(allocator),
         .defined_labels = std.AutoHashMap(u32, void).init(allocator),
         .backedge_labels = std.AutoHashMap(u32, void).init(allocator),
@@ -159,6 +161,8 @@ pub fn verifyBody(
     }
     defer vb.atomic_history.deinit();
     defer vb.fallible_alias.deinit();
+    defer vb.pass_views.deinit();
+    defer vb.dead_views.deinit();
     defer {
         var it = vb.labels.iterator();
         while (it.next()) |entry| entry.value_ptr.deinit(allocator);
@@ -829,6 +833,8 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
 
         vb.atomic_history.clearRetainingCapacity();
         vb.fallible_alias.clearRetainingCapacity();
+        vb.pass_views.clearRetainingCapacity();
+        vb.dead_views.clearRetainingCapacity();
         vb.defined_labels.clearRetainingCapacity();
         // Do NOT clear backedge_labels here: 53b pre-scans it for the whole
         // module above. Label ids are module-wide interned, so entries for

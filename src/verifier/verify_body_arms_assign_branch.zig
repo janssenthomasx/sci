@@ -32,6 +32,8 @@ const VerifyBodyCtx = @import("verify_body_ctx.zig").VerifyBodyCtx;
 
 pub fn armAssign(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
     const dst_id = item.operands[0].reg;
+    _ = vb.pass_views.remove(dst_id);
+    _ = vb.dead_views.remove(dst_id);
     const derived = if (item.operands[1] == .reg) vb.derivedAddress(item.operands[1].reg) else 0;
     const source_is_ephemeral = switch (item.operands[1]) {
         .imm_i64, .imm_u64, .imm_int, .imm_float => true,
@@ -67,6 +69,8 @@ pub fn armAssign(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
         const src_state = vb.state[@intCast(src)];
         const src_origin = vb.origins[@intCast(src)];
         const origin_state: u16 = if (src_origin) |o| (if (o < vb.state.len) vb.state[@intCast(o)] else 0) else 0;
+        // R13: a moved pass-through view stays a pass-through view.
+        const src_pass = vb.pass_views.get(src);
         if (consumeSourceValue(vb, item, classified.parts[1], src, .assignment)) |tr| return tr;
         if ((src_state & maskOf(.borrow_view)) != 0 and !source_is_ephemeral) {
             const kept_flags = vb.flags[dst_id];
@@ -74,6 +78,10 @@ pub fn armAssign(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
                 const is_ffi = (src_state & maskOf(.ffi_borrow)) != 0;
                 const is_mut = (src_state & maskOf(.locked_mut)) != 0 or (origin_state & maskOf(.locked_mut)) != 0;
                 @import("collect_metadata.zig").setBorrowState(vb.state, vb.flags, vb.origins, vb.locks, dst_id, o, is_mut, is_ffi);
+                if (src_pass == o and !is_ffi) {
+                    _ = vb.pass_views.remove(src);
+                    try vb.pass_views.put(dst_id, o);
+                }
                 vb.state[dst_id] |= src_state & ~maskOf(.consumed);
                 vb.flags[dst_id] |= kept_flags;
                 return null;

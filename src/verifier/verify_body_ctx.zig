@@ -40,6 +40,13 @@ pub const VerifyBodyCtx = struct {
     /// R10: a fallible call result whose callee may hand back one of its
     /// pointer arguments; `? r` then yields a view, not a fresh owner.
     fallible_alias: std.AutoHashMap(u32, FallibleAlias),
+    /// R13: pass-through call results (view -> the owner it borrows).
+    /// Releasing that owner while only such views hold it invalidates
+    /// them instead of rejecting the release.
+    pass_views: std.AutoHashMap(u32, u32),
+    /// R13: views invalidated by their owner's release. A later read is
+    /// a use after move; `!view` on one is a no-op.
+    dead_views: std.AutoHashMap(u32, void),
     labels: std.AutoHashMap(u32, LabelSnapshot),
     defined_labels: std.AutoHashMap(u32, void),
     /// MEM-EXT: labels that are the target of a backwards branch. Their

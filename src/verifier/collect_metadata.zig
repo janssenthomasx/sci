@@ -703,6 +703,9 @@ fn releaseRoute(mask: u16, flags: u8) ReleaseRoute {
 pub fn releaseSourceValue(vb: *VerifyBodyCtx, item: inst.Instruction, name: []const u8, id: u32) ?VerifyBodyResult {
     const text = vb.current_function_text;
     const wrapper = vb.current_is_ffi_wrapper;
+    // R13: the owner of this pass-through view was released first; the
+    // view is already dead (consumed), so its own release is a no-op.
+    if (vb.state[id] == maskOf(.consumed) and vb.dead_views.remove(id)) return null;
     const route = releaseRoute(vb.state[id], vb.flags[id]);
     switch (route) {
         .end_view => return applySourceDisposition(vb, item, name, id, .end_view),
@@ -712,7 +715,7 @@ pub fn releaseSourceValue(vb: *VerifyBodyCtx, item: inst.Instruction, name: []co
     if (isConstData(vb.flags, id)) {
         return constTrap(item, text, wrapper, name, vb.state[id], "immutable registers cannot be released");
     }
-    if (hasActiveBorrowRefs(vb.locks, id)) {
+    if (hasActiveBorrowRefs(vb.locks, id) and !invalidatePassThroughViews(vb, id)) {
         return applySourceDisposition(vb, item, name, id, .borrowed_owner);
     }
     if (isStackAllocated(vb.flags, vb.origins, vb.state, id)) {
@@ -729,6 +732,37 @@ pub fn releaseSourceValue(vb: *VerifyBodyCtx, item: inst.Instruction, name: []co
         return null;
     }
     return applySourceDisposition(vb, item, name, id, .consume);
+}
+
+/// R13: `r = call @f(x)` (f may return x) makes `r` a view that read-locks
+/// `x`. Releasing `x` while every lock on it is such a pass-through view
+/// ends those views instead of rejecting the release: each becomes
+/// consumed, so any later read of it is a use after move (the dangling
+/// read stays rejected), and its own `!r` is a no-op. Any other borrow
+/// (an `&x`, a copied view, an FFI borrow) keeps the BorrowConflict.
+fn invalidatePassThroughViews(vb: *VerifyBodyCtx, id: u32) bool {
+    if (id >= vb.locks.len) return false;
+    var buf: [16]u32 = undefined;
+    var n: usize = 0;
+    var it = vb.pass_views.iterator();
+    while (it.next()) |e| {
+        const v = e.key_ptr.*;
+        if (e.value_ptr.* != id or v >= vb.state.len or vb.origins[v] != id) continue;
+        const st = vb.state[v];
+        if ((st & maskOf(.borrow_view)) == 0 or (st & maskOf(.active)) == 0) continue;
+        if ((st & (maskOf(.consumed) | maskOf(.ffi_borrow) | maskOf(.interior_ptr))) != 0) continue;
+        if (n == buf.len) return false;
+        buf[n] = v;
+        n += 1;
+    }
+    if (n == 0 or n != vb.locks[id]) return false;
+    for (buf[0..n]) |v| {
+        clearBorrowCtx(vb.state, vb.flags, vb.origins, vb.locks, v, &vb.interior);
+        vb.state[v] = maskOf(.consumed);
+        _ = vb.pass_views.remove(v);
+        vb.dead_views.put(v, {}) catch return false;
+    }
+    return vb.locks[id] == 0;
 }
 
 fn applySourceDisposition(vb: *VerifyBodyCtx, item: inst.Instruction, name: []const u8, id: u32, action: SourceDisposition) ?VerifyBodyResult {
