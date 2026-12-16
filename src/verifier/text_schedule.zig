@@ -3733,6 +3733,45 @@ test "strict constants: unused inert constants are admitted, every named use sta
     try std.testing.expect(!InertConstants.token("xHELLO", "HELLO"));
 }
 
+test "text dispatch: a leading entry label without predecessor keeps the strict plan" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    for ([_][]const u8{
+        "@export quote(value: i64) -> i64:\nL_ENTRY:\n    return value\n\n",
+        "@export charge() -> i64:\nL_ENTRY:\n    total = add 7, 3\n    return total\n\n",
+        plainSibling ++ "@export charge() -> i64:\nL_ENTRY:\n    total = add 7, 3\n    return total\n\n",
+        "@export quote(value: i64) -> i64:\nL_ENTRY:\n    return value\n\n" ++ sumSibling,
+        // The first marker mints the label id; the second function's
+        // parameter must still resolve to its own id (a drop after
+        // interning shifted it: UnknownRegister).
+        "@export quote(value: i64) -> i64:\nL_ENTRY:\n    return value\n\n@export echo(item: i64) -> i64:\nL_ENTRY:\n    return item\n\n",
+        "@export quote(value: i64) -> i64:\n#loc \"up.rs\":3:1\nL_ENTRY:\n    return value\n\n",
+        // A label some edge targets is a join, not an entry marker.
+        "@export spin(value: i64) -> i64:\nL_ENTRY:\n    br value -> L_ENTRY, L_DONE\nL_DONE:\n    return value\n\n",
+        // Only one leading label is an entry marker.
+        "@export quote(value: i64) -> i64:\nL_ENTRY:\nL_AGAIN:\n    return value\n\n",
+    }, [_]bool{ true, true, true, true, true, true, false, false }) |source, strict| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => {
+                    std.debug.print("entry label case trapped jobs={} source=\n{s}\n", .{ jobs, source });
+                    return error.TestUnexpectedResult;
+                },
+            };
+            defer out.checked.deinit(a);
+            std.testing.expectEqual(strict, out.admission == .strict) catch |e| {
+                std.debug.print("entry label case strict={} jobs={} source=\n{s}\n", .{ strict, jobs, source });
+                if (out.admission == .compatibility) std.debug.print("reason={any}\n", .{out.admission.compatibility.reason});
+                return e;
+            };
+            if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
+}
+
 test "text dispatch: strict bodiless extern declaration makes no claim and is never a proved callee" {
     const a = std.testing.allocator;
     const verify = @import("free_annotated_slice.zig").verifyForEmission;

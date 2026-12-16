@@ -377,15 +377,16 @@ test "flatten builds instruction stream with symbol and def tables" {
     var result = try flatten(std.testing.allocator, source);
     defer result.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(usize, 4), result.instructions.len);
+    // `L_ENTRY:` has no predecessor and nothing names it: the entry
+    // marker is dropped before interning, so its name takes no id.
+    try std.testing.expectEqual(@as(usize, 3), result.instructions.len);
     try std.testing.expectEqual(@as(usize, 1), result.function_sigs.len);
     try std.testing.expectEqual(InstKind.func_decl, result.instructions[0].kind);
-    try std.testing.expectEqual(InstKind.label, result.instructions[1].kind);
-    try std.testing.expectEqual(InstKind.alloc, result.instructions[2].kind);
-    try std.testing.expectEqual(InstKind.return_, result.instructions[3].kind);
+    try std.testing.expectEqual(InstKind.alloc, result.instructions[1].kind);
+    try std.testing.expectEqual(InstKind.return_, result.instructions[2].kind);
     try std.testing.expectEqualStrings("8", result.def_dict.get("SIZE").?);
     try std.testing.expectEqualStrings("entry", result.symbols.lookupName(0).?);
-    try std.testing.expectEqualStrings("L_ENTRY", result.symbols.lookupName(1).?);
+    try std.testing.expectEqualStrings("node", result.symbols.lookupName(1).?);
     try std.testing.expectEqualStrings("entry", result.function_sigs[0].name);
     try std.testing.expectEqual(@as(usize, result.instructions.len), result.loc_table.len);
 }
@@ -401,7 +402,9 @@ test "flatten preserves structured const declarations separately from instructio
     var result = try flatten(std.testing.allocator, source);
     defer result.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(usize, 3), result.instructions.len);
+    // func_decl + return; the unreferenced entry marker is dropped.
+    try std.testing.expectEqual(@as(usize, 2), result.instructions.len);
+    try std.testing.expectEqual(InstKind.return_, result.instructions[1].kind);
     try std.testing.expectEqual(@as(usize, 1), result.const_decls.len);
     try std.testing.expectEqualStrings("HELLO", result.const_decls[0].name);
     try std.testing.expectEqualStrings("utf8:\"hello\"", result.const_decls[0].literal_text);
@@ -449,26 +452,77 @@ test "flatten attaches loc hint to the next real instruction only" {
     var result = try flatten(std.testing.allocator, source);
     defer result.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(usize, 4), result.instructions.len);
+    // The entry marker is dropped; a label never consumed the pending
+    // hint, so the next real instruction keeps exactly its own hint.
+    try std.testing.expectEqual(@as(usize, 3), result.instructions.len);
     try std.testing.expect(result.instructions[0].upstream_loc != null);
     try std.testing.expectEqualStrings("up.rs", result.instructions[0].upstream_loc.?.file);
     try std.testing.expectEqual(@as(u32, 12), result.instructions[0].upstream_loc.?.line);
     try std.testing.expectEqual(@as(u32, 3), result.instructions[0].upstream_loc.?.col);
-    try std.testing.expect(result.instructions[1].upstream_loc == null);
-    try std.testing.expect(result.instructions[2].upstream_loc != null);
-    try std.testing.expectEqualStrings("up.rs", result.instructions[2].upstream_loc.?.file);
-    try std.testing.expectEqual(@as(u32, 14), result.instructions[2].upstream_loc.?.line);
-    try std.testing.expectEqual(@as(u32, 7), result.instructions[2].upstream_loc.?.col);
-    try std.testing.expect(result.instructions[3].upstream_loc == null);
+    try std.testing.expectEqual(InstKind.alloc, result.instructions[1].kind);
+    try std.testing.expect(result.instructions[1].upstream_loc != null);
+    try std.testing.expectEqualStrings("up.rs", result.instructions[1].upstream_loc.?.file);
+    try std.testing.expectEqual(@as(u32, 14), result.instructions[1].upstream_loc.?.line);
+    try std.testing.expectEqual(@as(u32, 7), result.instructions[1].upstream_loc.?.col);
+    try std.testing.expect(result.instructions[2].upstream_loc == null);
     try std.testing.expectEqual(@as(usize, result.instructions.len), result.loc_table.len);
     try std.testing.expect(result.loc_table[0] == null);
-    try std.testing.expect(result.loc_table[1] == null);
-    try std.testing.expect(result.loc_table[2] != null);
-    try std.testing.expectEqualStrings("up.rs", result.loc_table[2].?.file);
-    try std.testing.expect(result.loc_table[3] == null);
+    try std.testing.expect(result.loc_table[1] != null);
+    try std.testing.expectEqualStrings("up.rs", result.loc_table[1].?.file);
+    try std.testing.expect(result.loc_table[2] == null);
     try std.testing.expectEqualStrings("up.rs", result.function_sigs[0].upstream_loc.?.file);
     try std.testing.expectEqual(@as(u32, 12), result.function_sigs[0].upstream_loc.?.line);
     try std.testing.expectEqual(@as(u32, 3), result.function_sigs[0].upstream_loc.?.col);
+}
+
+test "flatten keeps an entry label that anything may name" {
+    for ([_][]const u8{
+        // an edge of the same body
+        "@entry(v: i64) -> i64:\nL_ENTRY:\nbr v -> L_ENTRY, L_DONE\nL_DONE:\nreturn v\n",
+        // a native escape
+        "@entry() -> i32:\nL_ENTRY:\n$br label %L_ENTRY$\nreturn 0\n",
+        // a macro body (an expansion may jump to it)
+        "[MACRO] AGAIN\njmp L_ENTRY\n[END_MACRO]\n@entry() -> i32:\nL_ENTRY:\nreturn 0\n",
+        // a constant that spells the name
+        "@entry() -> i32:\nL_ENTRY:\n@const NAME = utf8:\"L_ENTRY\"\nreturn 0\n",
+    }) |source| {
+        var result = try flatten(std.testing.allocator, source);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqual(InstKind.label, result.instructions[1].kind);
+    }
+    // A second function's marker is judged by its own body only, and a
+    // @test / @extern header is not an entry-marker header.
+    var result = try flatten(std.testing.allocator,
+        "@a(v: i64) -> i64:\nL_ENTRY:\nbr v -> L_ENTRY, L_X\nL_X:\nreturn v\n@b() -> i32:\nL_ENTRY:\nreturn 0\n@test \"t\"():\nL_TEST_ENTRY_0:\nreturn\n");
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(InstKind.label, result.instructions[1].kind);
+    try std.testing.expectEqual(InstKind.func_decl, result.instructions[5].kind);
+    try std.testing.expectEqual(InstKind.return_, result.instructions[6].kind);
+    try std.testing.expectEqual(InstKind.test_decl, result.instructions[7].kind);
+    try std.testing.expectEqual(InstKind.label, result.instructions[8].kind);
+    for (result.function_sigs) |sig_item| {
+        try std.testing.expect(result.instructions[sig_item.entry_inst_idx].kind != .label);
+    }
+}
+
+test "flatten drops entry markers before interning: later ids are the ones a re-intern assigns" {
+    // Three bodies, each with a marker; the first would have minted the
+    // label id. Every operand id must equal the id a fresh in-order
+    // re-intern of the surviving names assigns (the verifier's
+    // collectMetadata does exactly that).
+    var result = try flatten(std.testing.allocator,
+        "@a() -> i32:\nL_ENTRY:\nreturn 0\n@b(v: i64) -> i64:\nL_ENTRY:\nw = add v, 1\nreturn w\n@c() -> i32:\nL_ENTRY:\nreturn 1\n");
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 7), result.instructions.len);
+    for (result.function_sigs, [_]u32{ 0, 2, 5 }) |sig_item, at| {
+        try std.testing.expectEqual(at, sig_item.entry_inst_idx);
+    }
+    try std.testing.expect(result.symbols.findId("L_ENTRY") == null);
+    const v = result.symbols.findId("v").?;
+    const w = result.symbols.findId("w").?;
+    try std.testing.expectEqual(InstKind.op, result.instructions[3].kind);
+    try std.testing.expectEqual(w, result.instructions[3].operands[0].reg);
+    try std.testing.expect(v != w);
 }
 
 test "flatten rejects zero loc hint coordinates" {

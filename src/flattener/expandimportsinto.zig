@@ -29,6 +29,9 @@ const collectLocTableEntries = @import("emitrange.zig").collectLocTableEntries;
 const collectMacroDefinitions = @import("emitparsedline.zig").collectMacroDefinitions;
 const consumesPendingLoc = @import("importexpansion.zig").consumesPendingLoc;
 const countSourceLines = @import("cloneremappedsymboltext.zig").countSourceLines;
+const isIdentChar = @import("renderwithtokenreplacements.zig").isIdentChar;
+const isIdentStart = @import("renderwithtokenreplacements.zig").isIdentStart;
+const SourceLine = @import("importexpansion.zig").SourceLine;
 const deinitCachedMacroDefs = @import("appendexpandedimportcachehit.zig").deinitCachedMacroDefs;
 const deinitMacroMap = @import("appendexpandedimportcachehit.zig").deinitMacroMap;
 const emitRange = @import("emitrange.zig").emitRange;
@@ -494,7 +497,14 @@ fn flattenInternal(
     var macro_call_stack = std.array_list.Managed(*const MacroDef).init(allocator);
     defer macro_call_stack.deinit();
 
-    const lines = try scanSourceWithOrigins(allocator, expanded.source, expanded.line_package_identities.items[0..], expanded.line_package_hashes.items[0..], expanded.line_origin_paths.items[0..], expanded.line_origin_lines.items[0..]);
+    const scanned_lines = try scanSourceWithOrigins(allocator, expanded.source, expanded.line_package_identities.items[0..], expanded.line_package_hashes.items[0..], expanded.line_origin_paths.items[0..], expanded.line_origin_lines.items[0..]);
+    defer allocator.free(scanned_lines);
+    // Entry markers are removed from the source lines, before any line is
+    // interned, so every consumer that re-interns names in instruction
+    // order (the verifier's collectMetadata) sees the same id sequence as
+    // the flattener did. Dropping an emitted label afterwards shifted every
+    // later symbol id.
+    const lines = try dropEntryMarkerLines(allocator, scanned_lines);
     defer allocator.free(lines);
 
     try collectMacroDefinitions(allocator, lines, &macros, error_ctx);
@@ -581,6 +591,128 @@ fn flattenInternal(
         .owned_text = try owned_text.toOwnedSlice(),
         .trap = null,
     };
+}
+
+fn isEntryMarkerHeader(kind: classifier.LineKind) bool {
+    return kind == .func_decl or kind == .export_decl;
+}
+
+fn endsBody(kind: classifier.LineKind) bool {
+    return switch (kind) {
+        .func_decl, .ffi_wrapper_decl, .extern_decl, .export_decl, .test_decl, .gpu_decl, .macro_start => true,
+        else => false,
+    };
+}
+
+fn containsToken(text: []const u8, name: []const u8) bool {
+    if (name.len == 0) return false;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, name)) |at| {
+        const before_ok = at == 0 or !isIdentChar(text[at - 1]);
+        const end = at + name.len;
+        const after_ok = end >= text.len or !isIdentChar(text[end]);
+        if (before_ok and after_ok) return true;
+        from = at + 1;
+    }
+    return false;
+}
+
+/// A label that directly follows a `@func` / `@export` header (only blank,
+/// comment and `#loc` lines between) and that nothing else names is an
+/// entry marker (`L_ENTRY:` from the SLA frontend): it has no predecessor,
+/// joins nothing and only restates the entry. It is dropped from the
+/// source lines so the entry block starts at the header for every
+/// consumer. Kept, conservatively:
+/// - any other line of the same body (up to the next header or macro
+///   definition) names the label as a token: an edge, a native escape,
+///   a macro argument, a constant;
+/// - any macro definition, `#def` or `#npm_bind` anywhere names it (an
+///   expansion could produce an edge to it, or fold the name);
+/// - the body includes another file or holds a line the classifier does
+///   not know (its text is not inspected here);
+/// - the header sits inside a macro, `[REP]` or `[IF]` region.
+/// A label does not consume a pending `#loc`, so dropping it leaves every
+/// location hint where it was.
+fn dropEntryMarkerLines(allocator: std.mem.Allocator, lines: []const SourceLine) ![]SourceLine {
+    var elsewhere = try collectNamesOutsideBodies(allocator, lines);
+    defer elsewhere.deinit();
+    const out = try allocator.alloc(SourceLine, lines.len);
+    errdefer allocator.free(out);
+    var write: usize = 0;
+    var region_depth: usize = 0;
+    var macro_depth: usize = 0;
+    var i: usize = 0;
+    while (i < lines.len) : (i += 1) {
+        const kind = lines[i].classified.kind;
+        switch (kind) {
+            .macro_start => macro_depth += 1,
+            .macro_end => macro_depth -|= 1,
+            .rep_start, .if_start => region_depth += 1,
+            .rep_end, .if_end => region_depth -|= 1,
+            else => {},
+        }
+        out[write] = lines[i];
+        write += 1;
+        if (!isEntryMarkerHeader(kind) or macro_depth != 0 or region_depth != 0) continue;
+        var j = i + 1;
+        while (j < lines.len and (lines[j].classified.kind == .blank_or_comment or lines[j].classified.kind == .loc_hint)) : (j += 1) {}
+        if (j >= lines.len or lines[j].classified.kind != .label) continue;
+        const name = lines[j].classified.parts[0];
+        if (name.len == 0 or !isIdentStart(name[0])) continue;
+        if (entryMarkerNamed(lines, j, name, &elsewhere)) continue;
+        // Copy the blank / comment / `#loc` lines between header and
+        // marker, skip the marker itself.
+        var k = i + 1;
+        while (k < j) : (k += 1) {
+            out[write] = lines[k];
+            write += 1;
+        }
+        i = j;
+    }
+    if (write == out.len) return out;
+    return allocator.realloc(out, write);
+}
+
+fn entryMarkerNamed(lines: []const SourceLine, label_at: usize, name: []const u8, elsewhere: *const std.StringHashMap(void)) bool {
+    if (elsewhere.contains(name)) return true;
+    var j = label_at + 1;
+    while (j < lines.len and !endsBody(lines[j].classified.kind)) : (j += 1) {
+        switch (lines[j].classified.kind) {
+            .unknown => return true,
+            .expand => if (std.mem.indexOf(u8, lines[j].text, "INCLUDE") != null) return true,
+            else => {},
+        }
+        if (containsToken(lines[j].text, name)) return true;
+    }
+    return false;
+}
+
+/// Every identifier token any macro definition, `#def` or `#npm_bind`
+/// line spells; built once per flatten.
+fn collectNamesOutsideBodies(allocator: std.mem.Allocator, lines: []const SourceLine) !std.StringHashMap(void) {
+    var names = std.StringHashMap(void).init(allocator);
+    errdefer names.deinit();
+    var in_macro = false;
+    for (lines) |line| {
+        const kind = line.classified.kind;
+        if (kind == .macro_start) in_macro = true;
+        if (in_macro or kind == .def or kind == .npm_bind) {
+            const text = line.text;
+            var at: usize = 0;
+            while (at < text.len) {
+                if (!isIdentStart(text[at]) or (at > 0 and isIdentChar(text[at - 1]))) {
+                    at += 1;
+                    continue;
+                }
+                var end = at;
+                while (end < text.len and isIdentChar(text[end])) : (end += 1) {}
+                try names.put(text[at..end], {});
+                at = end;
+            }
+        }
+        if (kind == .macro_end) in_macro = false;
+    }
+    return names;
 }
 
 pub fn flatten(allocator: std.mem.Allocator, source: []const u8) !FlattenResult {
