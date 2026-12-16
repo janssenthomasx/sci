@@ -5,6 +5,94 @@
 - 原始证据：`/workspace/work/stage2-evidence/`（下文 `E/`）。宿主 Linux aarch64，2 核，Zig 0.17.0，LLVM 14。
 - 上游 `layola13/*` 只读；本记录所有提交只推到 `janssenthomasx/*` 的新分支，未动 main/master，未 force push。
 
+## R9. 第九轮（2026-12-16 15:3x – 17:xx CST）— SA 健全性缺口关闭（三处）、parseFromSlice 审计、8fbac4b1 推送
+
+本节置于最前，覆盖 `c9f7e656`（R8 文档）之后的一切。时间 CST；`git log` 为 UTC。`E/` = `/workspace/work/stage2-evidence/`。
+
+### R9.0 一句话结论
+- **SA 校验器健全性缺口（R8.4）已关闭，并顺带发现、关闭了同一类的另外两处**——三处都是「校验器接受、原生后端 `free` 一个不归它管的地址」：
+  1. `a254de28`：被调者可能原样返回自己的（非 move）指针参数时，调用结果不再是新鲜拥有者，而是该实参的**视图**（R9.2）。
+  2. `97926d0c`：`b = a` 复制一个视图时，`b` 继承视图状态，**不再铸出拥有者**（R9.3）。这正是 SLA 旧 `broadcast` 形状（`E/wip/r8-phi/r8b.sa`）仅靠 (1) 抓不住的那一步。
+  3. `f0b5d3b9`：堆拥有者与 untracked 指针（`-> *ptr` 结果）在汇合点**不再合并**（原补丁只为标量设计），否则原生代码在 untracked 路径上 `free` 栈地址（R9.4，新复现 `E/wip/r9/un3.sa`）。
+- 默认语料：三处修复合入后（`f0b5d3b9`）1935 / 57，逐文件差异 0，**新拒 ∅**（`E/logs/cmp-r9c.txt`）。strict：准入仍 0 / 1935，分布逐文件不变（§R9.6）。
+- sa_plugin_sla `8fbac4b1`（sret 栈槽）宽回归无回归，已推送（R8.4「宽回归」）。
+- 运行时其余 `parseFromSlice*` 默认借用站点（实际 19 处，不止 10 处）逐一审计：**无同类缺陷，无代码改动**（R9.5）。
+- strict 首拒因 branch_contract：本轮未改，列为阻塞（R9.6）。
+
+### R9.1 推送与远端
+- sci `janssenthomasx/sci` `stage2-hark-candidate-20261215`：`c9f7e656..f0b5d3b9` 于 2026-12-16 16:4x CST 推送（默认语料门禁通过之后）；`git ls-remote` → `f0b5d3b944a5ecc3bcf32ff34e23100891d6570e refs/heads/stage2-hark-candidate-20261215`。本文档提交之后的头见 §R10。
+- sa_plugin_sla `janssenthomasx/sa_plugin_sla` `stage2-hark-fix-20261215`：`git ls-remote` → `8fbac4b1aed94ef3b7688db9cf8caaf29bca5fff`（未变）。
+
+### R9.2 sci `a254de28` — 「原样返回参数」的调用结果是视图，不是拥有者
+- 缺口（R8.4 已描述）：校验器把任何 `-> ptr`（move / by-value 返回）调用结果当新鲜 Active 拥有者。被调者可以返回自己的非拥有指针参数，于是调用方对同一地址持有两个「拥有者」：
+  - `h = alloc; a = call @mk(h); !a; !h` 被接受（双重释放；`c856e16f` 的 `E/bin/r7b/sa check` 通过，`E/wip/r9/dbl.sa`）；
+  - `s = stack_alloc; a = call @mk(s); return a` 被接受（栈地址逃逸）；
+  - 汇合后 `!a`（`E/wip/r8-phi/phi3.sa`）被接受，原生 `free(): invalid pointer`。
+- 修：
+  - `src/verifier/return_alias.zig`（新）：逐签名的 may-alias 摘要——某个 `return` 可能交出哪些非 move 的指针参数：直接返回、经复制 / 指针算术 / cast、经嵌套的「原样返回」调用（不动点，≤16 轮，每体两遍以覆盖循环携带的复制）。只对 `-> ptr` 且非 borrow / raw / 可失败返回、非 extern 的函数计算。过近似只会把拥有者降为视图，不会新增接受。
+  - 调用点（`verify_body_arms_call_return.zig`）：摘要命中时结果为 `Active|BorrowView`；释放它只是结束视图——原生后端的 `is_malloc` 取自校验器的 after 状态（`emit_llvm_llvmc/assign_operand.zig` 167–176 行：含 0x10 即非 malloc），所以不再发 `free`。若被别名的实参是帧地址（栈槽），结果保留帧标志，`return` 它报 StackEscape。
+  - `mergeJoinMask`（`const_trap.zig`）：一条路径是拥有者、另一条是视图时不再按 `left & right` 合成 Active，而报 PhiStateConflict。
+- 测试 `src/verifier/tests_phi_provenance.zig`（已挂入 `src/verifier.zig` 的 test 块）：前 3 败 / 4（`E/logs/r9-phi-before.log`，修复源码 stash 掉、测试保留，head `c9f7e656`）→ 后全过。
+- `sa check`：`phi3.sa` 现报 PhiStateConflict（寄存器 `a`，L_TWO 路径 Composite vs Active）；`straight` / `dbl` 仍接受且原生通过。说明：直线形状的原生「通过」在修复前后都不能证明安全——LLVM 会消掉未被观察的 malloc/free 对；证据在校验器 delta 与后端 `is_malloc` 的取值关系上，而不在运行结果上。
+
+### R9.3 sci `97926d0c` — 复制视图就是移动视图
+- 缺口：`armAssign` 对 `b = a` 先结束视图 `a`，再把 `b` 设为普通 Active。任何视图（原样返回的结果、借用）复制一次就重新变成拥有者。SLA 修前生成的 `broadcast = tmp_2015 ... !broadcast; broadcast = alloc 24` 正是此形状：仅有 R9.2 时 `r8b.sa` 仍 `check ok`。
+- 修：目标继承源的视图状态；有 origin 的视图对该 origin 重新借用（结束源时 origin 锁计数减一，此处加一，总数不变）。
+- 测试「copying a view moves the view」：在 `a254de28` 上败（`E/logs/r9-viewcopy-before.log`）→ 后过。
+
+### R9.4 sci `f0b5d3b9` — 拥有者不与 untracked 指针汇合（本轮新发现）
+- 缺口：`mergeJoinMask` / `snapshotStatesCompatible` 的「Active ↔ Untracked」补丁本为标量（一条路径立即数、另一条 op 结果）设计，但对指针同样放行；标签处取第一个前驱的状态。复现 `E/wip/r9/un3.sa`：untracked 块在前时 `sa check` 通过，`sa test` 的 not-taken 用例 `free(): invalid pointer`（signal 6，`E/bin/r9a/sa`）；块序相反（`un2.sa`）时原生只是泄漏——同一程序的安全性取决于块的书写顺序。
+- 修：`ownerJoinsUntracked`——每条前向 / 回边上，Active 一侧既无 ephemeral-scalar 也无 raw-pointer 标志（真正的拥有者）而另一侧 Untracked，报 PhiStateConflict。标量照旧汇合（对照用例保留）。
+- 测试「an owner never joins an untracked pointer」（两种块序 + 标量对照）：在 `97926d0c` 上败（`E/logs/r9-untracked-before.log`）→ 后过。
+
+### R9.4a 三处修复的门禁
+- 4 套单元（Debug）：`a254de28` 19 / 586 / 587 / 587（`E/logs/unit-r9phi-*`），`97926d0c` 19 / 587 / 588 / 588（`unit-r9b-*`），`f0b5d3b9` 19 / 588 / 589 / 589（`unit-r9c-*`；日志里的 head 是提交前的父提交，源码即为该提交内容），全部通过、失败集 ∅。
+- ReleaseFast：`a254de28` rc=0 788 s（`E/logs/build-r9a.log`，dirty=0）；`f0b5d3b9` rc=0 791 s（`E/logs/build-r9c.log`，dirty=0）。
+- 默认语料（vs `c856e16f` 即 r7b）：`a254de28` 1935 / 57，逐文件差异 0，新拒 ∅（`E/logs/cmp-r9a.txt`，646 s）；`f0b5d3b9`（含三处）1935 / 57，逐文件差异 0，新拒 ∅（`E/logs/cmp-r9c.txt`；`E/slacorpus/check-r9c.tsv`）。
+- strict：准入 0 / 1935，首拒因分布与 r7b 逐文件相同（`E/logs/cmp-r9cstrict.txt`，§R9.6）。
+
+### R9.5 运行时其余 `parseFromSlice*` 默认借用站点审计（无改动）
+- 实际站点 19 处（`parseFromSlice` 15、`parseFromSliceLeaky` 5，含 `sa_tls_shaped.zig` 3 处 `Parsed(Profile)`、`core_util` / `w02` 的 `[]const []const u8`、`json_util`），不止 R8.3 列的 10 处。
+- 判据：借用只在「文档或其切片活得比输入久」时危险。逐一确认：输入均为调用期间由调用者持有的参数；文档均为函数局部（`defer deinit` 或函数局部 arena）；逃出函数的一律复制（`dupe` / `concat` / `join` / `Stringify.valueAlloc` / 追加到输出缓冲）或交给会复制的 OpenSSL setter。唯一把文档交还调用者的 API 是已修的 `sa_json_parse`。
+- 逐站点表：`E/wip/r9-parse-audit.md`。残余提示：`sa_tls_shaped` 的 `Effective` 按设计借用 `Parsed(Profile)`，只在 `doConnect*` 复制它保留的一切时才安全；将来给 `ShapedHandle` 增加字段须 dupe。
+
+### R9.6 strict 首拒因（r9c）
+| 首拒因 | r9c（`f0b5d3b9`） | r7b（`c856e16f`） |
+|---|---:|---:|
+| `permit:branch_contract` | 1101 | 1101 |
+| `permit:loop_invariant` | 202 | 202 |
+| `permit:result_binding` | 191 | 191 |
+| `permit:constant_use` | 124 | 124 |
+| `permit:declaration` | 79 | 79 |
+| `permit:scalar_contract` | 74 | 74 |
+| `permit:formal_effect` | 63 | 63 |
+| `permit:local_producer` | 46 | 46 |
+| `error[UndefinedMacro]` | 42 | 42 |
+| `permit:direct_call` | 34 | 34 |
+| `permit:explicit_terminator` | 20 | 20 |
+| `error[UnknownRegister]` | 5 | 5 |
+| `error[ForbiddenSyntax]` | 3 | 3 |
+| `error[MemoryLeak]` | 2 | 2 |
+| `error[StackEscape]` | 1 | 1 |
+| `error[UseAfterMove]` | 1 | 1 |
+| `permit:empty` | 1 | 1 |
+| `error[PhiStateConflict]` | 1 | 1 |
+| `error[CapabilityMismatch]` | 1 | 1 |
+| `error[InteriorPtrEscape]` | 1 | 1 |
+| `TOTAL` | 1992 | 1992 |
+
+准入 **0 / 1935**；与 r7b 逐文件相同（`E/logs/cmp-r9cstrict.txt`：per-file diff 0，新拒 ∅）。来源 `E/slacorpus/strict-dist-r9c.txt`（623 s）。
+
+branch_contract 本轮未动、列为阻塞：现计划只证明一种分支形状（单个整数标量参数、至多一个堆令牌与一个共享视图、两个后继），语料中的函数几乎都是一般 CFG。放宽它需要一般 CFG 的逐路径出口证明（ExitPlan 事件序列、交接哈希都要随之扩展），或由上游声明 strict 只覆盖一个子集——这是范围决定，不是一个可以「放开」的门（诊断 §11.4、§12.3）。
+
+### R9.7 如实开放 / 阻塞（第九轮末）
+1. **原生后端 `is_malloc` 仍不按路径**：三处校验器修复让校验器不再接受会触发它的形状（凡汇合处两侧所有权不一致都报冲突），但后端本身仍按书写顺序累积。若将来校验器再出现一处「两侧不一致却合并」的补丁，原生代码会再次 `free` 错误地址。根治是后端按 SSA phi 生成逐路径所有权位，或校验器把每个释放点的「是否 malloc」作为证据交给后端。开放。
+2. 视图与其被视对象之间没有生命周期约束：`h = alloc; a = call @mk(h); !h; load a` 仍被接受（视图无 origin 锁——摘要只知道「可能返回参数 i」，不建立借用）。这是悬垂读，不是错误释放；`.borrow` 返回的调用结果同样如此。开放，修法是对命中摘要的结果以对应实参为 origin 建立共享借用（会改变 SLA `__sret` 调用方的锁序，须逐文件测语料）。
+3. 可失败返回（`-> ptr!`）不做摘要：`?` 解包后的结果仍按拥有者处理。语料中未见「可失败地原样返回参数」的形状；开放。
+4. strict 准入 0 / 1935；branch_contract 阻塞（R9.6）。
+5. thread_pool 跨线程 `task::poll`、项 1 可失败借用、constant_use、sa_plugin_sla 1019 文件全量对照：本轮预算放在三处健全性修复上，未动。
+6. 测试运行器 fs / time 默认策略：待上游决定。
+
 ## R8. 第七 / 第八轮（2026-12-16 14:1x – 16:xx CST）— d5404975 之后的全部变化
 
 本节置于最前，覆盖 `09ddd758`（R5/R6 文档）之后的一切。时间 CST；`git log` 为 UTC。`E/` = `/workspace/work/stage2-evidence/`。
