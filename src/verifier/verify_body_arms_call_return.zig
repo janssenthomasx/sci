@@ -494,6 +494,7 @@ pub fn armCallWithReadArgument(
                             fa_origin = aid;
                             if (@import("collect_metadata.zig").isFrameBound(vb.flags, vb.origins, vb.state, aid)) fa_frame = true;
                         }
+                        if (fa_count == 1 and fa_origin != null and handsOffArgument(vb, &scope, next, fa_origin.?)) break :fa;
                         const lock = if (fa_count == 1) passThroughOrigin(vb, fa_origin, dest_id) else null;
                         try vb.fallible_alias.put(dest_id, .{ .origin = lock, .frame = fa_frame });
                     }
@@ -516,12 +517,21 @@ pub fn armCallWithReadArgument(
                         }
                         break :blk maskOf(.active) | maskOf(.borrow_view);
                     } else ret_state;
-                    vb.state[idx] = final_state;
+                    // R10: `r = call @f(x); ^x` hands the plain owner `x` to
+                    // the call (the SLA by-value idiom: the callee returns
+                    // the buffer it was given). The result is then the one
+                    // owner, as before R9, and `x` is consumed next; making
+                    // it a view that borrows `x` rejected the hand-off and
+                    // leaked natively (neither register freed).
+                    const handoff = alias_count == 1 and alias_origin != null and
+                        handsOffArgument(vb, &scope, next, alias_origin.?);
+                    vb.state[idx] = if (handoff) ret_state else final_state;
+                    if (handoff) alias_frame = false;
                     // R10: the view borrows the one argument it may alias,
                     // so that argument cannot be released while the view
                     // lives (`h = alloc; a = call @mk(h); !h; load a` was a
                     // read after free). A view argument lends its own root.
-                    if (alias_count == 1) if (passThroughOrigin(vb, alias_origin, dest_id)) |o| {
+                    if (alias_count == 1 and !handoff) if (passThroughOrigin(vb, alias_origin, dest_id)) |o| {
                         @import("collect_metadata.zig").setBorrowState(vb.state, vb.flags, vb.origins, vb.locks, dest_id, o, false, false);
                     };
                     // VERIFIER-BFULL (G2): a call returning a scalar
@@ -561,6 +571,21 @@ pub fn armCallWithReadArgument(
         vb.fatal_terminated = true;
     }
     return null;
+}
+
+/// R10: `next` is `^arg` and `arg` is a plain heap owner: the call
+/// consumes it and its result is the one owner.
+fn handsOffArgument(vb: *const VerifyBodyCtx, scope: anytype, next: ?*const inst.Instruction, arg: u32) bool {
+    const n = next orelse return false;
+    if (n.kind != .move_ or n.operands[0] != .reg) return false;
+    const nid = scope.slotOf(n.operands[0].reg) orelse return false;
+    if (nid != arg or arg >= vb.state.len) return false;
+    const st = vb.state[arg];
+    if ((st & maskOf(.active)) == 0) return false;
+    if ((st & (maskOf(.borrow_view) | maskOf(.ffi_borrow) | maskOf(.untracked) | maskOf(.interior_ptr) | maskOf(.consumed) | maskOf(.locked_read) | maskOf(.locked_mut))) != 0) return false;
+    const rs = @import("reg_state_change.zig");
+    if ((vb.flags[arg] & (rs.regFlagStackAlloc | rs.regFlagFrameAddress | regFlagRawPointer | regFlagEphemeralScalar)) != 0) return false;
+    return true;
 }
 
 /// R10: the register a pass-through view borrows: the aliased argument,

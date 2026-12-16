@@ -446,3 +446,83 @@ test "phi provenance: a fallible pass-through payload is a view of its argument"
         \\    return 0
     );
 }
+
+// The ordinary text body path (`sa check`): text_borrow_params is on,
+// so pass-through views and their locks are live, unlike `verify()`.
+fn expectText(source: []const u8, ok: bool) !void {
+    var flat = try @import("../flattener.zig").flatten(std.testing.allocator, source);
+    defer flat.deinit(std.testing.allocator);
+    const verified = try @import("free_annotated_slice.zig").verifyInput(std.testing.allocator, flat.instructions, flat.const_decls, .{}, true);
+    switch (verified) {
+        .ok => |v| {
+            var owned = v;
+            owned.deinit(std.testing.allocator);
+            if (!ok) return error.TestUnexpectedResult;
+        },
+        .trap => |report| if (ok) {
+            std.debug.print("unexpected trap {s}: {s}\n", .{ @tagName(report.trap), report.message });
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+// R11: `r = call @f(x); ^x` is the SLA by-value hand-off (the callee
+// returns the buffer it was given and the caller gives `x` up). The
+// result is the one owner; the R10 view lock must not reject the `^x`
+// (corpus w/217 `tmp_74 = call @sla__sort_insert(tmp_68); ^tmp_68`,
+// w/247 `tmp_109 = call @sla__sort_insert(tmp_103); ^tmp_103`).
+// Text body mode: in `verify()` the lock never applies, so a test there
+// passes with or without the fix.
+test "phi provenance: text body: a pass-through call followed by ^arg hands the owner over" {
+    try expectText(
+        \\@mk(a: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    s = a
+        \\    t = 7
+        \\    store s+0, t as i64
+        \\    !t
+        \\    return s
+        \\
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h = alloc 40
+        \\    r = call @mk(h)
+        \\    ^h
+        \\    v = load r+0 as i64
+        \\    !v
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , true);
+    // The result really is the owner: dropping it is a leak.
+    try expectText(
+        \\@mk(a: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return a
+        \\
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h = alloc 40
+        \\    r = call @mk(h)
+        \\    ^h
+        \\    z = 0
+        \\    return z
+    , false);
+    // Only an immediate `^arg` hands off: releasing the argument while
+    // the view lives is still the R10 read-after-free reject.
+    try expectText(
+        \\@mk(a: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return a
+        \\
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h = alloc 40
+        \\    r = call @mk(h)
+        \\    !h
+        \\    v = load r+0 as i64
+        \\    !v
+        \\    z = 0
+        \\    return z
+    , false);
+}
