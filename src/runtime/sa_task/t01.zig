@@ -5,7 +5,10 @@ const trampoline = @import("t03.zig").trampoline;
 
 pub const linux = std.os.linux;
 
-pub const supported = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux;
+// x86_64 (sa_task_ctx.s) and, since hark stage2 2026-12-16, aarch64
+// (sa_task_ctx_aarch64.s) Linux.
+pub const supported = (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64) and builtin.os.tag == .linux;
+const is_aarch64 = builtin.cpu.arch == .aarch64;
 
 pub const SA_TASK_OK: i32 = 0;
 
@@ -141,11 +144,13 @@ pub fn monotonicNs() i64 {
 /// slot read back as 0.) Only rsp/rip VALUES are captured.
 /// Layout is fixed by sa_task_ctx.s: rsp, rip, then
 /// r15,r14,r13,r12,rbx,rbp.
+/// aarch64 (sa_task_ctx_aarch64.s): sp, lr, then x19..x29, d8..d15.
 pub const RescueFrame = extern struct {
     rsp: u64 = 0, // rsp in the arming frame after the arm call returns
     rip: u64 = 0, // return address into the arming frame
-    regs: [6]u64 = std.mem.zeroes([6]u64), // r15,r14,r13,r12,rbx,rbp
+    regs: [rescue_regs]u64 = std.mem.zeroes([rescue_regs]u64), // r15,r14,r13,r12,rbx,rbp
 };
+const rescue_regs = if (is_aarch64) 19 else 6;
 
 pub extern fn sa_task_ctx_switch(old_sp: *u64, new_sp: u64) void;
 
@@ -493,8 +498,22 @@ pub fn freeStack(region: []align(4096) u8) void {
     _ = linux.munmap(region.ptr, region.len);
 }
 
+extern fn sa_task_ctx_boot() callconv(.c) void;
+
 pub fn initStackFrame(g: *Goroutine) void {
     const top = (@intFromPtr(g.region.ptr) + g.region.len) & ~@as(usize, 15);
+    if (is_aarch64) {
+        // 160-byte switch frame (see sa_task_ctx_aarch64.s): the first
+        // switch restores x30 = boot, which enters the trampoline with
+        // the underflow trap as its return address.
+        const frame: [*]u64 = @ptrFromInt(top - 20 * 8);
+        for (0..20) |i| frame[i] = 0;
+        frame[0] = @intFromPtr(&trampoline); // x19: entry
+        frame[1] = @intFromPtr(&stackUnderflowTrap); // x20: entry's return address
+        frame[11] = @intFromPtr(&sa_task_ctx_boot); // x30: first `ret` target
+        g.sp = @intFromPtr(frame);
+        return;
+    }
     const frame: [*]u64 = @ptrFromInt(top - 8 * 8);
     frame[0] = 0; // r15
     frame[1] = 0; // r14

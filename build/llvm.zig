@@ -175,6 +175,10 @@ pub fn addTaskCtxToModule(b: *std.Build, module: *std.Build.Module, target: std.
     if (target.cpu.arch == .x86_64 and target.os.tag == .linux) {
         module.addAssemblyFile(b.path("src/runtime/sa_task_ctx.s"));
     }
+    // aarch64 Linux port (hark stage2, 2026-12-16).
+    if (target.cpu.arch == .aarch64 and target.os.tag == .linux) {
+        module.addAssemblyFile(b.path("src/runtime/sa_task_ctx_aarch64.s"));
+    }
 }
 
 pub fn addB64SwizzleToModule(b: *std.Build, module: *std.Build.Module) void {
