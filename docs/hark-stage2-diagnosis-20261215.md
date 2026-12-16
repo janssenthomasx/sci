@@ -2,6 +2,7 @@
 
 - 作者：Hark（代 janssenthomasx 执行），写于 2026-12-15 23:15 CST 起，数值在 2026-12-16 00:00 CST 前后补齐（见各节「读数时间」）；2026-12-16 02:4x CST 按第二轮结果更新 §1.3、§1.4、新增 §1.6、§2、§5、§8（第二轮逐项读数见结果文档 §0）。
   - 第二轮提交：`f5e3f23e`（项 1）、`51397067`（项 3）、`324ee4b8`（项 4）；sa_plugin_sla `f679695e`（G2）。
+  - 第三轮（2026-12-16 09:00 – 11:xx CST）提交：sci `6e43dddc`（C 后端 `?`）、`c802cabe`（llvmc 常量操作数）、`38308619`（P0-C SA 层 transfer）、`1f200008`（aarch64 sa_task，解 `PANIC 60911`）；sa_plugin_sla `9e8489c5`（P0-C clone 守护测试）、`26f74e33`（P0-E `mem::forget` 别名）。逐项读数见结果文档 §R3；本文 §1.6、§8 已按第三轮更新，新增 §9。
 - 载体：本仓分支 `stage2-hark-candidate-20261215`（fork `janssenthomasx/sci`）。
   - `ac1f9f29` = 上游 `layola13/sci` main 头（2026-12-15 读取）。
   - `d6d895b2` = dot 分支头 `dot-sci-read-trajectory`（最后提交 2026-12-15 19:38:28 CST）。
@@ -123,8 +124,8 @@ p0a_take_to_sink_twice run_rc=134
 
 ### 1.6 第二轮新发现（默认模式，均开放）
 
-1. **C 后端丢掉 `?` 错误路径。** `sa build-c fb1.sa` 生成的 C 中 `?quoted` 被降为直接取值，失败值从不向上传播（`E/item4/` 探针）。项 4 后 fb1 在 check 期即拒，但合法形（先 `!` 后 `?`）`build-c` 仍 rc=0，其 C 产物同样没有错误分支。这是独立于项 4 的语义缺陷：C 后端与 llvmc 后端对同一已验证程序给出不同语义。
-2. **`E/entry/constuse.sa` 后端不一致。** 模块内 `load HELLO+0 as u8` 后不使用：默认 `check ok`，llvmc `emit body failed … op 4`（build 失败），而 `run` rc=0。违反「check 通过即能构建」，且三条路径（check / llvmc / run）对同一输入三种结论。
+1. **（第三轮已关：sci `6e43dddc`）C 后端丢掉 `?` 错误路径。** `sa build-c fb1.sa` 生成的 C 中 `?quoted` 被降为直接取值，失败值从不向上传播（`E/item4/` 探针）。项 4 后 fb1 在 check 期即拒，但合法形（先 `!` 后 `?`）`build-c` 仍 rc=0，其 C 产物同样没有错误分支。这是独立于项 4 的语义缺陷：C 后端与 llvmc 后端对同一已验证程序给出不同语义。
+2. **（第三轮已关：sci `c802cabe`）`E/entry/constuse.sa` 后端不一致。** 模块内 `load HELLO+0 as u8` 后不使用：默认 `check ok`，llvmc `emit body failed … op 4`（build 失败），而 `run` rc=0。违反「check 通过即能构建」，且三条路径（check / llvmc / run）对同一输入三种结论。
 3. 工具侧（非编译器缺陷，记录在案）：沙箱重启会重置 `/usr`，`libLLVM-14.so.1` 链接丢失后 `sa` 全部 rc=127；任何语料/运行脚本必须先 source `/workspace/tools/sa-env.sh`，并检查结果中没有 rc=127 行（`E/logs/item4-corpus-rerun-note.txt`）。
 
 ---
@@ -247,13 +248,22 @@ p0a_take_to_sink_twice run_rc=134
 
 逐文件 join（`rc` 与首条错误文本）：main vs `f48ab381` 差异 0 行（`E/slacorpus/diff-main-vs-fix2.tsv` 为空）；`86be567b` vs `f48ab381` 差异 0 行。拒绝名集三者相同（`comm -3` 输出 0 行），新拒名集 = ∅。
 
-## 8. 如实开放清单（2026-12-16 第二轮后）
+## 8. 如实开放清单（2026-12-16 第三轮中途，替代第二轮版本）
 
+已关（第三轮）：C 后端 `?`（`6e43dddc`）；`constuse.sa` 后端不一致（`c802cabe`）；P0-C SA 层经浅副本 transfer（`38308619`）；P0-E 运行时 `PANIC 60911`（`1f200008`，根因：aarch64 无 sa_task 上下文原语，`ERR_UNSUPPORTED` → `Chan::new` panic）；P0-E `mem::forget(rx)` 解构别名泄漏（sa_plugin_sla `26f74e33`）。
+
+仍开放：
 1. **项 2 可失败借用 strict 签发**：未提交代码；`E/entry/fbok.sa` strict 仍 `fallible_contract` 拒（结果文档 §0.4）。
-2. **C 后端丢 `?` 错误路径**（§1.6-1）。
-3. **`constuse.sa` 后端不一致**：check ok / llvmc emit 失败 / run rc=0（§1.6-2）。
-4. **P0-C 浅克隆**：SA 层（memcpy + transfer + 双 `!`）与 SLA clone 深拷贝均未改。
-5. **P0-E channel/defer**：合法单发送运行 `PANIC: code=60911`，根因未定位（阻塞）。
-6. **strict 准入率 0 / 1935**：首拒因 declaration 1500 / explicit_terminator 434 / empty 1（`E/slacorpus/strict-dist-item4.txt`）；越过 declaration 后多数文件还会落在 `constant_use`。
-7. **sa_plugin_sla `tests/test_unit_async_thread_pool.sla` 运行挂起**：`81bfd37b` 与 `f679695e` 两侧均 300 s 超时（测试二进制 0% CPU，疑似线程池死锁），既有问题、非 G2 引入（`E/logs/g2-rt-{before,after}.txt`）；根因未查。
-8. 其余：SLA 前端提取链/闭包/`unwrap_or` 组合子、P1-C/P1-D/P2-*、minims 90 份不在沙箱、上游 main 在 Zig 0.17 不能构建、宿主 aarch64 不能复现 x86-64 读数。
+2. **P0-C `p0c_shallow_take`**（两次 `take` 后各自 `!`）：代码与 slot_double_move 单元已过，ReleaseFast 构建与默认语料门禁进行中（结果文档 §R3）。
+3. **P0-C SLA clone 深拷贝**：5 种形状已有守护测试且通过（`9e8489c5`），其它形状未审。
+4. **strict 准入率 0 / 1935**：上次实测（`324ee4b8`）首拒因 declaration 1500 / explicit_terminator 434 / empty 1；第三轮提交未触 strict，未重测。
+5. **sa_plugin_sla `tests/test_unit_async_thread_pool.sla` 运行挂起**：既有，根因未查。
+6. **sa_plugin_sla match 臂内 `return` 时 Result 外壳寄存器不退役**：`tests/test_unit_text_mpsc_channel_destructure_drop.sla` `roundtrip()` 前后均 `MemoryLeak`（`tmp_80`）；`test_unit_def_xlvi_chan_select_text`、`test_unit_go_select_tail` 同类，既有。
+7. 其余：SLA 前端提取链/闭包/`unwrap_or` 组合子、P1-C/P1-D/P2-*、minims 90 份不在沙箱、上游 main 在 Zig 0.17 不能构建、宿主 aarch64 不能复现 x86-64 读数。
+
+## 9. 第三轮诊断要点
+
+- `PANIC 60911` 的根因不是通道记账而是平台：`sa_task` 只有 x86_64 上下文汇编，aarch64 上 `init` 返回 `ERR_UNSUPPORTED`，所有经 sa_task 的通道在合法单发送上即 panic；任务测试在 aarch64 上 45/46 被跳过，掩盖了这一点。补齐 AAPCS64 上下文后 46/46 通过。教训：门禁里的「跳过」必须计数并解释，否则平台缺口会被读成「通过」。
+- P0-E 的 `mem::forget` 泄漏属于「别名寄存器 vs 对象寄存器」记账：scope-exit 经别名退役对象，而 forget 把别名标为已消费，跳过了这条路径。同族的 match 臂内 `return` 外壳泄漏（§8-6）是另一条出口路径上的同型缺口。
+- 每项门禁成本（本机 2 核 aarch64）：sci ReleaseFast 构建约 14 min，默认语料约 11 min，4 套单元约 3 min；sa_plugin_sla Debug 构建约 1.5 min。
+

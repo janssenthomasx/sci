@@ -5,6 +5,62 @@
 - 原始证据：`/workspace/work/stage2-evidence/`（下文 `E/`）。宿主 Linux aarch64，2 核，Zig 0.17.0，LLVM 14。
 - 上游 `layola13/*` 只读；本记录所有提交只推到 `janssenthomasx/*` 的新分支，未动 main/master，未 force push。
 
+## R3. 第三轮（2026-12-16 09:00 – 11:xx CST）— 逐项结果、门禁与开放清单
+
+本节为第三轮新增，置于最前；§0（第二轮）与 §1 起（第一轮）原样保留。时间均为 CST（UTC+8；`git log` 显示的是 UTC）。所有「后」读数来自本轮重建的二进制：sci 为 `E/bin/<label>/sa`（ReleaseFast），sa_plugin_sla 为 `zig-out/bin/sla`（Debug，`SCI_ROOT=sci-stage2`）。
+
+### R3.1 逐项前 / 后
+
+| 项 | 仓 / 提交 | 状态 | 前 | 后 | 回归测试 |
+|---|---|---|---|---|---|
+| C 后端 `?` 错误路径（第二轮旁见 1） | sci `6e43dddc` | **已关** | `build-c` 把 `x = ?q` 降为直接拷贝、无失败后继，extern 一律 trap；build-c 与 llvmc 在错误路径上语义不同 | 可失败直接调用记录状态影子（`sa_fstatus_cell`/`s<N>`），`?` 按状态分支（同 llvmc `try_early`）；`?` 不再被当死存储删除；可失败 extern 以 llvmc 线 ABI 弱链接宿主符号 | `tests/c_backend_fallible_err_path.sh`：前（`e3fcde49` 二进制）FAIL ok/err；后 PASS ok/err，build-c == llvmc |
+| `constuse.sa` 后端不一致（第二轮旁见 2） | sci `c802cabe` | **已关** | `load HELLO+K`：check ok、run rc=0，llvmc `emit body failed … op 4` | `BuildState.operand()` 把常量名解析为其地址（与 `assignOperand`、C 路、解释器一致） | `tests/llvmc_const_operand.sh`：前 FAIL unused/used；后 PASS，原生 rc == run rc（0 与 101） |
+| P0-C 浅克隆 SA 层：memcpy 后经副本 `transfer` | sci `38308619` | **本面已关** | `E/repro/p0c_shallow_clone.sa` 默认 `check ok` | `UseAfterMove`（新 `checkTransfer`，`src/verifier/slot_double_move.zig`）；ctl_ok / ctl_refill_between / ctl_two_fields 仍收 | slot_double_move 表新增 2 拒 + 3 对照：前 2 拒例被收（jobs=1/2 共 4 错），后全过 |
+| P0-C 浅克隆 SLA clone 层 | sa_plugin_sla `9e8489c5` | **本面已关（仅回归守护）** | 5 种形状（字段/借用尾、分支 sink、`Vec<String>` 结构、`Vec<Vec>`）在 `f679695e` 已全过；仓内 cxlvii harness 4/4 ×10 字节一致 | 无代码改动，加测试锁定 | `tests/test_unit_p0c_clone_fresh_storage_shapes.sla` |
+| P0-E 运行时 `PANIC 60911`（第二轮阻塞项） | sci `1f200008` | **已关** | aarch64 上 `sa_task` 返回 `ERR_UNSUPPORTED`，SLA 中任何 `Chan::new` 运行即 `PANIC: code=60911`，rc=111（`E/item5/probes-before.txt`）；sa_task 任务测试 1 过 45 跳过 | 新增 `src/runtime/sa_task_ctx_aarch64.s`（AAPCS64 switch/arm/resume），`t01.zig` 帧布局、`build/llvm.zig` 汇编、发现脚本接受 aarch64；e1/e2 探针 5 次 rc=0 | sa_task 任务测试 46/46（前 1 过 45 跳）；`tools/check-task-test-discovery.sh` 通过（`E/item5/`） |
+| P0-E `mem::forget` 解构 mpsc 别名泄漏 | sa_plugin_sla `26f74e33` | **已关** | `E/p0e/m2c.sla`：TEXT 路 `MemoryLeak 1012`，寄存器 `tmp_0`（通道对象寄存器）；`mem::forget(rx)` 只遗忘别名寄存器 | `mem::forget(rx)` 同时遗忘通道对象寄存器（遗忘语义，不 `MPSC_FREE`），语句与表达式两种形式 | `tests/test_unit_p0e_mpsc_forget_alias.sla`（3 例，已接入 `tools/run_diag_checks.sh`）：前 rc=1 `MemoryLeak 1012`；后 3/3 |
+| P0-C `p0c_shallow_take`（两次 `take` 后各自 `!`） | sci（进行中） | **进行中** | 默认 `check ok` | 见文末更新 | slot_double_move 表 2 拒 + 3 对照：前 4 错（2 例 × jobs 1/2），后全过（Debug 单元） |
+
+### R3.2 sci 门禁读数
+
+| 提交 | 单元 verifier / ownership_ledger / text_schedule / text_forward | 默认语料（1992） | 逐文件差异 / 新拒名集 |
+|---|---|---|---|
+| `6e43dddc` | 578 / 19 / 579 / 579，失败集 ∅ | 1935 / 57 | 0 / ∅ |
+| `c802cabe` | 578 / 19 / 579 / 579，失败集 ∅ | 1935 / 57 | 0 / ∅ |
+| `38308619` | 578 / 19 / 579 / 579，失败集 ∅ | 1935 / 57 | 0 / ∅ |
+| `1f200008` | 578 / 19 / 579 / 579，失败集 ∅（`E/logs/unit-item5-*`）；ReleaseFast 构建 rc=0，823 s | 1935 / 57（`E/slacorpus/check-item5.tsv`，640 s） | 0 / ∅（vs item4，`E/cmp.sh item4 item5`） |
+
+### R3.3 sa_plugin_sla 门禁读数（`26f74e33`）
+
+| 检查 | 前 `9e8489c5` | 后 `26f74e33` |
+|---|---|---|
+| `tools/run_diag_checks.sh`（`SA=E/sawrap`） | 58 过 / 4 败（p0e 新块 + 3 个既有 workspace 文案检查：MissingDefaultMember、InvalidFormat、InvalidPath） | 59 过 / 3 败（同 3 个既有 workspace 检查） |
+| 50 个既有含 mpsc/forget/channel/Chan 的测试 `sla test`（`E/logs/treg-item1-{before,after}.tsv`） | — | rc 与失败名集逐文件相同，0 差异 |
+
+前后均失败的既有项（非本轮引入，列入开放）：`test_unit_text_mpsc_channel_destructure_drop` 在 `roundtrip()` 中 match 臂内 `return` 时 Result 外壳寄存器未退役（`MemoryLeak`，`tmp_80`）；`test_unit_def_xlvi_chan_select_text`、`test_unit_go_select_tail` 同为 `MemoryLeak`；`test_extern_ssh_server`、`test_extern_final_task` 网络相关失败；`test_unit_vec_index_assign` 1 例；`test_unit_go_async_interop` `now` 未定义。
+
+### R3.4 验收门禁清单（第三轮）
+
+| 门禁 | `6e43dddc` | `c802cabe` | `38308619` | `1f200008` | spsla `9e8489c5` | spsla `26f74e33` |
+|---|---|---|---|---|---|---|
+| 独立提交 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 仓内测试 fail-before / pass-after | ✅ | ✅ | ✅ | ✅（1/45 跳 → 46/46） | 守护（前后均过） | ✅ |
+| 4 套单元失败集 ∅ | ✅ | ✅ | ✅ | ✅ | 不适用 | 不适用；diag 无新败 |
+| 默认语料 1935/57、新拒 ∅ | ✅ | ✅ | ✅ | ✅ | 不适用 | 不适用；50 文件 0 差异 |
+| strict：未证者仍拒 | ✅（未改 strict） | ✅ | ✅ | ✅ | — | — |
+| 推送 + `ls-remote` | ✅ | ✅ | ✅ | ✅ `1f200008` | ✅ | ✅ `26f74e33` |
+
+### R3.5 如实开放清单（第三轮中途）
+
+1. `p0c_shallow_take`：代码与单元已过，构建 + 语料门禁进行中。
+2. 项 2（可失败借用 strict 签发，`E/entry/fbok.sa`）：仍 `fallible_contract` 拒，未提交代码。
+3. strict 准入率：上次实测 0 / 1935（declaration 1500 / explicit_terminator 434 / empty 1，`324ee4b8`）；本轮提交未触 strict，未重测。
+4. sa_plugin_sla `test_unit_async_thread_pool` 挂起：根因未查。
+5. sa_plugin_sla match 臂内 `return` 的 Result 外壳泄漏（R3.3 末段）：既有，未查。
+6. 其余同 §0 / §4：SLA 前端提取链/闭包/`unwrap_or`、P1-C/D、P2-*、minims 不在沙箱、上游 main 在 Zig 0.17 不能构建。
+
+推送核头（`git ls-remote`）：`janssenthomasx/sci` `stage2-hark-candidate-20261215` = `1f200008`（本文档提交前）；`janssenthomasx/sa_plugin_sla` `stage2-hark-fix-20261215` = `26f74e334110c838e8217a3888a6070285253d1a`。
+
 ## 0. 第二轮（2026-12-16 00:00 – 02:4x CST）— 逐项结果与验收门禁
 
 本节是第二轮新增；§1 起保留第一轮记录，表格已补第二轮列。所有「后」读数都是本轮重新构建的二进制（`E/bin/<label>/sa`，ReleaseFast，`dirty=0`）。
@@ -245,9 +301,9 @@ SAB 后端按简报 §4.6 封存未测（P1-A 曾见 `UnsupportedSabDirectFeatur
 | P0-A/B SA 兜底（容器槽 → owning 形参两次） | 本面已关 | §2.3、§2.4；sci `f48ab381` |
 | P0-A/B SLA 前端 move 记账：宏按值形参、Option/Result `unwrap`、模块 const 按值（G2） | 本面已关 | 第二轮 `f679695e`，§0.3 |
 | P0-A/B/D SLA 前端 move 记账：其余（提取链、闭包、`unwrap_or` 等组合子） | 开放 | 未改；minims 不在沙箱 |
-| P0-C 浅克隆（SA 层：memcpy+transfer+双 `!`） | 开放 | `p0c_shallow_clone` 默认仍收 |
+| P0-C 浅克隆（SA 层：memcpy+transfer+双 `!`） | 本面已关（第三轮） | sci `38308619`；`p0c_shallow_take` 见 §R3 |
 | P0-C 浅克隆（SLA clone 深拷贝） | 开放 | 未改 |
-| P0-E defer/channel/mpsc | **阻塞** | `e1_chan_send_string`、`e2_defer_send_string` 运行 `PANIC: code=60911`（`E/probe-master-1.tsv`），根因未定位 |
+| P0-E defer/channel/mpsc | 本面已关（第三轮） | 运行时 `PANIC 60911` 由 sci `1f200008`（aarch64 sa_task 上下文）关闭；`mem::forget` 解构别名泄漏由 sa_plugin_sla `26f74e33` 关闭；见 §R3 |
 | P1-A Vec map→collect | 本面已关 | `c37d1ba4`；skip/take+adapter、bytes/keys/values、VecDeque 未做 |
 | P1-B const String | 本面已关 | `b059b539`；其余 P1-B 项（数组载荷步长、宏赋值丢失、format 临时缓冲早释）未做 |
 | P1-B 新发现：String `==/!=` 比较头指针 | 本面已关 | `81bfd37b`；复现 `E/slaprobe/string_ne_two_locals.sla`；`&String` 与 `String` 混比、`str` 与 `String` 混比未覆盖 |
@@ -256,15 +312,15 @@ SAB 后端按简报 §4.6 封存未测（P1-A 曾见 `UnsupportedSabDirectFeatur
 | strict-text：惰性常量前置门（项 3） | 已关 | 第二轮 `51397067`；点名常量仍落 `constant_use` |
 | `?` 早返回泄漏（项 4，默认模式） | 已关 | 第二轮 `324ee4b8` |
 | strict-text：可失败借用（项 2） | **开放** | 未提交代码；§0.4 |
-| 新发现：C 后端丢 `?` 错误路径 | **开放** | §0.6 旁见；诊断 §1.6 |
-| 新发现：`constuse.sa` 后端不一致（check ok / llvmc emit 失败 / run rc=0） | **开放** | §0.6 旁见；诊断 §1.6 |
+| 新发现：C 后端丢 `?` 错误路径 | 已关（第三轮） | sci `6e43dddc` |
+| 新发现：`constuse.sa` 后端不一致（check ok / llvmc emit 失败 / run rc=0） | 已关（第三轮） | sci `c802cabe` |
 | strict 准入率 | **0 / 1935** | 分布见 §0.5 |
 | sa_plugin_sla `test_unit_async_thread_pool` 运行挂起 | **开放（既有）** | `81bfd37b` / `f679695e` 两侧均 300 s 超时；§0.3 |
 
 ## 5. 阻塞项
 
 1. **minims（90 份）与 34 份 check-reject 对照不在沙箱**：简报路径 `/media/vdb/soundness-audit/minims/` 在本机不存在（仅有名单 `E/minims-index.json`）。因此「修复后 34 对照仍拒、诊断不退化」本轮无法验证；以 1992 文件语料零新拒代替，**不等价**。
-2. **channel 运行时 `PANIC 60911`**：P0-E 在合法单发送上即 panic，需先定位运行时再谈 defer 记账。
+2. ~~channel 运行时 `PANIC 60911`~~：第三轮已解除（sci `1f200008`）。
 3. **主线构建**：上游 main `ac1f9f29` 在 Zig 0.17 不能构建；main 对照二进制是加了本地补丁的（未提交）。
 4. 宿主为 aarch64，dot 文档的 x86-64 读数（如 `--normal-exit` 观测）不能在此复现。
 
