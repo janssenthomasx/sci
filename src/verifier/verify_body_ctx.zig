@@ -12,6 +12,8 @@ const LabelSnapshot = @import("reg_state_change.zig").LabelSnapshot;
 const SaxValidationContext = @import("reg_state_change.zig").SaxValidationContext;
 const VerifierBufferPool = @import("clear_borrow_ctx.zig").VerifierBufferPool;
 
+pub const FallibleAlias = struct { origin: ?u32, frame: bool };
+
 pub const VerifyBodyCtx = struct {
     // Only the currently verified region, never a whole-body approval.
     local_owners: @import("ownership_ledger.zig").Ledger,
@@ -35,6 +37,9 @@ pub const VerifyBodyCtx = struct {
     current_scope: ?FunctionRegScope,
     interior: InteriorContext,
     atomic_history: std.AutoHashMap(u64, u8),
+    /// R10: a fallible call result whose callee may hand back one of its
+    /// pointer arguments; `? r` then yields a view, not a fresh owner.
+    fallible_alias: std.AutoHashMap(u32, FallibleAlias),
     labels: std.AutoHashMap(u32, LabelSnapshot),
     defined_labels: std.AutoHashMap(u32, void),
     /// MEM-EXT: labels that are the target of a backwards branch. Their

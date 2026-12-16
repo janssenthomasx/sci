@@ -474,6 +474,29 @@ pub fn armCallWithReadArgument(
                     // releasing it ends the view (no native free), it
                     // cannot join an owner on another path, and a view of
                     // a frame address keeps the frame flag (no return).
+                    // R10: a fallible callee may hand back an argument too;
+                    // remember it on the fallible register so `? r` yields
+                    // the view (armTry), not a fresh owner.
+                    _ = vb.fallible_alias.remove(dest_id);
+                    if (!parsed.is_indirect and (ret_state & maskOf(.fallible)) != 0) fa: {
+                        const si = vb.metadata.sig_index_by_name.get(parsed.callee) orelse break :fa;
+                        if (si >= vb.metadata.param_alias_returns.len) break :fa;
+                        const bits = vb.metadata.param_alias_returns[si];
+                        if (bits == 0) break :fa;
+                        var fa_origin: ?u32 = null;
+                        var fa_count: usize = 0;
+                        var fa_frame = false;
+                        for (parsed.args, 0..) |arg, ai| {
+                            if (ai >= 64 or (bits >> @intCast(ai)) & 1 == 0) continue;
+                            fa_count += 1;
+                            if (!isIdentLike(arg.text)) continue;
+                            const aid = resolveScopedRegId(&scope, &vb.metadata.symbols, arg.text) orelse continue;
+                            fa_origin = aid;
+                            if (@import("collect_metadata.zig").isFrameBound(vb.flags, vb.origins, vb.state, aid)) fa_frame = true;
+                        }
+                        const lock = if (fa_count == 1) passThroughOrigin(vb, fa_origin, dest_id) else null;
+                        try vb.fallible_alias.put(dest_id, .{ .origin = lock, .frame = fa_frame });
+                    }
                     const alias_bits: u64 = if (!parsed.is_indirect and (ret_state & maskOf(.fallible)) == 0) blk: {
                         const si = vb.metadata.sig_index_by_name.get(parsed.callee) orelse break :blk 0;
                         if (si >= vb.metadata.param_alias_returns.len) break :blk 0;
@@ -621,6 +644,15 @@ pub fn armTryWithReadExits(
     if (assignValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], dst_id, vb.state, vb.flags, maskOf(.active), &vb.interior)) |tr| return tr;
     // VERIFIER-BFULL (G3): unwrapping a fallible scalar yields a scalar.
     vb.flags[@intCast(dst_id)] = if (src_is_scalar) regFlagEphemeralScalar else 0;
+    // R10: the payload of a pass-through fallible call is a view of the
+    // argument it may alias, exactly like the infallible call result.
+    if (vb.fallible_alias.fetchRemove(src_id)) |kv| if (!src_is_scalar) {
+        vb.state[@intCast(dst_id)] = maskOf(.active) | maskOf(.borrow_view);
+        if (kv.value.origin) |o| if (o != dst_id and o < vb.state.len and (vb.state[o] & (maskOf(.consumed) | maskOf(.untracked))) == 0) {
+            @import("collect_metadata.zig").setBorrowState(vb.state, vb.flags, vb.origins, vb.locks, dst_id, o, false, false);
+        };
+        if (kv.value.frame) vb.flags[@intCast(dst_id)] |= @import("reg_state_change.zig").regFlagFrameAddress;
+    };
     return null;
 }
 

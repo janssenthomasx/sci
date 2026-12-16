@@ -111,7 +111,9 @@ pub fn compute(
     while (changed and rounds < 16) : (rounds += 1) {
         changed = false;
         for (sigs, 0..) |s, si| {
-            if (s.return_ty != .ptr or s.return_fallible) continue;
+            // R10: fallible `-> ptr!` returns are summarised too; the
+            // call site carries the alias to the `?` unwrap.
+            if (s.return_ty != .ptr) continue;
             const rc = s.return_cap orelse .move;
             if (rc == .borrow or rc == .raw) continue;
             if (s.kind == .external) continue;
@@ -141,7 +143,7 @@ pub fn compute(
                             const name = bareName(line["return".len..]);
                             if (map.get(name)) |m| result |= m;
                         },
-                        .assign, .op, .ptr_add, .raw_cast, .assume_safe, .assume_borrow, .borrow, .move_ => {
+                        .assign, .op, .ptr_add, .raw_cast, .assume_safe, .assume_borrow, .borrow, .move_, .try_ => {
                             const a = splitAssign(item.raw_text) orelse continue;
                             var env = Env{ .map = &map };
                             forEachIdent(a.rhs, &env, addIdent);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const FallibleAlias = @import("verify_body_ctx.zig").FallibleAlias;
 const const_decl = @import("../common/const_decl.zig");
 const inst = @import("../common/instruction.zig");
 const pkg_manifest = @import("../pkg/manifest.zig");
@@ -116,6 +117,7 @@ pub fn verifyBody(
             .alloc_size_known = &.{},
         },
         .atomic_history = std.AutoHashMap(u64, u8).init(allocator),
+        .fallible_alias = std.AutoHashMap(u32, FallibleAlias).init(allocator),
         .labels = std.AutoHashMap(u32, LabelSnapshot).init(allocator),
         .defined_labels = std.AutoHashMap(u32, void).init(allocator),
         .backedge_labels = std.AutoHashMap(u32, void).init(allocator),
@@ -156,6 +158,7 @@ pub fn verifyBody(
         if (vb.current_scope) |*scope| scope.deinit();
     }
     defer vb.atomic_history.deinit();
+    defer vb.fallible_alias.deinit();
     defer {
         var it = vb.labels.iterator();
         while (it.next()) |entry| entry.value_ptr.deinit(allocator);
@@ -825,6 +828,7 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         }
 
         vb.atomic_history.clearRetainingCapacity();
+        vb.fallible_alias.clearRetainingCapacity();
         vb.defined_labels.clearRetainingCapacity();
         // Do NOT clear backedge_labels here: 53b pre-scans it for the whole
         // module above. Label ids are module-wide interned, so entries for

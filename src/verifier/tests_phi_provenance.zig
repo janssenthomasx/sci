@@ -390,3 +390,59 @@ test "phi provenance: a local copy of a stack view is a view move, not an escape
         \\    return b
     , .stack_escape);
 }
+
+// R10: a fallible `-> ptr!` callee may hand back its argument as well.
+// The `?` payload was a fresh owner: a double free (`!a; !h`) and a
+// stack escape (`return a` of a stack slot) were accepted.
+test "phi provenance: a fallible pass-through payload is a view of its argument" {
+    try expectTrap(
+        \\@mk(out: ptr) -> ptr!:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@esc() -> ptr!:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    r = call @mk(s)
+        \\    a = ? r
+        \\    return a
+    , .stack_escape);
+    try expectTrap(
+        \\@mk(out: ptr) -> ptr!:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@join(take: u8) -> u64!:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    r = call @mk(s)
+        \\    a = ? r
+        \\    br take -> L_ONE, L_TWO
+        \\
+        \\L_ONE:
+        \\    !a
+        \\    a = alloc 24
+        \\    jmp L_JOIN
+        \\
+        \\L_TWO:
+        \\    jmp L_JOIN
+        \\
+        \\L_JOIN:
+        \\    !a
+        \\    !take
+        \\    return 0
+    , .phi_state_conflict);
+    try expectOk(
+        \\@mk(out: ptr) -> ptr!:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@ok() -> u64!:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    r = call @mk(s)
+        \\    a = ? r
+        \\    !a
+        \\    return 0
+    );
+}
