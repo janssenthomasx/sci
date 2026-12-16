@@ -1,0 +1,4 @@
+@const HELLO = utf8:"hello"
+@main() -> i32:
+    w = load HELLO+1 as i32
+    return w

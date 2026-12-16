@@ -493,7 +493,17 @@ pub const BuildState = struct {
 
     pub fn operand(self: *BuildState, op: inst.Operand) !COperand {
         return switch (op) {
-            .reg => |slot_or_id| .{ .kind = .reg, .reg = try self.regSlot(slot_or_id), .i64_value = 0, .u64_value = 0, .f64_value = 0, .ty = .i64, .name = null },
+            .reg => |slot_or_id| blk: {
+                // A register operand naming a module constant is the
+                // constant's address, as in assignOperand, the C route
+                // (const-alias slots) and the interpreter. Without this a
+                // `load HELLO+0` read an uninitialized slot and emission
+                // failed although check accepted it (hark stage2).
+                if (self.regName(slot_or_id)) |name| {
+                    if (self.const_names.contains(name)) break :blk try self.textOperand(name);
+                }
+                break :blk .{ .kind = .reg, .reg = try self.regSlot(slot_or_id), .i64_value = 0, .u64_value = 0, .f64_value = 0, .ty = .i64, .name = null };
+            },
             .imm_i64 => |v| .{ .kind = .imm_i64, .reg = 0, .i64_value = v, .u64_value = 0, .f64_value = 0, .ty = .i64, .name = null },
             .imm_int => |v| .{ .kind = .imm_i64, .reg = 0, .i64_value = v, .u64_value = 0, .f64_value = 0, .ty = .i64, .name = null },
             .imm_u64 => |v| .{ .kind = .imm_u64, .reg = 0, .i64_value = 0, .u64_value = v, .f64_value = 0, .ty = .i64, .name = null },

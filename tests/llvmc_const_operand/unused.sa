@@ -1,0 +1,4 @@
+@const HELLO = utf8:"hello"
+@main() -> i32:
+    b = load HELLO+0 as u8
+    return 0
