@@ -209,7 +209,8 @@ test "R10: release lowering carries per-release owner evidence" {
         .{ .before = 0x0201, .frees = false }, // interior pointer
     };
     for (cases) |c| {
-        var changes = [_]@import("../verifier/reg_state_change.zig").RegStateChange{.{ .reg = h_id, .before = c.before, .after = 0x08 }};
+        // The verifier keys its delta by the operand it walked (slot 0 here).
+        var changes = [_]@import("../verifier/reg_state_change.zig").RegStateChange{.{ .reg = 0, .before = c.before, .after = 0x08 }};
         const annotated = referee.AnnotatedInstruction{ .base = item, .delta = .{ .changes = changes[0..] }, .gas_step_cost = 0 };
         const lowered = (try lowerInstruction(std.testing.allocator, &state, annotated)) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(c.frees, lowered.is_malloc);
@@ -219,4 +220,78 @@ test "R10: release lowering carries per-release owner evidence" {
     const none = referee.AnnotatedInstruction{ .base = item, .delta = .{ .changes = &.{} }, .gas_step_cost = 0 };
     const lowered = (try lowerInstruction(std.testing.allocator, &state, none)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!lowered.is_malloc);
+}
+
+// R11: the evidence must come from what the verifier actually records.
+// On the ordinary text path its delta is keyed by function slot; R10
+// looked it up by global id, so every text-body `!h` lowered with
+// is_malloc = false and no user allocation was ever freed natively.
+fn releaseEvidence(source: []const u8, func: []const u8, release_text: []const u8) !bool {
+    const a = std.testing.allocator;
+    var flat = try flattener.flatten(a, source);
+    defer flat.deinit(a);
+    const verified = try @import("../verifier/free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{}, true);
+    var ok = switch (verified) {
+        .ok => |v| v,
+        .trap => |report| {
+            std.debug.print("unexpected trap {s}: {s}\n", .{ @tagName(report.trap), report.message });
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer ok.deinit(a);
+    const fsig = for (ok.function_sigs) |f| {
+        if (std.mem.eql(u8, f.name, func)) break f;
+    } else return error.TestUnexpectedResult;
+    var anon_string_names = std.StringHashMap([*:0]const u8).init(a);
+    defer anon_string_names.deinit();
+    var function_sig_index = std.StringHashMap(usize).init(a);
+    defer function_sig_index.deinit();
+    var shared_tables = SharedEmitTables{
+        .const_names = std.StringHashMap(void).init(a),
+        .emitted_pos_by_sig = &.{},
+        .indirect_by_slot = std.StringHashMap(?usize).init(a),
+        .indirect_slot_candidates = std.StringHashMap([]const IndirectSlotCandidate).init(a),
+        .indirect_by_offset = &.{},
+    };
+    defer shared_tables.const_names.deinit();
+    defer shared_tables.indirect_by_slot.deinit();
+    defer shared_tables.indirect_slot_candidates.deinit();
+    const start: usize = fsig.entry_inst_idx;
+    var end: usize = start + 1;
+    while (end < ok.annotated.len and ok.annotated[end].base.kind != .func_decl and ok.annotated[end].base.kind != .test_decl) end += 1;
+    const body = ok.annotated[start + 1 .. end];
+    var state = BuildState{ .allocator = a, .symbols = &ok.symbols, .fsig = fsig, .reg_operands_are_global_ids = @import("atomic_rmw_op.zig").functionUsesGlobalRegIds(fsig, body), .const_names = &shared_tables.const_names, .anon_string_names = &anon_string_names, .function_sigs = &.{}, .function_sig_index = &function_sig_index, .shared = &shared_tables };
+    for (body) |row| {
+        if (row.base.kind != .release) continue;
+        if (!std.mem.eql(u8, std.mem.trim(u8, row.base.raw_text, " \t"), release_text)) continue;
+        const lowered = (try lowerInstruction(a, &state, row)) orelse return error.TestUnexpectedResult;
+        return lowered.is_malloc;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "R11: a text-body release of an owner carries the verifier's owner evidence" {
+    const src =
+        \\@mk(a: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    s = a
+        \\    return s
+        \\
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    pad = 1
+        \\    !pad
+        \\    h = alloc 64
+        \\    r = call @mk(h)
+        \\    v = load r+0 as u64
+        \\    !v
+        \\    !r
+        \\    !h
+        \\    z = 0
+        \\    return z
+    ;
+    // `h` is the heap owner: its release frees.
+    try std.testing.expect(try releaseEvidence(src, "main", "!h"));
+    // `r` is a pass-through view of `h`: its release never frees.
+    try std.testing.expect(!try releaseEvidence(src, "main", "!r"));
 }

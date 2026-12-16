@@ -262,8 +262,14 @@ fn lowerForInput(allocator: std.mem.Allocator, state: *BuildState, body_item: re
             // insensitive) is_malloc flag agree, so a definition emitted
             // later in block order can no longer turn a view / untracked
             // / interior pointer on another path into a `free`.
+            // R11: the verifier's delta is keyed by the register index
+            // the verifier walked (`vb.state[item.operands[0].reg]`):
+            // a function slot on the ordinary text path, a global id on
+            // the generic one. The operand as written is that key;
+            // mapping it to a global id first (R10) missed every text
+            // body release, so no `!h` was ever freed.
             .is_malloc = if (base.operands[0] == .reg)
-                releaseFreesOwner(body_item.delta.changes, try state.regGlobalId(base.operands[0].reg))
+                releaseFreesOwner(body_item.delta.changes, base.operands[0].reg)
             else
                 false,
         },
@@ -445,9 +451,9 @@ pub fn emitWorker(comptime VerifiedType: type, context_ptr: *anyopaque) void {
 /// is a PhiStateConflict there). A view, an FFI borrow, an untracked value
 /// or an interior pointer is never freed; neither is a register the
 /// release did not change (a plain non-owner).
-pub fn releaseFreesOwner(changes: anytype, reg_global_id: u32) bool {
+pub fn releaseFreesOwner(changes: anytype, verifier_reg: u32) bool {
     for (changes) |change| {
-        if (change.reg != reg_global_id) continue;
+        if (change.reg != verifier_reg) continue;
         const live = change.before & (0x01 | 0x02 | 0x04) != 0;
         return live and (change.before & (0x10 | 0x20 | 0x40 | 0x0200)) == 0;
     }
