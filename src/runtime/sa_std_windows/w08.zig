@@ -489,7 +489,8 @@ pub export fn sa_std_process_group_id() u32 {
 
 pub export fn sa_json_parse(json_bytes: ?[*]const u8, len: u64) u64 {
     const input = constBytes(json_bytes, len) catch return 0;
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, input, .{}) catch return 0;
+    // The document owns its bytes: the caller may free `input` after parse.
+    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, input, .{ .allocate = .alloc_always }) catch return 0;
     const document = std.heap.page_allocator.create(JsonDocument) catch {
         parsed.deinit();
         return 0;

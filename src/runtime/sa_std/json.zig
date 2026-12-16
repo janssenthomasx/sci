@@ -429,6 +429,35 @@ test "sa_json object set/get/enumerate/remove roundtrip" {
     try std.testing.expectEqualStrings("{\"a\":7,\"c\":\"hello\",\"d\":42,\"e\":true,\"f\":2.5,\"g\":null}", text);
 }
 
+test "sa_json_parse document owns its bytes: freeing the input never invalidates keys or strings" {
+    // A caller may free its read buffer right after parsing (net_info does).
+    // Keys and string values must not borrow the input slice.
+    const docs = [_][]const u8{
+        "{\"entries\":[{\"name\":\"lo\"},{\"name\":\"eth0\"}]}",
+        // A second shape with an out-of-range integer literal.
+        "{\"entries\":[{\"name\":\"lo\"}],\"n\":123456789012345678901234567890}",
+    };
+    for (docs) |src| {
+        const buf = try std.testing.allocator.alloc(u8, src.len);
+        @memcpy(buf, src);
+        const root = sa_json_parse(buf.ptr, @intCast(buf.len));
+        @memset(buf, 'X');
+        std.testing.allocator.free(buf);
+        try std.testing.expect(root != 0);
+        defer _ = sa_json_free(root);
+        var entries: u64 = 0;
+        try std.testing.expectEqual(SA_STD_OK, sa_json_object_get(root, "entries", 7, &entries));
+        defer _ = sa_json_free(entries);
+        var ent: u64 = 0;
+        try std.testing.expectEqual(SA_STD_OK, sa_json_array_get(entries, 0, &ent));
+        defer _ = sa_json_free(ent);
+        var p: ?[*]const u8 = null;
+        var l: u64 = 0;
+        try std.testing.expectEqual(SA_STD_OK, sa_json_object_get_string(ent, "name", 4, &p, &l));
+        try std.testing.expectEqualStrings("lo", p.?[0..@intCast(l)]);
+    }
+}
+
 test "sa_json array push appends in order" {
     const doc = "[]";
     const root = sa_json_parse(doc.ptr, @intCast(doc.len));

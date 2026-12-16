@@ -153,7 +153,16 @@ fn fastDocumentFromSlice(allocator: std.mem.Allocator, input: []const u8) ?*Json
     if (!@import("json_config.zig").fast_dom) return null;
     const arena = allocator.create(std.heap.ArenaAllocator) catch return null;
     arena.* = std.heap.ArenaAllocator.init(allocator);
-    const value = @import("json_dom_fast.zig").tryParseValue(arena.allocator(), input) orelse {
+    // The fast DOM slices escape-free keys and strings out of its input.
+    // Parse a copy owned by the document's arena, so the caller may free
+    // its buffer as soon as parse returns (a borrowed key read after that
+    // free is a use-after-free: net_interfaces did exactly this).
+    const owned = arena.allocator().dupe(u8, input) catch {
+        arena.deinit();
+        allocator.destroy(arena);
+        return null;
+    };
+    const value = @import("json_dom_fast.zig").tryParseValue(arena.allocator(), owned) orelse {
         arena.deinit();
         allocator.destroy(arena);
         return null;
@@ -173,7 +182,9 @@ fn fastDocumentFromSlice(allocator: std.mem.Allocator, input: []const u8) ?*Json
 
 pub fn jsonDocumentFromSlice(allocator: std.mem.Allocator, input: []const u8) !*JsonDocumentHandle {
     if (fastDocumentFromSlice(allocator, input)) |document| return document;
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, input, .{});
+    // `.alloc_always`: the default `.alloc_if_needed` returns keys and
+    // strings that point into `input`; the document must own its bytes.
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, input, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     const document = try allocator.create(JsonDocumentHandle);
     document.* = .{
