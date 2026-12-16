@@ -938,6 +938,57 @@ test "phi provenance: text body: a plain argument a callee may release is moved 
     , "main", "!t"));
 }
 
+test "phi provenance: text body: a laundered release in another block is the smart-pointer drop idiom" {
+    // R15: SLA's Arc/Rc drop launders the handle (`u = add s, 0`), then
+    // frees the box through a second copy only on the last-reference
+    // path, and gives the binding up with `^s` after the join. Tracking
+    // the laundered root across the branch made the two incoming paths
+    // disagree (21 default-corpus files, PhiStateConflict on `s`).
+    try expectText(r14_drop ++
+        \\@rd(^s: ptr) -> i32:
+        \\L_ENTRY:
+        \\    u = add s, 0
+        \\    c = 1
+        \\    br c -> L_FREE, L_AFTER
+        \\L_FREE:
+        \\    !c
+        \\    w = add u, 0
+        \\    fr = call @drop_block(^w)
+        \\    !fr
+        \\    jmp L_END
+        \\L_AFTER:
+        \\    !c
+        \\    jmp L_END
+        \\L_END:
+        \\    !u
+        \\    ^s
+        \\    v = 0
+        \\    return v
+        \\
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    r = call @rd(^t)
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , true);
+    // Inside one block the laundered release still consumes the root.
+    try expectText(r14_drop ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    u = add t, 0
+        \\    fr = call @drop_block(^u)
+        \\    !fr
+        \\    x = load t+0 as u64
+        \\    !x
+        \\    ^t
+        \\    z = 0
+        \\    return z
+    , false);
+}
+
 test "phi provenance: text body: a laundered address releases its root once" {
     const src = r14_drop ++
         \\@main() -> i32:

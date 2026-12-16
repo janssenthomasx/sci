@@ -887,6 +887,13 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         // R14: the no-op `!x` / `^x` after a release through a call is
         // only recognised in the block of that call.
         vb.released_roots.clearRetainingCapacity();
+        // R15: a laundered address is tracked within its block only. The
+        // SLA smart-pointer drop (Arc/Rc/Box) frees the box through a
+        // laundered copy on the last-reference path alone and gives the
+        // binding up after the join; carrying the root's release across
+        // the branch made the paths disagree. Across blocks the address
+        // is untracked again, as before R14.
+        vb.laundered.clearRetainingCapacity();
         if (vb.defined_labels.contains(item.operands[1].label)) {
             return trapReport(.duplicate_label, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "label is already defined", "rename the label or merge the blocks");
         }
