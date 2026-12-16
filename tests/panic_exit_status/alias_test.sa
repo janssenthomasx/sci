@@ -1,0 +1,4 @@
+@test "a panic whose code is 128 mod 256 is a failure"():
+L_TEST_ENTRY:
+    panic(9600)
+    return

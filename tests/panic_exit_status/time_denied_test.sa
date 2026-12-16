@@ -1,0 +1,10 @@
+@import "sa_std/time/time.sa"
+
+@test "denied clock reads are reported once"():
+L_TEST_ENTRY:
+    EXPAND TIME_NOW_NS a
+    EXPAND TIME_NOW_NS b
+    !a
+    !b
+    panic(7)
+    return

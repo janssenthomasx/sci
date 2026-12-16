@@ -174,7 +174,10 @@ pub fn toOutcome(display_name: []const u8, term: sio.Child.Term, stderr: []const
         };
     }
     return switch (termination) {
-        .exited => |code| if (code == 0) .passed else .{
+        // A panic is never a pass, whatever status it left: a panic
+        // runtime that truncates its exit status to 0 must not turn a
+        // failing test green.
+        .exited => |code| if (code == 0 and !stderrHasPanic(stderr)) .passed else .{
             .failed = .{
                 .display_name = display_name,
                 .reason = .{ .exited = code },
@@ -322,6 +325,16 @@ test "failure formatting surfaces assertion values before raw stderr" {
 test "should panic classification treats PANIC output as success" {
     const outcome = toOutcome("panic path", .{ .exited = 128 }, "PANIC: code=99\n", true);
     try std.testing.expect(outcome == .passed);
+}
+
+test "a panic that exited 0 is still a failure" {
+    const outcome = toOutcome("aliased panic", .{ .exited = 0 }, "PANIC: code=9600\n", false);
+    try std.testing.expect(outcome == .failed);
+    switch (outcome) {
+        .failed => |failure| try std.testing.expectEqual(@as(u32, 0), failure.reason.exited),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(toOutcome("clean exit", .{ .exited = 0 }, "", false) == .passed);
 }
 
 test "should panic classification fails if panic is missing" {

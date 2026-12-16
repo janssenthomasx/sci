@@ -3956,7 +3956,11 @@ static void emit_panic_msg(EmitCtx *e) {
     };
     LLVMBuildCall2(e->builder, LLVMGlobalGetValueType(e->write_fn), e->write_fn, write_args_exit1, 3, "");
 
-    LLVMValueRef exit_code = LLVMBuildAdd(e->builder, code, LLVMConstInt(e->i32_ty, 128, 0), "exit_code");
+    // Exit status 128 + (code & 0x7f), as the interpreter and the Zig
+    // lowerer do. A plain code + 128 truncates to 0 for every code that is
+    // 128 mod 256 (panic(9600) exited 0 and a test runner read it as pass).
+    LLVMValueRef low_code = LLVMBuildAnd(e->builder, code, LLVMConstInt(e->i32_ty, 0x7f, 0), "panic_low_code");
+    LLVMValueRef exit_code = LLVMBuildOr(e->builder, low_code, LLVMConstInt(e->i32_ty, 128, 0), "exit_code");
     LLVMBuildCall2(e->builder, LLVMGlobalGetValueType(e->exit_fn), e->exit_fn, &exit_code, 1, "");
     LLVMBuildUnreachable(e->builder);
 }

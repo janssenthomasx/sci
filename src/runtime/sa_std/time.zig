@@ -19,18 +19,32 @@ const policyAllows = @import("../sa_std.zig").policyAllows;
 const sio = @import("../sa_std.zig").sio;
 const weekdayNames = @import("../sa_std.zig").weekdayNames;
 
+const policyBootstrapWriteStderr = @import("../sa_std.zig").policyBootstrapWriteStderr;
+
+/// Set once the first denied clock read has been reported.
+var time_denied_reported = std.atomic.Value(bool).init(false);
+
+/// A denied clock read returns 0. Say so once per process on stderr:
+/// a loop waiting for elapsed time otherwise spins forever in silence.
+fn timeAllowed() bool {
+    if (policyAllows(.time)) return true;
+    if (!time_denied_reported.swap(true, .monotonic))
+        policyBootstrapWriteStderr("[sa-policy] time denied: clock reads return 0 (no policy grants time; set SA_POLICY_ALLOW_ALL=1 or a policy that allows time)\n");
+    return false;
+}
+
 pub export fn sa_time_instant_ns() u64 {
-    if (!policyAllows(.time)) return 0;
+    if (!timeAllowed()) return 0;
     return monotonicNowNs() catch return 0;
 }
 
 pub export fn sa_time_unix_s() i64 {
-    if (!policyAllows(.time)) return 0;
+    if (!timeAllowed()) return 0;
     return sio.timestampSeconds();
 }
 
 pub export fn sa_time_unix_ms() i64 {
-    if (!policyAllows(.time)) return 0;
+    if (!timeAllowed()) return 0;
     return std.Io.Clock.real.now(sio.io()).toMilliseconds();
 }
 
