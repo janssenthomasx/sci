@@ -5,6 +5,79 @@
 - 原始证据：`/workspace/work/stage2-evidence/`（下文 `E/`）。宿主 Linux aarch64，2 核，Zig 0.17.0，LLVM 14。
 - 上游 `layola13/*` 只读；本记录所有提交只推到 `janssenthomasx/*` 的新分支，未动 main/master，未 force push。
 
+## R13. 第十三轮（2026-12-16 18:4x – 20:xx CST）— 六个 spsla 新拒逐行定性与修复、5ab4a949 运行时回归（暂存不推）、推送
+
+本节置于最前，覆盖 §R12 之后的一切。时间 CST；`git log` 为 UTC。`E/` = `/workspace/work/stage2-evidence/`。
+
+### R13.0 一句话结论
+- 已推送的 R9–R11 在 sa_plugin_sla 测试上造成 6 个新的 `sa check` 拒绝：**4 个是真问题**（SLA 代码生成把 sret 栈槽地址经 `result = h` 带出函数，非 sret 版本直接返回悬空指针），在 sa_plugin_sla `abad6235` 修复；**2 个是校验器误拒**，在 sci `90080321`（lxxii）与 `01b19922`（sse）修复。六个测试现在全部 `check ok`；其中 4 个运行通过，另 2 个的运行失败与 R9 之前的旧二进制完全相同（环境：live 代理线程 / SSE 桩），带桩时 sse 3 / 3 通过。
+- rtc12（MALLOC_CHECK_=3）发现 **R12 的 `5ab4a949`（llvmc：调用返回 / 移动的拥有者带 is_malloc）引入运行时回归**：sa_plugin_sla treg 抽样 137 个里 12 个从全过变为 `free(): invalid pointer` / `double free` / panic。根因是 SLA 的按值聚合传参约定与 SA 语义不一致、此前被「调用返回的拥有者从不原生释放」掩盖（§R13.3）。`5ab4a949` 已从本地分支摘下（保存在本地分支 `park/r12-llvmc-is-malloc`），**未推送**；去掉它的 r13b 上这 12 个全部恢复。代价：§R11.6-1 的泄漏（调用返回的拥有者不释放）继续开放。
+- 推送：sci `29358b88..01b19922`（`7a1ef949`、`90080321`、`01b19922`），sa_plugin_sla `8fbac4b1..abad6235`（`a00f5073`、`abad6235`），见 §R13.7。
+
+### R13.1 六个新拒逐行定性（第 1 项）
+复现：`sla build tests/<t>.sla --out /tmp/nr/<t>.sa`（sla `8fbac4b1`，`SCI_ROOT=E/sw/root`），拒绝原文 `E/logs/r12-newrej-*.txt`。
+
+| 测试 | 拒绝 | 起因提交 | 逐行 | 定性 | 修复 |
+|---|---|---|---|---|---|
+| decl_http_proxy_dial / dial_proxy / tunnel / live（同一函数） | StackEscape `^h` | sci `a254de28`（R9：sret 结果是其栈槽的视图） | `@sla__proxy_connect_exchange`：`tmp_7655 = stack_alloc 8`；`tmp_7654 = call @sla__proxy_read_head__sret(tmp_7655, ..)`；`h = tmp_7654`；`store result+0, h as ptr`；`^h`；循环后 `tmp_7686 = load result+0 as ptr`；`return tmp_7686` | **真问题**。非 sret 版本返回指向本帧（已死）栈槽的指针；sret 版本把栈地址写进内存槽（帧内仍活，运行时侥幸正确，但同样是栈地址外流）。源：sa_std `http/client/http_proxy.sla:1623` `let h = proxy_read_head(..); .. result = h;` | sa_plugin_sla `abad6235`（代码生成） |
+| decl_sse_http | InteriorPtrEscape `call @sa_http_client_sse_free(tmp_3670)` | sci R9（`a254de28` 起 sret 结果是视图；拒绝在 r9c 出现） | `tmp_3526 = stack_alloc 16`；`opened = call @sla__open_stream__sret(tmp_3526, ..)`；`tmp_3670 = load opened+8 as ptr`；`call @sa_http_client_sse_free(tmp_3670)` | **误拒**。读出的是存放在调用方自己栈槽里的句柄值，与 `load tmp_3526+8 as ptr`（一直允许）完全相同；不是从别的拥有者借来的内部地址 | sci `01b19922` |
+| def_lxxii_cast_return | BorrowConflict `!target`（Locked_Read） | sci `ef04b182`（R10：原样返回的视图借用实参） | `tmp_7 = call @sla__ret_direct(target)`；`got = tmp_7`；`tmp_8 = ne got, target`；…；`!target`；`!got`，此后 `got` 不再被读 | **误拒**（按第 1 项给定的语义：拥有者释放使原样返回的视图失效，之后读视图才报错） | sci `90080321` |
+
+### R13.2 修复
+1. **sci `90080321` — 释放拥有者结束它的原样返回视图**（`src/verifier/collect_metadata.zig` `invalidatePassThroughViews`；`verify_body_ctx.zig` 新增 `pass_views` / `dead_views`；登记点 `verify_body_arms_call_return.zig`（普通 / 可失败两处）与 `verify_body_arms_assign_branch.zig`（视图移动 `b = a` 继承登记））。
+   - `!x` 时若 `x` 的**每一个**锁都来自原样返回视图（及其移动），则这些视图变为 consumed：之后任何读（`load`、作实参）报 UseAfterMove（dang.sa 仍拒，从 BorrowConflict 变为 UseAfterMove），视图自身的 `!v` 恰好一次为空操作，第二次仍报错。还有其它借用（`& x`、FFI 借用）时仍报 BorrowConflict。
+   - 后端：死视图的 `!v` 不改变状态（before = consumed），R10 的逐释放证据为假，不会 `free`。
+   - 测试「text body: releasing the owner ends its pass-through view」（真实文本路径 `verifyInput(…, true)`）：修前 1 / 16 败（`unexpected trap borrow_conflict`），修后 16 / 16。断言 7 条：lxxii 形状接受；释放后读视图拒；双 `!v` 拒；死视图作实参拒；另有 `& h` 时仍拒；移动后的视图同样被结束（接受）且读之仍拒。
+   - `sa check`：lxxii `.sa` BorrowConflict → ok；`E/wip/r9/dang.sa` 仍拒（UseAfterMove）。
+2. **sci `01b19922` — 经「本帧栈槽视图」读出的指针不是内部指针**（`verify_body_arms_alloc_borrow.zig` `armLoad`）：源为非 FFI 视图、其 origin 是本帧 `stack_alloc` 时，`load .. as ptr` 与直接从槽读相同，不加 InteriorPtr。经堆拥有者的借用、经 FFI 借用读出的指针不变。测试「text body: a load through a view of the own stack slot is not interior」：修前 interior_ptr_escape，修后过；堆借用对照仍拒。`sa check` sse `.sa`：InteriorPtrEscape → ok。
+3. **sa_plugin_sla `abad6235` — 被整值赋给另一绑定的 let 不走调用方栈槽 sret 路径**（`src/codegen.zig` `copied_out_bindings`，与 `8fbac4b1` 的「被重新赋值的 let」同一处判定）：`x = h` / `x = ^h` 的源 `h` 走普通堆调用路径，`result` 拿到的是堆拥有者。新测试 `tests/test_unit_sret_copied_out_binding.sla`（与 `proxy_connect_exchange` 同形）：修前 StackEscape `^h`（sa r13b + sla `8fbac4b1`，`E/logs/r13-copied-before.txt`），修后 3 / 3（MALLOC_CHECK_=3，`E/logs/r13-proxy-after.txt`）。
+
+### R13.3 rtc12：r11 → r12a 运行时对照（第 2 项）与 `5ab4a949` 处置
+- 脚本 `E/rtc12.sh`（glibc `libc_malloc_debug.so.0`，`MALLOC_CHECK_=3`，`MALLOC_PERTURB_=165`），比较 `E/cmp12.py`。
+  - sci 抽样 196 个 `sa test`：r11 196 / 196 rc 0，r12a 196 / 196 rc 0，失败集与崩溃签名零差异（`E/logs/rtc12-sci-{r11,r12a}.tsv`）。
+  - sa_plugin_sla treg 137 个：r11 rc0 92 / rc1 45 → r12a 80 / 57；14 个有差异（`E/logs/rtc12-treg-*.tsv`，清单 `E/rtc13-regress-list.txt`）。其中 12 个从全过变为失败：decl_ip_prefix_core（7 × `free(): invalid pointer`）、reg1_ip（7）、reg2_ip_prefix_c（4）、reg2_ipv6_value（4）、decl_ni_helpers（2）、def_r4_select_completion_loss、def_sab_map_fresh_call_key、def_set_remove_str、def_text_idx_callret_leak、lxviii_hashmap_keys、map_keys_result_vec（panic 值错）、go_select_tail（SIGSEGV）；reg2_net_sys 7 → 8 败；variadic_define 两边都 3 败、panic 列表不同。
+- 归因：r12a = `5ab4a949` + `7b18b1a7`。去掉 `5ab4a949` 的 r13b 上重跑这 14 个：与 r11 逐项一致（`E/logs/rtc12-r13-{r11,r13b}.tsv`），所以回归全部来自 `5ab4a949`。
+- 根因（以 reg1_ip「construction and conversion」为例，`E/wip/r13/`）：IR 对照（`llvm-dis`）该测试函数 r11 0 个 `free`、r12a 4 个。其一：`tmp_5735 = call @sla__ipv6_from_segments(..)`；`tmp_5736 = call @sla__ip_addr_from_ipv6__sret(tmp_5737, tmp_5735)`；`!tmp_5735`。被调函数 `@sla__ip_addr_from_ipv6__sret(__sla_sret_out: ptr, addr: ptr)` 自己 `tmp_3418 = add addr, 0`；`call @sa_mem_free(^tmp_3418)`。即 SLA 的按值聚合约定是「被调方释放」，而形参在 SA 签名里是非 `^` 的借用，调用方对临时值仍发 `!arg`。`5ab4a949` 之前调用返回的拥有者没有 is_malloc，调用方的 `!` 从不原生释放，于是双重释放被掩盖。
+- **SA 层的健全性缺口（新发现，长期存在）**：`sa check` 接受「被调方经 `add addr, 0` 别名释放非 `^` 形参，调用方再 `!` 释放」。最小复现 `E/wip/r13/m2.sa`：r7b 与 r13b 都 `check ok`，运行都 `free(): double free detected in tcache 2`（调用方是本函数 `alloc`，is_malloc 一直为真，所以与 `5ab4a949` 无关）；`m1.sa`（调用方改 `^t`）正常。
+- 处置：`5ab4a949` 摘下不推（本地 `park/r12-llvmc-is-malloc`）。要让它落地，需要先让 SLA 的按值聚合形参在 SA 里声明为 `^`（调用方 `^arg`），再在校验器里把「借用形参的 `add` 别名不可释放」收紧；两步都会大面积改变 sa_plugin_sla 生成代码与默认语料，本轮未做（§R13.8-1）。
+
+### R13.4 门禁（第 3 项）
+- 4 套单元（Debug，`01b19922`）：ownership_ledger 19 / text_forward 596 / text_schedule 596 / verifier 595，全过，失败集 ∅（`E/logs/unit-r13-*`）。
+- ReleaseFast：`rc=0 secs=831`（`E/logs/build-r13b.log`；构建时两处提交的改动尚未提交，`dirty=7`，提交内容与构建树逐字相同，见 `git diff` 为空）→ `E/bin/r13b/sa`。
+- 默认语料（vs r12a）：r13b 1935 / 57，逐文件差异 0，新拒 ∅（`E/logs/cmp-r13b.txt`，`E/slacorpus/check-r13b.tsv`）。
+- 六个 spsla 测试（sa r13b + sla `abad6235`，MALLOC_CHECK_=3）：dial 2 / 2、dial_proxy 1 / 1、tunnel 3 / 3、lxxii 6 / 6；sse `check ok`，无桩时 2 败（panic 66402 / 66422，与 r7b 旧二进制相同），带 `tests/decl_sse_http/sse_stub.py` 3 / 3（`E/logs/r13-sse-fixture.txt`）；live `check ok`，6 个 live 用例运行失败（exit 190–230 即 panic 629xx），与 r7b 旧二进制完全相同，无分配器错误。
+- sa_plugin_sla `zig build test`（`a00f5073`+`abad6235`）：见 §R13.6。
+
+### R13.5 第 4 项：1019 全量对照
+见 §R13.6（本节写于对照进行中，结果在其后补充）。
+
+### R13.6 后补读数（写于 2026-12-16 19:5x CST，第十四轮开始时）
+- sa_plugin_sla `zig build test`（`a00f5073`+`abad6235`）：第十三轮放到后台的那次运行在沙箱重启时被中断（`E/logs/spsla-ut-full13.log` 为空、无 `.done`），第十四轮开始时重跑；结果与推送见 §R14。
+- 1019 全量对照（§R13.5）：第十三轮未启动，移到第十四轮第 6 项（`E/sweep13.sh`）。
+- 其余第十三轮读数已在 §R13.1–§R13.4 给出；没有在本节之后才得到的新数值。
+
+### R13.7 推送与远端
+- sci `janssenthomasx/sci` `stage2-hark-candidate-20261215`：`29358b88..01b19922`；`git ls-remote` → `01b19922ac4b5ed5ebd8fb752e6b952505e34bef`。注意：R12 的 `7b18b1a7` 在摘下 `5ab4a949` 时变基为 `7a1ef949`（内容相同，父提交不同；两者都未曾推送）。本文档提交在其后另推。
+- sa_plugin_sla：见最终报告（`zig build test` 通过后推送）。
+
+### R13.8 如实开放 / 阻塞（第十三轮末）
+1. **SLA 按值聚合约定 × SA 借用语义**（§R13.3）：被调方释放非 `^` 形参，SA 校验器不报；调用方 `!` 临时值时在原生层是双重释放。`5ab4a949`（修 §R11.6-1 泄漏）因此暂存。阻塞在 SLA 代码生成的 ABI 改动（形参 `^` + 调用方 `^arg`）之后才能收紧校验器。证据 `E/wip/r13/m2.sa`、`E/logs/rtc12-treg-*.tsv`。
+2. **调用返回的拥有者不原生释放**（§R11.6-1）：继续开放（同上原因）。
+3. **赋值槽泄漏**：`proxy_connect_exchange` 里 `result` 的初值（`proxy_head(..)` 的堆值）在被覆盖时不释放，结尾 `load result` 得到 raw 指针、`!` 不释放；`abad6235` 让 `h` 也走堆，因此每次命中 `result = h` 的调用多泄漏 8 字节。只泄漏、不越界；属代码生成的整值赋值语义（覆盖前不释放旧值），本轮未改。
+4. strict 准入 0 / 1935；branch_contract 按约未动（待用户）。
+5. 后端仍非逐路径所有权位（§R10.7-2）：开放（降级）。
+
+## R12. 第十二轮（2026-12-16 18:1x – 18:4x CST）— 多实参别名视图、thread_pool 跨线程 poll、调用返回拥有者的 is_malloc（后被摘下）
+
+### R12.1 sci `7b18b1a7`（变基后 `7a1ef949`）— 可能返回多个实参之一的视图：只有一个可锁拥有者时借用它，否则拒绝
+- `r = call @pick(h1, h2, c)` 的结果是视图，但 R10 只在恰好一个别名实参时加锁，两拥有者的视图谁都不借，释放其一后经视图读是读后释放（§R10.7-1）。现在收集所有别名实参的可锁 origin：恰好一个（含同一拥有者两次、拥有者旁边是 raw / 标量 / untracked）→ 借用它；两个以上 → BorrowConflict「call result may alias more than one owned argument」。`^arg` 移交不变。
+- 测试「text body: a view of several aliased arguments locks or rejects」：修前败（`E/logs/r12-alias-before.log`），修后 4 / 4（`E/logs/r12-alias-after.log`）。最小复现 `E/wip/r12/alias/amb.sa`。默认语料 1935 / 57，逐文件差异 0（该形状在语料里不出现）。
+### R12.2 sci `5ab4a949`（未推送，已摘下）— 调用返回 / 移动的拥有者在定义处带 is_malloc
+- call / assign 降级按校验器自己的键（文本路径为槽位）查 delta，修 §R11.6-1：`handoff` 等循环 RSS 81 MB → 6.5 MB，IR 中 `free` 恢复（`E/logs/r12-rt-{r11,r12a}.txt`；9 个用例 MALLOC_CHECK 全部 rc 0）。单元：4 套全过（`E/logs/unit-r12b-*`）；默认语料零差异。
+- 但它把一大类「只泄漏」变成「会释放」，正如 §14.2 预告的那样需要运行时语料对照；R13 的 rtc12 显示 12 个 sa_plugin_sla 测试因此双重释放 / 释放非法指针（§R13.3），故摘下。
+### R12.3 sa_plugin_sla `a00f5073` — 异步状态机在 `future<T>` 形参上保留 poll 函数
+- thread_pool 跨线程 `task::poll`：`tests/test_unit_async_thread_pool.sla`（换为 taskpoll 版本）0 / 3 → 3 / 3；`test_unit_async_future_param_task_poll.sla` 1 / 3 → 3 / 3（`E/logs/r12-tp-{before,after}-*.txt`）；MALLOC_CHECK_ 下 r11 与 r12a 均 3 / 3（`E/logs/r12-tp-after-mc-*`）。异步子集 50 个文件 old / new 对照（`E/logs/sw12-async-*.tsv`）：两边均 rc0 47 / rc1 3，零差异。
+
 ## R11. 第十一轮（2026-12-16 17:3x – 18:1x CST）— 移交形状、后端释放证据键修复、推送
 
 本节置于最前，覆盖 §R10 之后的一切。时间 CST；`git log` 为 UTC。`E/` = `/workspace/work/stage2-evidence/`。
