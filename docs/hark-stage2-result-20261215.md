@@ -5,6 +5,35 @@
 - 原始证据：`/workspace/work/stage2-evidence/`（下文 `E/`）。宿主 Linux aarch64，2 核，Zig 0.17.0，LLVM 14。
 - 上游 `layola13/*` 只读；本记录所有提交只推到 `janssenthomasx/*` 的新分支，未动 main/master，未 force push。
 
+## R14 / R15. 第十四 / 十五轮状态（2026-12-16 21:05 CST，配额不足，提前收尾）
+
+`E/` = `/workspace/work/stage2-evidence/`。本节是简短状态，不是完整读数。
+
+### 推送位置
+- sci 候选分支 `stage2-hark-candidate-20261215`：仍为 `1b546e50`（本轮没有门禁全过的新提交）。
+- sci WIP 分支 `stage2-hark-wip-20261216`：`82d8a035`（R14：经洗过的指针 / 普通实参释放的调用消耗其根）+ `4bfad8d5`（R15：洗过的地址只在本块内跟踪）+ 本文档提交。
+- sa_plugin_sla 候选分支 `stage2-hark-fix-20261215`：`8fbac4b1..abad6235`（`a00f5073`、`abad6235`），门禁已过（见下）。
+- sa_plugin_sla WIP 分支 `stage2-hark-wip-20261216`：`c1afb0b4`（R15：被覆盖的标量结构绑定先释放旧堆单元）。
+- `5ab4a949`（llvmc is_malloc）仍只在本地 `park/r12-llvmc-is-malloc`，未推送。
+
+### 已完成的门禁
+- `82d8a035`：4 套单元 Debug 全过（ownership_ledger 19 / text_forward 598 / text_schedule 598 / verifier 597，`E/logs/unit-r15u-*`）；m2 / m4 在 MALLOC_CHECK_=3 下运行修好（`E/logs/r14-m-runtime.txt`）。**默认语料没过**：r14a 1914 / 78，相对 r13b 新拒 21 个（`E/logs/cmp-r14a.txt`），全部 PhiStateConflict，全部是 SLA 智能指针释放惯用法（Arc/Rc/Box：`u = add s, 0`，只在最后一个引用的路径上经第二个拷贝释放，汇合后 `^s`）。定性：误拒，汇合后的 `^s` 没有原生效果，不是双重释放。
+- `4bfad8d5`（修上面的误拒，洗过的地址在每个标签处清空）：修前单测失败（`E/logs/r15-xblock-before.log`，phi_state_conflict），修后 phi provenance 19 / 19（`E/logs/r15-xblock-after.log`）；4 套单元全过（19 / 599 / 599 / 598，`E/logs/unit-r15a-*`）。
+- sa_plugin_sla 批量测试：头 `abad6235` 与基线 `8fbac4b1` 失败集相同 {161, 316}（`E/logs/spsla-bt-{head-abad,base-8fbac}.tsv`），没有变大 → 已推送到候选分支。
+- `c1afb0b4`：生成文本里覆盖写之前先释放（`@sla__ow_loop` 中 `sa_mem_free` 从 1 个变 2 个）；MALLOC_CHECK_=3 下 ow 1 / 1、copied 3 / 3；300 万次覆盖峰值 RSS 95212 KB → 6444 KB（`E/logs/r15-slot-evidence.txt`，`E/wip/r15/`）。
+
+### 未完成的门禁（还在跑或没开始）
+- `4bfad8d5`：ReleaseFast 构建与默认语料（`E/chain_r15a.sh` → `E/logs/build-r15a.log`、`E/logs/cmp-r15a.txt`）在配额截止时还在跑。必须 1935 / 57 且新拒 ∅，才能把 `82d8a035`+`4bfad8d5` 推进候选分支。
+- `c1afb0b4`：plugin_tests 新单测还没在批量测试里跑过；sa_plugin_sla 批量测试 / 1019 全量没有跑。
+- 第 3 项（在 r14 树上挑入 `5ab4a949` 做运行时对照：rtc13 回归清单、treg 137、sci 196、RSS）：没有开始。
+- 第 5 项（1019 全量扫描 `E/sweep13.sh`）：没有开始。
+
+### 开放项
+1. 洗过的地址跨块释放不跟踪（`4bfad8d5` 的代价）：与 R14 之前相同，没有比 r13b 更差；完整做法是汇合时的「可能已释放」状态。
+2. `5ab4a949` 落地前要先做运行时对照（第 3 项）；SLA 按值聚合 ABI（§R13.8-1）还没改。
+3. Copy 结构的覆盖写仍然泄漏（`c1afb0b4` 有意保守）；带拥有字段的 deep_struct 绑定自身的单元在覆盖时是否释放还没核实。
+4. strict 准入 0 / 1935；branch_contract 按约没动（等用户）。
+
 ## R13. 第十三轮（2026-12-16 18:4x – 20:xx CST）— 六个 spsla 新拒逐行定性与修复、5ab4a949 运行时回归（暂存不推）、推送
 
 本节置于最前，覆盖 §R12 之后的一切。时间 CST；`git log` 为 UTC。`E/` = `/workspace/work/stage2-evidence/`。
