@@ -486,17 +486,19 @@ pub fn armCallWithReadArgument(
                         var fa_origin: ?u32 = null;
                         var fa_count: usize = 0;
                         var fa_frame = false;
+                        var fa_locks = AliasLocks{};
                         for (parsed.args, 0..) |arg, ai| {
                             if (ai >= 64 or (bits >> @intCast(ai)) & 1 == 0) continue;
                             fa_count += 1;
                             if (!isIdentLike(arg.text)) continue;
                             const aid = resolveScopedRegId(&scope, &vb.metadata.symbols, arg.text) orelse continue;
                             fa_origin = aid;
+                            fa_locks.add(passThroughOrigin(vb, aid, dest_id));
                             if (@import("collect_metadata.zig").isFrameBound(vb.flags, vb.origins, vb.state, aid)) fa_frame = true;
                         }
                         if (fa_count == 1 and fa_origin != null and handsOffArgument(vb, &scope, next, fa_origin.?)) break :fa;
-                        const lock = if (fa_count == 1) passThroughOrigin(vb, fa_origin, dest_id) else null;
-                        try vb.fallible_alias.put(dest_id, .{ .origin = lock, .frame = fa_frame });
+                        if (fa_locks.ambiguous) return ambiguousAliasTrap(vb, item, dest);
+                        try vb.fallible_alias.put(dest_id, .{ .origin = fa_locks.lock, .frame = fa_frame });
                     }
                     const alias_bits: u64 = if (!parsed.is_indirect and (ret_state & maskOf(.fallible)) == 0) blk: {
                         const si = vb.metadata.sig_index_by_name.get(parsed.callee) orelse break :blk 0;
@@ -506,6 +508,7 @@ pub fn armCallWithReadArgument(
                     var alias_frame = false;
                     var alias_origin: ?u32 = null;
                     var alias_count: usize = 0;
+                    var alias_locks = AliasLocks{};
                     const final_state = if (alias_bits != 0 and (ret_state & maskOf(.borrow_view)) == 0) blk: {
                         for (parsed.args, 0..) |arg, ai| {
                             if (ai >= 64 or (alias_bits >> @intCast(ai)) & 1 == 0) continue;
@@ -513,6 +516,7 @@ pub fn armCallWithReadArgument(
                             if (!isIdentLike(arg.text)) continue;
                             const aid = resolveScopedRegId(&scope, &vb.metadata.symbols, arg.text) orelse continue;
                             alias_origin = aid;
+                            alias_locks.add(passThroughOrigin(vb, aid, dest_id));
                             if (@import("collect_metadata.zig").isFrameBound(vb.flags, vb.origins, vb.state, aid)) alias_frame = true;
                         }
                         break :blk maskOf(.active) | maskOf(.borrow_view);
@@ -525,13 +529,20 @@ pub fn armCallWithReadArgument(
                     // leaked natively (neither register freed).
                     const handoff = alias_count == 1 and alias_origin != null and
                         handsOffArgument(vb, &scope, next, alias_origin.?);
+                    // R12: a view that may alias two or more distinct
+                    // lockable owners cannot borrow all of them (one origin
+                    // per view); left unlocked, releasing either owner while
+                    // the view lives was a read after free. Reject it.
+                    if (!handoff and alias_locks.ambiguous) return ambiguousAliasTrap(vb, item, dest);
                     vb.state[idx] = if (handoff) ret_state else final_state;
                     if (handoff) alias_frame = false;
                     // R10: the view borrows the one argument it may alias,
                     // so that argument cannot be released while the view
                     // lives (`h = alloc; a = call @mk(h); !h; load a` was a
                     // read after free). A view argument lends its own root.
-                    if (alias_count == 1 and !handoff) if (passThroughOrigin(vb, alias_origin, dest_id)) |o| {
+                    // R12: also when several arguments may be aliased but
+                    // only one of them (or one root) has a lifetime to lock.
+                    if (!handoff) if (alias_locks.lock) |o| {
                         @import("collect_metadata.zig").setBorrowState(vb.state, vb.flags, vb.origins, vb.locks, dest_id, o, false, false);
                     };
                     // VERIFIER-BFULL (G2): a call returning a scalar
@@ -586,6 +597,24 @@ fn handsOffArgument(vb: *const VerifyBodyCtx, scope: anytype, next: ?*const inst
     const rs = @import("reg_state_change.zig");
     if ((vb.flags[arg] & (rs.regFlagStackAlloc | rs.regFlagFrameAddress | regFlagRawPointer | regFlagEphemeralScalar)) != 0) return false;
     return true;
+}
+
+/// R12: the distinct lockable origins of the arguments a call result may
+/// alias. One origin per view: two different ones are ambiguous.
+const AliasLocks = struct {
+    lock: ?u32 = null,
+    ambiguous: bool = false,
+
+    fn add(self: *AliasLocks, o: ?u32) void {
+        const origin = o orelse return;
+        if (self.lock) |have| {
+            if (have != origin) self.ambiguous = true;
+        } else self.lock = origin;
+    }
+};
+
+fn ambiguousAliasTrap(vb: *VerifyBodyCtx, item: inst.Instruction, dest: []const u8) ?VerifyBodyResult {
+    return trapReport(.borrow_conflict, item, vb.current_function_text, vb.current_is_ffi_wrapper, dest, null, null, "call result may alias more than one owned argument; a view can borrow only one owner (hand one off or copy)", null);
 }
 
 /// R10: the register a pass-through view borrows: the aliased argument,

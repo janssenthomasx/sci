@@ -526,3 +526,86 @@ test "phi provenance: text body: a pass-through call followed by ^arg hands the 
         \\    return z
     , false);
 }
+
+// R12 (R10.7-1): a callee that may return either of two pointer
+// arguments. The result is a view, but with one origin per view it
+// borrowed neither argument, so releasing one while the view lived was a
+// read after free that `sa check` accepted. A view of two distinct
+// lockable owners is now rejected; when only one of the aliased
+// arguments has a lifetime (the same owner twice, or a raw pointer next
+// to it) that one is borrowed.
+test "phi provenance: text body: a view of several aliased arguments locks or rejects" {
+    const pick =
+        \\@pick(a: ptr, b: ptr, c: u8) -> ptr:
+        \\L_ENTRY:
+        \\    br c -> L_A, L_B
+        \\L_A:
+        \\    !c
+        \\    !b
+        \\    return a
+        \\L_B:
+        \\    !c
+        \\    !a
+        \\    return b
+        \\
+    ;
+    // Release one owner, then read through the view: rejected.
+    try expectText(pick ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h1 = alloc 24
+        \\    h2 = alloc 24
+        \\    c = 1 as u8
+        \\    r = call @pick(h1, h2, c)
+        \\    !h1
+        \\    v = load r+0 as u64
+        \\    !v
+        \\    !r
+        \\    !h2
+        \\    z = 0
+        \\    return z
+    , false);
+    // Two distinct owners are ambiguous even in the safe order.
+    try expectText(pick ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h1 = alloc 24
+        \\    h2 = alloc 24
+        \\    c = 1 as u8
+        \\    r = call @pick(h1, h2, c)
+        \\    v = load r+0 as u64
+        \\    !v
+        \\    !r
+        \\    !h1
+        \\    !h2
+        \\    z = 0
+        \\    return z
+    , false);
+    // The same owner twice: one origin, borrowed.
+    try expectText(pick ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h = alloc 24
+        \\    c = 1 as u8
+        \\    r = call @pick(h, h, c)
+        \\    !h
+        \\    v = load r+0 as u64
+        \\    !v
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , false);
+    try expectText(pick ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    h = alloc 24
+        \\    c = 1 as u8
+        \\    r = call @pick(h, h, c)
+        \\    v = load r+0 as u64
+        \\    !v
+        \\    !r
+        \\    !h
+        \\    z = 0
+        \\    return z
+    , true);
+}
