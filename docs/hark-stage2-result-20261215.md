@@ -5,6 +5,107 @@
 - 原始证据：`/workspace/work/stage2-evidence/`（下文 `E/`）。宿主 Linux aarch64，2 核，Zig 0.17.0，LLVM 14。
 - 上游 `layola13/*` 只读；本记录所有提交只推到 `janssenthomasx/*` 的新分支，未动 main/master，未 force push。
 
+## R8. 第七 / 第八轮（2026-12-16 14:1x – 16:xx CST）— d5404975 之后的全部变化
+
+本节置于最前，覆盖 `09ddd758`（R5/R6 文档）之后的一切。时间 CST；`git log` 为 UTC。`E/` = `/workspace/work/stage2-evidence/`。
+
+### R8.0 一句话结论
+- 新关（已推送）：strict 项 4 `L_ENTRY`（sci `d5404975`）；strict 项 2b 可失败 extern 头（`bf615a6f`）；`std_num_macro_surface` 测试缺陷（`499ec172`）；sa_std SSE 把出错传输读成正常结束（`3975370c`）；**sa_json 文档借用调用者缓冲区的 use-after-free**（`c856e16f`，`reg2_net_sys` panic 25329 的根因）；sa_plugin_sla 测试夹具（`ecf6c4fb`）；**sla 的 sa_std 解析顺序**（`ec2b4b33`，见 R8.5）。
+- 新关（第九轮已推送，见 R8.7）：sa_plugin_sla **sret 栈槽被释放**（`8fbac4b1`，`reg2_net_sys` 的 SIGABRT / SIGSEGV 根因）。`reg2_net_sys`（允许全部策略）9 过 5 败 → **14 / 14**。
+- 新发现、开放：**SA 校验器 + 原生后端的健全性缺口**——经一次「把栈指针参数原样返回」的调用洗过的栈地址，在校验器里是活的拥有者，汇合后释放被接受，原生代码 `free` 栈地址（R8.4，最小复现 `E/wip/r8-phi/phi3.sa`）。sa_plugin_sla 侧的触发形状已由 `8fbac4b1` 消除，SA 侧未修。
+- **strict 准入仍为 0 / 1935。** `d5404975` 把 explicit_terminator 1685 → 20，首拒因变为 branch_contract 1054；`c856e16f` 上 1101（R8.6）。
+
+### R8.1 sci `d5404975` — strict 项 4：在 intern 之前丢弃未被引用的入口标签
+- 根因：SLA 前端在 `@func` 头后紧跟一个无人引用的 `L_ENTRY:`；strict 出口计划把它读成终结符之前的汇合点 → explicit_terminator。第五轮的两次尝试（flattener 发射后删指令 / 校验器侧规范化）都因 `collectMetadata` 依赖 flattener 的 intern 顺序而失败（诊断 §10.3）。
+- 修：在任何一行被 intern 之前，从扫描行中移除该标记，flattener 的符号 id 与校验器按序重 intern 保持一致。保守保留：同体任何其它行以 token 形式点名的标签、任何宏 / `#def` / `#npm_bind` 拼写的名字、含 INCLUDE 或未分类行的体、宏 / `[REP]` / `[IF]` 区内的头、`@test` / `@extern` 等其它头。`#loc` 不受影响。
+- 测试：3 个 flattener 计数测试更新；新 flattener 测试锁定保留的形状。4 套单元在 `d5404975` 上 19 / 583 / 583 / 582 全过（`E/logs/unit-r7b-*-Debug.log`——该标签下的日志实际 head 为 `d5404975`，第八轮的单元见 `unit-r8a-*`）。
+- 门禁：ReleaseFast rc=0，820 s（`E/logs/build-r7a.log`，`dirty=0`）；默认语料 1935 / 57，逐文件差异 0，新拒 ∅（vs `d0d66bb0`，`E/logs/cmp-r7a.txt`，770 s）；strict 595 s，分布见 R8.6。已推送（第七轮）。
+
+### R8.2 sci 第七轮本地提交（本轮随 `c856e16f` 一并推送）
+- `bf615a6f` strict 项 2b：可失败 extern 头（`-> T!`）同样走免认领无体计划——该计划对被调者不作任何断言、永不作接收者或链接目标，每个调用点仍需自己的调用方计划，所以可失败结果对头本身不改变任何事。仍在 strict 之外：只有 extern 的模块、重复 extern 头、variadic / ffi-wrapper / ignored / should_panic 头、以及任何调用点（调用方对可失败 extern 结果 `?` 解包仍拒，已钉住）。测试：无体 extern 分派测试新增 3 个准入 + 3 个拒绝的可失败头用例，旧校验器上失败（`E/logs/r7-item2b-before-ts.log` → `r7-item2b-after-ts.log`）。
+- `499ec172` `sa_std num nonzero narrow and platform macros`：测试本身的缺陷——在两次被拒的 `NONZERO_I8_NEW`（值 0、128）写过 `nz_i8` 槽之后才读符号，槽里是 128，`panic 128`（`L_FAIL_I8_SIGN`），被 `d0d66bb0` 之前的退出码别名掩盖。改为在合法的 −7 存入后立即读。前 17 过 1 败 → 后 18 / 0（`E/logs/r7-numsurface-{before,after}.log`）。
+- `3975370c` sa_std `sse.sla`：`sse_parser_feed_http_sse` 把 poll 的 done 标志只当「非零 = 完成」，而它是 0 进行中 / 1 正常完成 / 2 出错完成（curl 退出码非 0：拒绝连接、传输失败）。拒绝连接于是读成 `done=true, status 0`，与空的正常流无法区分。现在无剩余字节且标志为 2 时返回 status 2、`done=false`；标志 1 不变，缓冲字节仍先排空。sa_plugin_sla `test_unit_decl_sse_http`「feed refused surfaces error」前 2 / 3（panic 66432）→ 后 3 / 3（带夹具，`E/logs/r7-sse-{before,after}-fixture.log`）。
+- sa_plugin_sla `ecf6c4fb`：随测试附上它点名的 127.0.0.1:18237 夹具 `tests/decl_sse_http/sse_stub.py`。在新 sci 上复验 3 / 3（`E/logs/r8-sse-fixture-newsci.log`；在 sa_plugin_sla 目录内用 `ec2b4b33` 的 sla 同样 3 / 3）。
+
+### R8.3 sci `c856e16f` — sa_json 文档借用调用者缓冲区（use-after-free）
+- 根因（已确认）：`sa_json_parse` 的快速 DOM 与 `std.json`（默认 `.alloc_if_needed`）都把无转义的键和字符串**切片指向调用者的输入**。sa_std `net_interfaces` / `ni_collect_addresses` 在 `sa_json_parse` 之后立即 `sa_fs_read_buffer_free` 释放读缓冲，此后每次键查找都读已释放内存：`sa_json_object_get(doc, "entries")` 失败（`reg2_net_sys` `panic 25329`；探针 `panic 62004`，`E/logs/r7-net-json.log`）。这是 sa_std 运行时的真实内存安全缺陷，任何「解析后释放输入」的调用者都受影响。
+- 修：快速路径先把输入复制进文档自己的 arena 再解析；`std.json` 回退路径与 Windows 孪生实现（`sa_std_windows/w08.zig`）改用 `.allocate = .alloc_always`。代价：每次解析一次 memcpy。
+- 测试：`src/runtime/sa_std/json.zig`「sa_json_parse document owns its bytes」——把文档复制进堆缓冲、解析、`@memset` 覆写并释放缓冲，再查 `entries` 与字符串值（两种文档形状）。前：`sa_json_object_get` 返回 3（失败，`E/logs/stdunit-r8-json-before.log`）；后：通过（`E/logs/stdunit-r8-json-after.log`）。`zig build sa-std-unit` 其余 26 个失败 / 崩溃为本沙箱的环境缺失（fs watch、pty、tree-sitter、ssh、ICU、loopback 网络等），前后集合逐项相同（`E/logs/stdunit-r8-preexisting-fails.txt`）。
+- 未改、已列出：运行时里另有 10 处 `std.json.parseFromSlice(.., .{})`（`sa_http2.zig`、`sa_http_client/sse_events.zig`、`sa_policy.zig`、`sa_std/chat_norm.zig`、`sa_std/chat_resp.zig`）。它们在函数内解析、使用、释放，不把文档交给调用者；本轮未逐一审计是否有切片逃出输入的生命周期。
+- 门禁：4 套单元 19 / 583 / 583 / 582，失败集 ∅（`E/logs/unit-r8a-*`）；ReleaseFast rc=0，863 s（`E/logs/build-r7b.log`，`head=c856e16f`，`dirty=0`，含 `bf615a6f` / `499ec172` / `3975370c`）；默认语料 1935 / 57，逐文件差异 0，新拒 ∅（vs `d5404975`，`E/logs/cmp-r7b.txt`）；strict 见 R8.6。
+- 推送：`git ls-remote` → `c856e16f5d43f38e298ef9ccd5b048f14dddd9d4 refs/heads/stage2-hark-candidate-20261215`。
+
+### R8.4 `reg2_net_sys` 的 SIGABRT / SIGSEGV：sret 栈槽被释放（sa_plugin_sla `8fbac4b1`）+ SA 健全性缺口（开放）
+- json 修复后，`reg2_net_sys`（`SA_POLICY_ALLOW_ALL=1`）10 过 4 败，4 个都是 `net_interface_addresses*` / `ni_collect_addresses` / `ni_parse_entry` 的 `signal 6`「double free or corruption (out)」（`E/logs/r8-reg2-after-allow.log`）。逐步缩小：只在 lo / IPv6 条目（没有 `broadcast`）上失败。
+- SLA 层根因：`let broadcast: IpAddr = ip_addr_from_ipv4(0);` 走 sret 调用路径，`broadcast` 绑定到**调用者帧内的 `stack_alloc` 槽**；`broadcast = b` 只在 match 臂里执行，生成 `!broadcast; broadcast = alloc 24`。跳过该臂的路径上 `broadcast` 仍是栈槽，函数末尾的 `!broadcast` 被原生后端编成 `free(栈地址)`（生成代码见 `E/wip/r8-phi/r8b.sa` 7840 行起）。
+- 修（`8fbac4b1`，`src/codegen.zig`）：凡在函数内被整体重新赋值的 `let` 绑定（`collectAssignedBindings`）不再走 sret 栈槽，改走普通堆调用路径。新测试 `tests/test_unit_sret_reassigned_binding.sla`：前 2 过 2 败（signal 6，`E/logs/r8-sret-before.log`）→ 后 4 / 4（`E/logs/r8-sret-after.log`）。`reg2_net_sys`：允许全部策略 **14 / 14**（`E/logs/r8-reg2-after2-allow.log`）；无策略 7 过 7 败，全部是测试运行器不授予 fs 造成的（诊断 §10.4，`E/logs/r8-reg2-after2-nopolicy.log`）。
+- 宽回归：**已完成，无回归。** 137 文件在正确 sa_std（`ec2b4b33` 的解析顺序）下用 `8fbac4b1` 的 sla 重跑（`E/logs/sweep-treg-r8-after.tsv`，无策略，`sweep.sh treg-r8-after`），对照 `treg-r4i3-after-{0,1}.tsv`（`E/treg_cmp.py`）：rc 0 → 非 0：∅；失败计数增长：∅；`test_unit_decl_http_proxy_core`、`test_unit_reg2_proxy` 由败转过；`reg2_net_sys` 3 过 11 败 → 7 过 7 败（剩余 7 个均为无策略下的 fs 拒绝）。比较器标出的 3 个「新失败名」（`extern_tls_config` / `extern_tls_shaped` / `reg2_net_sys`）都是基线 tsv 把失败名列表截断在 300 字符造成的（新 sweep 截断在 400），失败计数前后相同（6/5、1/17）或减少。注意基线是旧 sa_std 下的读数，所以这是「旧二进制 + 旧 sa_std」对「新二进制 + 新 sa_std」，不是只隔离 `8fbac4b1`。据此推送 `8fbac4b1`（第九轮）。
+- **SA 层健全性缺口（开放，未修）**——最小复现 `E/wip/r8-phi/phi3.sa`（`E/bin/r7b/sa`，`E/wip/r8-phi/phi3-run-r7b.txt`）：
+  ```
+  @mk(out: ptr) -> ptr:          ; 原样返回一个按值 ptr 参数
+      return out
+  @phi_mix2(take: u8) -> u64:
+      s = stack_alloc 24
+      a = call @mk(s)              ; 校验器：a 是新鲜的拥有者（Active）
+      br take -> L_ONE, L_TWO
+  L_ONE:  !a ; a = alloc 24 ; jmp L_JOIN
+  L_TWO:  jmp L_JOIN
+  L_JOIN: !a ...                   ; 接受；原生代码在 L_TWO 路径上 free(栈地址)
+  ```
+  `sa check` 通过；`sa test`：straight / phi taken 通过，phi not taken `free(): invalid pointer`（signal 6）。两层原因：(1) 校验器把任何 `-> ptr` 调用结果当新鲜拥有者，不知道被调者返回的是它的（栈）参数——两条路径在汇合点都是 Active（`mergeJoinMask(1, 1)`）；(2) 原生后端的 `is_malloc` 按线性指令顺序、与路径无关，`L_ONE` 的 `alloc` 之后，`L_JOIN` 的释放在所有路径上都发 `free`。直线形状没有崩溃只是因为 LLVM 内联后删掉了对 alloca 的 free，不是因为它被证明安全。
+  - fail-before 单元用例已写好但未提交（没有修复就不能提交一个失败的门禁）：`E/wip/r8-phi/tests_phi_provenance.zig`（在 `c856e16f` 上 1 败、对照 1 过，`E/logs/r8-phi-before.log`）。
+  - 修复设计（未实施）：被调者返回摘要（「返回第 i 个参数 / 返回非拥有指针」），调用方把这类结果标为非拥有（视图 / raw），从而 `!a` 只结束视图、汇合「拥有者 vs 非拥有者」报 PhiStateConflict；后端对「既有 malloc 定义、又有非 malloc 定义」的寄存器改用逐路径的所有权位（或干脆拒绝）。须对默认语料逐文件验证新拒——SLA 的 `__sret` 变体全部「返回自己的参数」，摘要必须把它们判为非拥有，否则默认语料会大面积新拒。
+
+### R8.5 sla 的 sa_std 解析顺序：此前所有 sa_plugin_sla 读数用的是旧 sa_std（sa_plugin_sla `ec2b4b33`）
+- 发现：`resolveSaStdImport` 先在每一级祖先目录找 `sa_std` 与 `sci/sa_std`，之后才看 `SA_STD_DIR` / `SCI_ROOT`。沙箱里 `/workspace/work/sci`（`f28c8085`，比候选分支落后 543 个提交）恰好是 `/workspace/work/spsla-stage2` 的兄弟目录，于是**在 `/workspace/work` 下运行的每一个 sa_plugin_sla 测试都从旧 sci 读 sa_std**，而运行时库来自 `SCI_ROOT=sci-stage2`。两棵 sa_std 有 17 个文件不同、2 项只在新树中（`alloc/vec.sa`、`core/cell/arc.sa`、`core/ptr/ptr.sa`、`crypto/ct.sa`、`db/core/{mysql_client,postgres}.sai`、`db/probes`、`db/storage/plugin_sqlite.sa`、`encoding/json_dom_sa.sa`、`http/server/http_server.sai`、`http/url.sla`、`io/file/fs.sai`、`io/io.sai`、`net/{tls_client,ws_client}.sai`、`os/process.sai`、`sse.sla`、`status.sla`、`string/string/string.sai`）。只在新树里存在的文件（如 `net_info.sla`）才落到 `SCI_ROOT`，形成新旧混用。
+- 受影响的历史读数：第一至第七轮所有在 `/workspace/work/spsla-stage2` 内运行的 `sla test` 读数——G2 门禁、`treg-r4i3-*` 137 文件宽回归、R6.4 被别名掩盖的失败清单、`sweep-spsla-cand-*`。第七轮的 `3975370c` 已改为从 `/tmp` 副本运行验证。
+- 修（`ec2b4b33`，`src/plugin_imports.zig`）：顺序改为 `SA_STD_DIR` → 项目自己的祖先 `sa_std`（vendored std 或 sci 树本身）→ `SCI_ROOT` → 祖先 `sci/sa_std` 猜测 → 旧的兜底。顺带修了 `SA_STD_DIR` 字符串的泄漏。单元用例（过滤 `sa_std import`）：旧顺序 1 过 1 败（陈旧的兄弟树胜出，`E/logs/spsla-ut-r8-resolver-before.log`）→ 新 2 / 2（`E/logs/spsla-ut-r8-resolver-after.log`）。
+- 复查：`decl_sse_http` 3 / 3（`/tmp` 与仓内两种运行方式）；`reg2_net_sys` 用正确 sa_std 重读（R8.4）；137 文件宽回归在正确 sa_std 下重跑（R8.4「宽回归」）。1019 文件全量对照未跑（R8.8）。
+
+### R8.6 strict 首拒因分布（默认接受的 1935 + 默认即拒 57 = 1992）
+
+| 首拒因 | `d0d66bb0`（r5b） | `d5404975`（r7a） | `c856e16f`（r7b） |
+|---|---|---|---|
+| permit:branch_contract | 0 | 1054 | 1101 |
+| permit:loop_invariant | 0 | 202 | 202 |
+| permit:result_binding | 0 | 191 | 191 |
+| permit:constant_use | 122 | 124 | 124 |
+| permit:declaration | 127 | 127 | 79 |
+| permit:scalar_contract | 0 | 74 | 74 |
+| permit:formal_effect | 0 | 63 | 63 |
+| permit:local_producer | 0 | 46 | 46 |
+| error[UndefinedMacro] | 42 | 42 | 42 |
+| permit:direct_call | 0 | 33 | 34 |
+| permit:explicit_terminator | 1685 | 20 | 20 |
+| error[UnknownRegister] | 5 | 5 | 5 |
+| error[ForbiddenSyntax] | 3 | 3 | 3 |
+| error[MemoryLeak] | 2 | 2 | 2 |
+| error[InteriorPtrEscape] | 1 | 1 | 1 |
+| error[CapabilityMismatch] | 1 | 1 | 1 |
+| error[StackEscape] | 1 | 1 | 1 |
+| error[UseAfterMove] | 1 | 1 | 1 |
+| permit:empty | 1 | 1 | 1 |
+| error[PhiStateConflict] | 1 | 1 | 1 |
+| ACCEPT（strict 准入） | 0 | 0 | 0 |
+| TOTAL | 1992 | 1992 | 1992 |
+
+解读：`d5404975` 让 1665 个文件越过 explicit_terminator，绝大多数落到下一道门——一般分支（branch_contract，当前计划只认「单标量参数 + 至多一个堆令牌 + 两后继」的分支形状）、循环不变式、结果绑定。`c856e16f`（含 `bf615a6f` 项 2b）上 declaration 127 → 79：48 个只因可失败 extern 头被拒的文件越过 declaration，其中 47 个落到 branch_contract（1054 → 1101），1 个落到 direct_call（33 → 34）；其余各行与 r7a 相同。r7b strict 跑完 1992 / 1992，858 s（`E/logs/pdrive-r7bstrict.log`，`E/slacorpus/strict-dist-r7b.txt`）。 **准入仍 0 / 1935。** strict 的工作量随程序形状数增长这一判断（诊断 §10.3）继续成立：每个新门都只把文件推到下一个门。
+
+### R8.7 推送与远端
+第九轮 `git ls-remote`（2026-12-16 15:4x CST）：
+- sci `refs/heads/stage2-hark-candidate-20261215` → `c856e16f5d43f38e298ef9ccd5b048f14dddd9d4`（代码头；本节所在的文档提交在其上，见最终 ls-remote）。
+- sa_plugin_sla `refs/heads/stage2-hark-fix-20261215` → `8fbac4b1aed94ef3b7688db9cf8caaf29bca5fff`（`ec2b4b33..8fbac4b1`，快进，无强推）。
+- 上游 `layola13/*` 只读，未推送；未触碰 main / master。
+
+### R8.8 如实开放 / 阻塞（第八轮末）
+1. **SA 健全性缺口（R8.4）**：经调用洗过的栈指针被当作拥有者、汇合后释放被接受、原生 `free` 栈地址。开放，设计见 R8.4；sa_plugin_sla 已知的触发形状已消除。优先级最高。
+2. **strict 准入 0 / 1935**；新首拒因 branch_contract 1101（r7a 1054），constant_use 124。项 3（constant_use）本轮未动：正确的修法是给「只读点名常量」建计划（常量是只读静态数据，读 / 以只读借用传给只读叶可证明安全，任何写、move、release 仍拒），需要和 ExitPlan / 交接哈希一起设计，不是删门。
+3. **sa_plugin_sla 1019 文件全量新旧对照**未跑：串行每文件 10–60 s，单个二进制估计 3–6 h，本轮预算放在 R8.3 / R8.4 的内存安全修复与文档上。在跑之前，R6.4 的被掩盖失败清单只能视为「在旧 sa_std 下的读数」。
+4. **thread_pool 跨线程 `task::poll` 永不 Ready**：本轮未动（诊断 §10.2）。
+5. **项 1 可失败借用 strict 许可**：本轮未动，设计 `E/wip/item1-fallible-borrow-design.md`。
+6. 运行时其余 10 处 `parseFromSlice` 默认借用未审计（R8.3）。
+7. 测试运行器 fs / time 默认策略：待上游决定（`reg2_net_sys` 无策略 7 / 7 败皆因此）。
+
 ## R6. 第五 / 第六轮（2026-12-16 11:xx – 2026-12-16 13:5x CST）— e7dd543d 之后的全部变化
 
 本节置于最前，覆盖 `e7dd543d`（R4 文档）之后的一切：sci `e8cacadb`、`d0d66bb0`，sa_plugin_sla `30a02889`、`73b36144`，以及两项阻塞（strict 项 4 `L_ENTRY`、项 1 可失败借用）。本节的「项 N」沿用第五轮简报编号（项 1 = 可失败借用读，即 §0 的「项 2」；项 2a = extern 头声明计划；项 3 = match/select 臂内 `return` 泄漏；项 4 = `L_ENTRY` 入口标记）。时间 CST；`git log` 为 UTC。
