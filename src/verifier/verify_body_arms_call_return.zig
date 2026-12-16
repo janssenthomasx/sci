@@ -468,7 +468,28 @@ pub fn armCallWithReadArgument(
                             .move, .by_value => maskOf(.active),
                         };
                     };
-                    vb.state[idx] = ret_state;
+                    // R9: a callee that may hand back one of its own
+                    // non-owning pointer parameters does not produce a
+                    // fresh owner. The result is a view of that argument:
+                    // releasing it ends the view (no native free), it
+                    // cannot join an owner on another path, and a view of
+                    // a frame address keeps the frame flag (no return).
+                    const alias_bits: u64 = if (!parsed.is_indirect and (ret_state & maskOf(.fallible)) == 0) blk: {
+                        const si = vb.metadata.sig_index_by_name.get(parsed.callee) orelse break :blk 0;
+                        if (si >= vb.metadata.param_alias_returns.len) break :blk 0;
+                        break :blk vb.metadata.param_alias_returns[si];
+                    } else 0;
+                    var alias_frame = false;
+                    const final_state = if (alias_bits != 0 and (ret_state & maskOf(.borrow_view)) == 0) blk: {
+                        for (parsed.args, 0..) |arg, ai| {
+                            if (ai >= 64 or (alias_bits >> @intCast(ai)) & 1 == 0) continue;
+                            if (!isIdentLike(arg.text)) continue;
+                            const aid = resolveScopedRegId(&scope, &vb.metadata.symbols, arg.text) orelse continue;
+                            if (@import("collect_metadata.zig").isFrameBound(vb.flags, vb.origins, vb.state, aid)) alias_frame = true;
+                        }
+                        break :blk maskOf(.active) | maskOf(.borrow_view);
+                    } else ret_state;
+                    vb.state[idx] = final_state;
                     // VERIFIER-BFULL (G2): a call returning a scalar
                     // type (per the callee's SA signature, no nominal
                     // wrapper) yields a freely droppable value. Borrow
@@ -479,7 +500,7 @@ pub fn armCallWithReadArgument(
                     if (!parsed.is_indirect) {
                         if (sig_match) |resolved| {
                             if (resolved.return_nominal == null and
-                                (ret_state & maskOf(.borrow_view)) == 0 and
+                                (final_state & maskOf(.borrow_view)) == 0 and
                                 (ret_state & (maskOf(.active) | maskOf(.fallible))) != 0 and
                                 sig.isScalarPrimType(resolved.return_ty))
                             {
@@ -487,6 +508,7 @@ pub fn armCallWithReadArgument(
                             }
                         }
                     }
+                    if (alias_frame) vb.flags[idx] |= @import("reg_state_change.zig").regFlagFrameAddress;
                 }
             }
         }

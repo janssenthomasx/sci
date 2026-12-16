@@ -1,0 +1,193 @@
+const std = @import("std");
+const trap = @import("../common/trap.zig");
+const verify = @import("free_annotated_slice.zig").verify;
+
+fn expectOk(source: []const u8) !void {
+    var flat = try @import("../flattener.zig").flatten(std.testing.allocator, source);
+    defer flat.deinit(std.testing.allocator);
+    const verified = try verify(std.testing.allocator, flat.instructions, flat.const_decls);
+    switch (verified) {
+        .ok => |ok| {
+            var owned = ok;
+            defer owned.deinit(std.testing.allocator);
+        },
+        .trap => |report| {
+            std.debug.print("unexpected trap {s}: {s}\n", .{ @tagName(report.trap), report.message });
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+fn expectTrap(source: []const u8, expected: ?trap.Trap) !void {
+    var flat = try @import("../flattener.zig").flatten(std.testing.allocator, source);
+    defer flat.deinit(std.testing.allocator);
+    const verified = try verify(std.testing.allocator, flat.instructions, flat.const_decls);
+    switch (verified) {
+        .trap => |report| if (expected) |want| try std.testing.expectEqual(want, report.trap),
+        .ok => |ok| {
+            var owned = ok;
+            owned.deinit(std.testing.allocator);
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+// R8 (reg2_net_sys SIGABRT "double free or corruption"): a register that
+// is a non-owning view on one incoming path (a call that hands back its
+// stack argument) and a fresh heap owner on the other must not join as an
+// owner. The old join took `left & right`, i.e. Active, so the release
+// after the join was accepted and the native backend freed the stack
+// address on the path that never allocated.
+test "phi provenance: view on one path, heap owner on the other is a conflict" {
+    try expectTrap(
+        \\@mk(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@phi_mix(take: u8) -> u64:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    a = call @mk(s)
+        \\    br take -> L_ONE, L_TWO
+        \\
+        \\L_ONE:
+        \\    !a
+        \\    a = alloc 24
+        \\    jmp L_JOIN
+        \\
+        \\L_TWO:
+        \\    jmp L_JOIN
+        \\
+        \\L_JOIN:
+        \\    !a
+        \\    !take
+        \\    return 0
+    , .phi_state_conflict);
+}
+
+test "phi provenance: controls stay accepted" {
+    // Straight line: the view is ended, never freed.
+    try expectOk(
+        \\@mk(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@straight() -> u64:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    a = call @mk(s)
+        \\    !a
+        \\    return 0
+    );
+    // Heap owner on both paths.
+    try expectOk(
+        \\@both(take: u8) -> u64:
+        \\L_ENTRY:
+        \\    a = alloc 24
+        \\    br take -> L_ONE, L_TWO
+        \\
+        \\L_ONE:
+        \\    !a
+        \\    a = alloc 24
+        \\    jmp L_JOIN
+        \\
+        \\L_TWO:
+        \\    jmp L_JOIN
+        \\
+        \\L_JOIN:
+        \\    !a
+        \\    !take
+        \\    return 0
+    );
+}
+
+// R9: the same laundering without a join. Before, `a` was a second
+// owner of `h` (double free accepted) and a pass-through view of a
+// stack slot could be returned by move (stack address escapes).
+test "phi provenance: a pass-through result is a view, never a second owner" {
+    // Ending the view and freeing the owner once is accepted.
+    try expectOk(
+        \\@mk(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@once() -> u64:
+        \\L_ENTRY:
+        \\    h = alloc 24
+        \\    a = call @mk(h)
+        \\    !a
+        \\    !h
+        \\    return 0
+    );
+    // A view of the caller's stack slot cannot leave the frame.
+    try expectTrap(
+        \\@mk(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@leak() -> ptr:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    a = call @mk(s)
+        \\    return a
+    , .stack_escape);
+    // Moving the view into a callee that frees it is refused.
+    try expectTrap(
+        \\@mk(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@sink(x: ptr) -> u64:
+        \\L_ENTRY:
+        \\    !x
+        \\    return 0
+        \\
+        \\@dbl() -> u64:
+        \\L_ENTRY:
+        \\    h = alloc 24
+        \\    a = call @mk(h)
+        \\    r = call @sink(^a)
+        \\    !r
+        \\    !h
+        \\    return 0
+    , null);
+}
+
+test "phi provenance: summaries follow copies and nested pass-through calls" {
+    // `outer` returns `inner`'s pass-through of its own parameter.
+    try expectTrap(
+        \\@inner(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@outer(o: ptr, n: u64) -> ptr:
+        \\L_ENTRY:
+        \\    t = o
+        \\    r = call @inner(t)
+        \\    !n
+        \\    return r
+        \\
+        \\@leak() -> ptr:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    k = 3
+        \\    a = call @outer(s, k)
+        \\    !k
+        \\    return a
+    , .stack_escape);
+    // A callee that returns fresh memory still yields an owner.
+    try expectOk(
+        \\@fresh(seed: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    m = alloc 24
+        \\    !seed
+        \\    return m
+        \\
+        \\@use() -> u64:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    a = call @fresh(s)
+        \\    !a
+        \\    return 0
+    );
+}

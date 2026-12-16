@@ -252,6 +252,10 @@ pub const CollectResult = struct {
     function_starts: std.array_list.Managed(usize),
     // Const global ids, built once per verify call (OPTIMIZE-IMPL-1 step 2).
     const_ids: std.AutoHashMap(u32, void),
+    // R9: per signature, the pointer parameters a body may return
+    // (return_alias.zig). Empty when not computed: no call result is
+    // then demoted, exactly as before.
+    param_alias_returns: []const u64 = &.{},
     // Attached only to an explicitly sampled test batch after preflight.
     observed_call: if (builtin.is_test) ?*@import("text_effects.zig").TestValueEdge else void = if (builtin.is_test) null else {},
 };

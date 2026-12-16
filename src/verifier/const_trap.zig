@@ -323,6 +323,18 @@ pub fn mergeJoinMask(left: u16, right: u16) ?u16 {
         return 0;
     }
 
+    // R9: an owner on one path and a non-owning view on the other is
+    // neither. The old `left & right` kept Active, so a release after the
+    // join was accepted and the native backend (whose malloc flag is not
+    // path-sensitive) freed the view's address on the path that never
+    // allocated: a stack slot handed back by a pass-through call, or the
+    // caller's own buffer.
+    if ((left & active_mask) != 0 and (right & active_mask) != 0 and
+        ((left ^ right) & maskOf(.borrow_view)) != 0)
+    {
+        return null;
+    }
+
     // PATCH 2: Allow Active ↔ Untracked merging for primitive types
     // Untracked is used for non-affine types (int, float, bool)
     const untracked_mask = maskOf(.untracked);

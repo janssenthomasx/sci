@@ -802,6 +802,9 @@ fn verifyCore(
     var symbols_moved = false;
     defer if (!symbols_moved) metadata.symbols.deinit();
     defer metadata.const_ids.deinit();
+    const alias_masks = try @import("return_alias.zig").compute(allocator, instructions, metadata.sigs.items, &metadata.sig_index_by_name, metadata.function_starts.items);
+    defer allocator.free(alias_masks);
+    metadata.param_alias_returns = alias_masks;
     if (options.stage_reporter) |reporter| reporter.report("after_metadata", metadata.sigs.items.len, instructions.len);
 
     if (try checkGpuSubset(allocator, instructions, &metadata)) |report| {
