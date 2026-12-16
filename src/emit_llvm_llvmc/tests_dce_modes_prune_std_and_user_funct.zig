@@ -169,3 +169,54 @@ test "DEF-12: bitcast lowers to the bitcast op, true conversions stay assign" {
     try std.testing.expectEqual(COp.assign, conversionOp(.zext));
     try std.testing.expectEqual(COp.assign, conversionOp(.sext));
 }
+
+// R10: a release carries the verifier's per-release evidence that the
+// register is a heap owner on every path reaching it; the shim frees only
+// when that evidence and its own write-order is_malloc flag agree. Before,
+// the release always carried `false` and the shim's path-insensitive flag
+// alone decided, so a definition emitted later in block order could turn
+// a view or untracked pointer on another path into a `free`.
+test "R10: release lowering carries per-release owner evidence" {
+    var symbols = flattener.SymbolTable.init(std.testing.allocator);
+    defer symbols.deinit();
+    const h_id = try symbols.intern("h");
+    var anon_string_names = std.StringHashMap([*:0]const u8).init(std.testing.allocator);
+    defer anon_string_names.deinit();
+    var function_sig_index = std.StringHashMap(usize).init(std.testing.allocator);
+    defer function_sig_index.deinit();
+    const reg_ids = [_]u32{h_id};
+    const fsig = sig.FunctionSig{ .id = 0, .name = "f", .params = &.{}, .kind = .normal, .return_cap = null, .return_ty = .void, .entry_inst_idx = 0, .is_ffi_wrapper = false, .reg_ids = reg_ids[0..] };
+    var shared_tables = SharedEmitTables{
+        .const_names = std.StringHashMap(void).init(std.testing.allocator),
+        .emitted_pos_by_sig = &.{},
+        .indirect_by_slot = std.StringHashMap(?usize).init(std.testing.allocator),
+        .indirect_slot_candidates = std.StringHashMap([]const IndirectSlotCandidate).init(std.testing.allocator),
+        .indirect_by_offset = &.{},
+    };
+    defer shared_tables.const_names.deinit();
+    defer shared_tables.indirect_by_slot.deinit();
+    defer shared_tables.indirect_slot_candidates.deinit();
+    var state = BuildState{ .allocator = std.testing.allocator, .symbols = &symbols, .fsig = fsig, .reg_operands_are_global_ids = false, .const_names = &shared_tables.const_names, .anon_string_names = &anon_string_names, .function_sigs = &.{}, .function_sig_index = &function_sig_index, .shared = &shared_tables };
+    var item = inst.makeInstruction(.release, 1, 0, null, "!h");
+    item.operands[0] = .{ .reg = 0 };
+    const Case = struct { before: u16, frees: bool };
+    const cases = [_]Case{
+        .{ .before = 0x01, .frees = true }, // owner
+        .{ .before = 0x0101, .frees = true }, // immutable owner
+        .{ .before = 0x11, .frees = false }, // view
+        .{ .before = 0x21, .frees = false }, // FFI borrow
+        .{ .before = 0x40, .frees = false }, // untracked
+        .{ .before = 0x0201, .frees = false }, // interior pointer
+    };
+    for (cases) |c| {
+        var changes = [_]@import("../verifier/reg_state_change.zig").RegStateChange{.{ .reg = h_id, .before = c.before, .after = 0x08 }};
+        const annotated = referee.AnnotatedInstruction{ .base = item, .delta = .{ .changes = changes[0..] }, .gas_step_cost = 0 };
+        const lowered = (try lowerInstruction(std.testing.allocator, &state, annotated)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(c.frees, lowered.is_malloc);
+    }
+    // A release the verifier did not record as changing the register
+    // (a plain non-owner) carries no evidence.
+    const none = referee.AnnotatedInstruction{ .base = item, .delta = .{ .changes = &.{} }, .gas_step_cost = 0 };
+    const lowered = (try lowerInstruction(std.testing.allocator, &state, none)) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!lowered.is_malloc);
+}

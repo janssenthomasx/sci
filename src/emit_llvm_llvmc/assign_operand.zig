@@ -256,7 +256,16 @@ fn lowerForInput(allocator: std.mem.Allocator, state: *BuildState, body_item: re
             .atomic_rmw_op = default_rmw,
             .return_fallible = false,
             .indirect_sig_index = std.math.maxInt(u32),
-            .is_malloc = false,
+            // R10: the verifier's evidence that the released register is
+            // a heap owner on every path reaching this release. The shim
+            // frees only when this AND its own (write-order, path-
+            // insensitive) is_malloc flag agree, so a definition emitted
+            // later in block order can no longer turn a view / untracked
+            // / interior pointer on another path into a `free`.
+            .is_malloc = if (base.operands[0] == .reg)
+                releaseFreesOwner(body_item.delta.changes, try state.regGlobalId(base.operands[0].reg))
+            else
+                false,
         },
         else => error.UnsupportedInstruction,
     };
@@ -428,4 +437,19 @@ pub fn emitWorker(comptime VerifiedType: type, context_ptr: *anyopaque) void {
             .is_variadic = fsig.is_variadic,
         };
     }
+}
+
+/// R10: a release frees only an owner. The verifier records the state the
+/// released register had at the release point (already merged over every
+/// incoming path; a join of an owner with a view or an untracked pointer
+/// is a PhiStateConflict there). A view, an FFI borrow, an untracked value
+/// or an interior pointer is never freed; neither is a register the
+/// release did not change (a plain non-owner).
+pub fn releaseFreesOwner(changes: anytype, reg_global_id: u32) bool {
+    for (changes) |change| {
+        if (change.reg != reg_global_id) continue;
+        const live = change.before & (0x01 | 0x02 | 0x04) != 0;
+        return live and (change.before & (0x10 | 0x20 | 0x40 | 0x0200)) == 0;
+    }
+    return false;
 }

@@ -2559,7 +2559,10 @@ static int emit_function_body(EmitCtx *e, const SaFunction *f) {
             case SA_OP_TEXT_RELEASE:
             case SA_OP_RELEASE: {
                 if (in->operand0.kind == SA_OPER_REG && in->operand0.reg < reg_count && in->ty == SA_T_PTR) {
-                    if (regs[in->operand0.reg].is_malloc) {
+                    /* R10: free only when the verifier's per-release
+                     * evidence (in->is_malloc: an owner on every path to
+                     * this release) agrees with the write-order flag. */
+                    if (regs[in->operand0.reg].is_malloc && in->is_malloc) {
                         /* DEF-T7T8: a borrow (`&`) parameter is non-owning
                          * by construction -- the callee must never free it.
                          * The per-register is_malloc flag is flow-
