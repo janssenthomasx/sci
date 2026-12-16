@@ -505,6 +505,31 @@ pub fn snapshotStatesCompatible(snapshot: *const LabelSnapshot, state: []const u
     return true;
 }
 
+/// R9: the Active <-> Untracked join patches exist for scalars (an
+/// immediate on one path, an op result on the other). A heap owner on
+/// one path and an untracked pointer (a `-> *ptr` result: a stack slot,
+/// static data, someone else's memory) on the other is neither: the
+/// release after the join was accepted and the native backend, whose
+/// malloc flag follows lexical order rather than the path, freed the
+/// untracked pointer (E/wip/r9 un3.sa: free(): invalid pointer).
+/// Returns the first register whose Active side is a real owner.
+pub fn ownerJoinsUntracked(snapshot: *const LabelSnapshot, state: []const u16, flags: []const u8) ?u32 {
+    const active_mask = maskOf(.active);
+    const untracked_mask = maskOf(.untracked);
+    const scalar_or_raw: u8 = @import("reg_state_change.zig").regFlagEphemeralScalar | @import("reg_state_change.zig").regFlagRawPointer;
+    for (state, 0..) |mask, idx| {
+        const change = snapshotChangeFor(snapshot, @intCast(idx));
+        const snap_mask: u16 = if (change) |c| c.state orelse 0 else 0;
+        if (snap_mask == active_mask and mask == untracked_mask) {
+            const snap_flags: u8 = if (change) |c| c.flags orelse 0 else 0;
+            if (snap_flags & scalar_or_raw == 0) return @intCast(idx);
+        } else if (mask == active_mask and snap_mask == untracked_mask) {
+            if (idx < flags.len and flags[idx] & scalar_or_raw == 0) return @intCast(idx);
+        }
+    }
+    return null;
+}
+
 pub fn snapshotMergeCompatible(snapshot: *const LabelSnapshot, state: []const u16) bool {
     if (snapshot.changes.len == 0) return state.len == 0;
     for (snapshot.changes) |change| {

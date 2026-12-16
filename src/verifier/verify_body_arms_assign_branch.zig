@@ -143,6 +143,11 @@ pub fn armNative(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
 /// lifetime if any incoming live address belongs to this frame. Only
 /// the address bit joins: ownership, cleanup and borrow origins do not.
 fn checkTextJoin(vb: *const VerifyBodyCtx, item: inst.Instruction, entry: *LabelSnapshot, target: u32) ?VerifyBodyResult {
+    if (@import("const_trap.zig").ownerJoinsUntracked(entry, vb.state, vb.flags)) |reg| {
+        const name = if (vb.current_scope) |scope| scope.nameOf(&vb.metadata.symbols, reg) orelse vb.metadata.symbols.lookupName(reg) orelse "?" else vb.metadata.symbols.lookupName(reg) orelse "?";
+        const snap = @import("const_trap.zig").snapshotMaskAt(entry, reg);
+        return phiStateConflictReport(item, vb.current_function_text, vb.current_is_ffi_wrapper, target, vb.last_seen_label, .{ .name = name, .expected = vb.state[reg], .actual = snap }, &vb.metadata.symbols);
+    }
     if (checkCallerBorrowJoin(vb, item, entry)) |tr| return tr;
     if (vb.isOrdinaryTextBody() and !vb.defined_labels.contains(target)) {
         mergeFrameAddresses(entry.changes, vb.state, vb.flags);

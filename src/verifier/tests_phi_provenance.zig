@@ -236,3 +236,77 @@ test "phi provenance: copying a view moves the view, it never mints an owner" {
         \\    return 0
     );
 }
+
+// R9: the Active <-> Untracked join patch (meant for scalars) also let
+// a heap owner on one path join an untracked `-> *ptr` result on the
+// other; with the untracked block first, native code freed the stack
+// slot on that path (free(): invalid pointer).
+test "phi provenance: an owner never joins an untracked pointer" {
+    try expectTrap(
+        \\@ext_raw(x: ptr) -> *ptr:
+        \\L_ENTRY:
+        \\    return x
+        \\
+        \\@phi_un(take: u8) -> u64:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    br take -> L_ONE, L_TWO
+        \\
+        \\L_TWO:
+        \\    a = call @ext_raw(s)
+        \\    jmp L_JOIN
+        \\
+        \\L_ONE:
+        \\    a = alloc 24
+        \\    jmp L_JOIN
+        \\
+        \\L_JOIN:
+        \\    !a
+        \\    !take
+        \\    return 0
+    , .phi_state_conflict);
+    try expectTrap(
+        \\@ext_raw(x: ptr) -> *ptr:
+        \\L_ENTRY:
+        \\    return x
+        \\
+        \\@phi_un(take: u8) -> u64:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    br take -> L_ONE, L_TWO
+        \\
+        \\L_ONE:
+        \\    a = alloc 24
+        \\    jmp L_JOIN
+        \\
+        \\L_TWO:
+        \\    a = call @ext_raw(s)
+        \\    jmp L_JOIN
+        \\
+        \\L_JOIN:
+        \\    !a
+        \\    !take
+        \\    return 0
+    , .phi_state_conflict);
+    // Scalars still join: an immediate on one path, an op result on the other.
+    try expectOk(
+        \\@sc(take: u8) -> u64:
+        \\L_ENTRY:
+        \\    br take -> L_ONE, L_TWO
+        \\
+        \\L_ONE:
+        \\    x = 1
+        \\    jmp L_JOIN
+        \\
+        \\L_TWO:
+        \\    y = 2
+        \\    x = add y, 3
+        \\    !y
+        \\    jmp L_JOIN
+        \\
+        \\L_JOIN:
+        \\    !x
+        \\    !take
+        \\    return 0
+    );
+}
