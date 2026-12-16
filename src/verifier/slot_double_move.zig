@@ -499,12 +499,84 @@ fn checkTransfer(vb: *const VerifyBodyCtx, item: inst.Instruction, raw: *const i
         .num => |v| v,
         .name => return null,
     };
-    const copy = read.container;
+    const shallow = shallowCopyOf(vb, read.container, k, read.at) orelse return null;
+    // Between the copy and the transfer neither container may change
+    // (only slot reads of either are allowed).
+    const source_name = symbols.lookupName(shallow.source);
+    const copy_name = symbols.lookupName(read.container);
+    var i = shallow.at + 1;
+    while (i < at) : (i += 1) {
+        const it = &vb.instructions[i];
+        if (boundaryAt(vb, i)) return null;
+        if (mentions(it, read.container, copy_name) and !readsSlotOf(it, read.container)) return null;
+        if (mentions(it, shallow.source, source_name) and !readsSlotOf(it, shallow.source)) return null;
+    }
+    if (!unescapedCopyPair(vb, shallow.source, source_name, read.container, copy_name, shallow.at, at)) return null;
+    if (!ownedSlotAtCopy(vb, shallow.source, k, shallow.at)) return null;
+    return trapReport(
+        .use_after_move,
+        item,
+        vb.current_function_text,
+        vb.current_is_ffi_wrapper,
+        value_name,
+        maskOf(.active),
+        maskOf(.consumed),
+        "pointer read from a shallow byte copy of a container is still owned by the original container; transferring it gives one allocation two owners",
+        "deep-copy the pointee into a fresh allocation before transferring it, or move it out of the original container first",
+    );
+}
+
+/// `x = take copy+K` where `copy` is a shallow byte copy (`memcpy`) of a
+/// container `src` that owned the pointer in slot K at the copy (P0-C
+/// p0c_shallow_take, hark stage2). The pointer still belongs to `src`
+/// (or to whoever took it out of `src` since); the take makes `x` a
+/// second owner of the same allocation. `src` may be read or have slots
+/// taken between the copy and this take (a take from `src` only moves the
+/// first ownership elsewhere); `copy` must be untouched except for slot
+/// reads, and both must be fresh unescaped locals. Anything else leaves
+/// the program exactly as before.
+fn checkShallowTake(vb: *const VerifyBodyCtx, item: inst.Instruction, raw: *const inst.Instruction, at: usize) ?VerifyBodyResult {
+    if (raw.operands[0] != .reg or raw.operands[1] != .reg) return null;
+    const copy = raw.operands[1].reg;
+    if (raw.operands[0].reg == copy) return null;
+    const off = Offset.of(raw.operands[2]) orelse return null;
+    const k = switch (off) {
+        .num => |v| v,
+        .name => return null,
+    };
+    const shallow = shallowCopyOf(vb, copy, k, at) orelse return null;
+    const symbols = &vb.metadata.symbols;
+    const source_name = symbols.lookupName(shallow.source);
     const copy_name = symbols.lookupName(copy);
-    // Nearest shallow copy into `copy` before the read, inside the block,
-    // with `copy` untouched in between except for slot reads.
-    var m = read.at;
-    var src: ?u32 = null;
+    var i = shallow.at + 1;
+    while (i < at) : (i += 1) {
+        const it = &vb.instructions[i];
+        if (boundaryAt(vb, i)) return null;
+        if (mentions(it, shallow.source, source_name) and !readsSlotOf(it, shallow.source)) return null;
+    }
+    if (!unescapedCopyPair(vb, shallow.source, source_name, copy, copy_name, shallow.at, at)) return null;
+    if (!ownedSlotAtCopy(vb, shallow.source, k, shallow.at)) return null;
+    const value_name = symbols.lookupName(raw.operands[0].reg) orelse return null;
+    return trapReport(
+        .use_after_move,
+        item,
+        vb.current_function_text,
+        vb.current_is_ffi_wrapper,
+        value_name,
+        maskOf(.active),
+        maskOf(.consumed),
+        "pointer taken from a shallow byte copy of a container is still owned by the original container; the take gives one allocation two owners",
+        "deep-copy the pointee into a fresh allocation, or take the pointer from the original container only",
+    );
+}
+
+const ShallowCopy = struct { at: usize, source: u32 };
+
+/// Nearest `memcpy copy, src, n` covering slot K before `read_at`, inside
+/// the block, with `copy` untouched in between except for slot reads.
+fn shallowCopyOf(vb: *const VerifyBodyCtx, copy: u32, k: u64, read_at: usize) ?ShallowCopy {
+    const copy_name = vb.metadata.symbols.lookupName(copy);
+    var m = read_at;
     var steps: usize = 0;
     while (m > vb.current_function_start and steps < max_scan) : (steps += 1) {
         m -= 1;
@@ -513,81 +585,56 @@ fn checkTransfer(vb: *const VerifyBodyCtx, item: inst.Instruction, raw: *const i
         if (it.kind == .memcpy and it.operands[0] == .reg and it.operands[0].reg == copy and it.operands[1] == .reg) {
             const n = byteCount(it.operands[2]) orelse return null;
             if (k + 8 > n) return null;
-            src = it.operands[1].reg;
-            break;
+            if (it.operands[1].reg == copy) return null;
+            return .{ .at = m, .source = it.operands[1].reg };
         }
         if (mentions(it, copy, copy_name) and !readsSlotOf(it, copy)) return null;
     }
-    const source = src orelse return null;
-    if (source == copy) return null;
+    return null;
+}
+
+/// `source` owns the pointer in slot K at the copy at `copy_at`: the
+/// nearest write of slot K before the copy stores some p, and `transfer
+/// source, p` follows it before the copy, with no other write of slot K
+/// and nothing else (take, call, bulk write) touching `source`.
+fn ownedSlotAtCopy(vb: *const VerifyBodyCtx, source: u32, k: u64, copy_at: usize) bool {
+    const symbols = &vb.metadata.symbols;
     const source_name = symbols.lookupName(source);
-    // Between the copy and the transfer neither container may change
-    // (only slot reads of either are allowed).
-    var i = m + 1;
-    while (i < at) : (i += 1) {
-        const it = &vb.instructions[i];
-        if (boundaryAt(vb, i)) return null;
-        if (mentions(it, copy, copy_name) and !readsSlotOf(it, copy)) return null;
-        if (mentions(it, source, source_name) and !readsSlotOf(it, source)) return null;
-    }
-    if (!unescapedCopyPair(vb, source, source_name, copy, copy_name, m, at)) return null;
-    // `source` owns the pointer in slot K at the copy: the nearest write
-    // of slot K before the copy stores some p, and `transfer source, p`
-    // follows it before the copy, with no other write of slot K.
-    var j = m;
+    var j = copy_at;
     var stored: ?u32 = null;
     var transferred = false;
-    steps = 0;
+    var steps: usize = 0;
     while (j > vb.current_function_start and steps < max_scan) : (steps += 1) {
         j -= 1;
         const it = &vb.instructions[j];
-        if (boundaryAt(vb, j)) return null;
+        if (boundaryAt(vb, j)) return false;
         if (it.kind == .transfer and it.operands[0] == .reg and it.operands[0].reg == source and it.operands[1] == .reg) {
-            if (stored == null) {
-                // A transfer after the last write of slot K: remember which
-                // value; it must be the one that write stores.
-                if (!transferred) {
-                    transferred = true;
-                    stored = it.operands[1].reg;
-                }
+            if (stored == null and !transferred) {
+                transferred = true;
+                stored = it.operands[1].reg;
             }
             continue;
         }
         if (it.kind == .store and it.operands[0] == .reg and it.operands[0].reg == source) {
-            const off = Offset.of(it.operands[1]) orelse return null;
-            if (off != .num) return null;
+            const off = Offset.of(it.operands[1]) orelse return false;
+            if (off != .num) return false;
             if (off.num != k) continue;
-            if (!transferred) return null; // slot K rewritten after any transfer: not owned
-            // The stored value may arrive as a register or by name.
+            if (!transferred) return false; // slot K rewritten after any transfer: not owned
             const v: ?u32 = switch (it.operands[2]) {
                 .reg => |r| r,
                 .text => |t| symbols.findId(std.mem.trim(u8, t, " \t\r")),
                 else => null,
             };
-            if (v == null or stored == null or v.? != stored.?) return null;
-            return trapReport(
-                .use_after_move,
-                item,
-                vb.current_function_text,
-                vb.current_is_ffi_wrapper,
-                value_name,
-                maskOf(.active),
-                maskOf(.consumed),
-                "pointer read from a shallow byte copy of a container is still owned by the original container; transferring it gives one allocation two owners",
-                "deep-copy the pointee into a fresh allocation before transferring it, or move it out of the original container first",
-            );
+            return v != null and stored != null and v.? == stored.?;
         }
-        // Anything else that touches `source` before the copy (a `take`
-        // moving the pointer out, a call, a bulk write) may change who
-        // owns slot K: leave the program as before.
         if (mentions(it, source, source_name)) {
             const plain_load = it.kind == .load and it.operands[1] == .reg and it.operands[1].reg == source and
                 !(it.operands[0] == .reg and it.operands[0].reg == source);
             const other_store = it.kind == .store and it.operands[0] == .reg and it.operands[0].reg == source;
-            if (!plain_load and !other_store) return null;
+            if (!plain_load and !other_store) return false;
         }
     }
-    return null;
+    return false;
 }
 
 pub fn check(vb: *const VerifyBodyCtx, item: inst.Instruction, at: usize) ?VerifyBodyResult {
@@ -595,6 +642,7 @@ pub fn check(vb: *const VerifyBodyCtx, item: inst.Instruction, at: usize) ?Verif
     const raw = &vb.instructions[at];
     if (item.kind == .load or item.kind == .store) return checkDeref(vb, item, raw, at);
     if (item.kind == .transfer) return checkTransfer(vb, item, raw, at);
+    if (item.kind == .take) return checkShallowTake(vb, item, raw, at);
     if (item.kind != .call and item.kind != .call_indirect) return null;
     const current = sinkNames(vb, raw);
     if (current.len == 0) return null;
@@ -767,6 +815,29 @@ const slot_cases = [_]SlotCase{
         \\    !c
         \\    return 0
     },
+    // P0-C p0c_shallow_take (hark stage2, E/repro/p0c_shallow_take.sa):
+    // the same owned slot taken out of the original and out of its
+    // shallow copy gives two owners of one allocation.
+    .{ .name = "shallow memcpy then slot taken from the original and from the copy", .reject = true, .source = "@main() -> i32:\n" ++ slot_fill ++
+        \\    d = alloc 16
+        \\    memcpy d, c, 16
+        \\    q = take c+0
+        \\    r = take d+0
+        \\    !q
+        \\    !r
+        \\    !d
+        \\    !c
+        \\    return 0
+    },
+    .{ .name = "shallow memcpy then owned slot taken from the copy while the original keeps it", .reject = true, .source = "@main() -> i32:\n" ++ slot_fill ++
+        \\    d = alloc 16
+        \\    memcpy d, c, 16
+        \\    r = take d+0
+        \\    !r
+        \\    !d
+        \\    !c
+        \\    return 0
+    },
     // Controls: must keep verifying exactly as before.
     .{ .name = "shallow memcpy of an unowned slot then transfer", .reject = false, .source =
         \\@main() -> i32:
@@ -789,6 +860,40 @@ const slot_cases = [_]SlotCase{
         \\    memcpy d, c, 16
         \\    q = load d+0 as ptr
         \\    transfer d, q
+        \\    !d
+        \\    !c
+        \\    return 0
+    },
+    .{ .name = "shallow memcpy of an unowned slot then take from the copy", .reject = false, .source =
+        \\@main() -> i32:
+        \\    c = alloc 16
+        \\    p = alloc 8
+        \\    store c+0, p
+        \\    d = alloc 16
+        \\    memcpy d, c, 16
+        \\    r = take d+0
+        \\    !r
+        \\    !d
+        \\    !c
+        \\    !p
+        \\    return 0
+    },
+    .{ .name = "slot moved out of the original before the shallow copy, then take from the copy", .reject = false, .source = "@main() -> i32:\n" ++ slot_fill ++
+        \\    x = take c+0
+        \\    !x
+        \\    d = alloc 16
+        \\    memcpy d, c, 16
+        \\    r = take d+0
+        \\    !r
+        \\    !d
+        \\    !c
+        \\    return 0
+    },
+    .{ .name = "slot taken from the original only after a shallow copy", .reject = false, .source = "@main() -> i32:\n" ++ slot_fill ++
+        \\    d = alloc 16
+        \\    memcpy d, c, 16
+        \\    q = take c+0
+        \\    !q
         \\    !d
         \\    !c
         \\    return 0
