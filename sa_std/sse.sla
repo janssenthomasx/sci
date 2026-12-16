@@ -674,7 +674,10 @@ struct SseHttpFeed {
 // finished stream is always fully drained before done is reported
 // (a poll-finished call that still reads bytes reports done=false
 // and must be called again). status is the last extern's u32 status
-// verbatim -- 0 is the http surface's OK. When the stream finishes
+// verbatim -- 0 is the http surface's OK -- except that a transfer
+// that finished with an error (poll done flag 2: refused connect,
+// failed transfer) with nothing left to read reports status 2 and
+// done=false: an error is never reported as a clean done. When the stream finishes
 // with bytes still buffered by the parser, the caller decides
 // whether to sse_parser_finish: this helper never finishes the
 // parser implicitly.
@@ -705,6 +708,19 @@ fn sse_parser_feed_http_sse(p: SseParser, handle: ptr) -> SseHttpFeed {
         };
     };
     if got == 0 {
+        // poll's done flag: 0 running, 1 finished ok, 2 finished with an
+        // error (connect refused, transfer failed). An errored transfer
+        // with nothing left to read surfaces as a non-zero status, never
+        // as a clean done.
+        if done_flag == 2 {
+            return SseHttpFeed {
+                parser: p,
+                status: 2,
+                bytes_read: 0,
+                done: false,
+                http_status: http_status,
+            };
+        };
         return SseHttpFeed {
             parser: p,
             status: 0,
