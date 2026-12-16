@@ -66,8 +66,19 @@ pub fn armLoad(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifie
     } else if (item.kind == .take) .ptr else .i64;
     const source_idx: usize = @intCast(item.operands[1].reg);
     const source_mask = vb.state[source_idx];
+    // R13: a (non-FFI) view of this frame's own stack slot, such as the
+    // pass-through result of an sret call `o = call @f__sret(slot, ..)`,
+    // reads exactly what a load from the slot itself reads: the stored
+    // pointer value, not an address borrowed from another owner. It is
+    // not an interior pointer (spsla decl_sse_http: `h = load o+8 as ptr;
+    // call @sa_http_client_sse_free(h)` was an InteriorPtrEscape once the
+    // sret result became a view of its slot).
+    const view_of_own_slot = (source_mask & maskOf(.ffi_borrow)) == 0 and
+        (source_mask & maskOf(.borrow_view)) != 0 and
+        (vb.flags[source_idx] & regFlagStackAlloc) == 0 and
+        @import("collect_metadata.zig").isStackAllocated(vb.flags, vb.origins, vb.state, item.operands[1].reg);
     const load_is_borrowed_ptr =
-        loaded_ty == .ptr and
+        loaded_ty == .ptr and !view_of_own_slot and
         ((source_mask & (maskOf(.borrow_view) | maskOf(.ffi_borrow))) != 0);
     const new_mask = maskOf(.active) | if (load_is_borrowed_ptr) maskOf(.interior_ptr) else 0;
     if (assignValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags, new_mask, &vb.interior)) |tr| return tr;

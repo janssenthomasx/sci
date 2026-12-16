@@ -712,3 +712,53 @@ test "phi provenance: text body: releasing the owner ends its pass-through view"
         \\    return z
     , false);
 }
+
+// R13 (spsla decl_sse_http): `o = call @f__sret(slot, ..)` is a view of
+// the caller's own stack slot. A pointer loaded through it is the value
+// stored in that slot, exactly what `load slot+8 as ptr` reads, so it may
+// cross an FFI boundary (sa_http_client_sse_free); it was rejected as an
+// InteriorPtrEscape once the sret result became a view. A pointer loaded
+// through a borrow of a heap owner stays an interior pointer.
+test "phi provenance: text body: a load through a view of the own stack slot is not interior" {
+    const decls =
+        \\@extern release_handle(handle: ptr) -> u32
+        \\
+        \\@fill__sret(out: ptr, n: u64) -> ptr:
+        \\L_ENTRY:
+        \\    store out+8, n as u64
+        \\    !n
+        \\    return out
+        \\
+        \\
+    ;
+    try expectText(decls ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    slot = stack_alloc 16
+        \\    n = 0
+        \\    o = call @fill__sret(slot, n)
+        \\    !n
+        \\    opened = o
+        \\    x = load opened+8 as ptr
+        \\    r = call @release_handle(x)
+        \\    !x
+        \\    !r
+        \\    !opened
+        \\    z = 0
+        \\    return z
+    , true);
+    try expectText(decls ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    base = alloc 16
+        \\    v = & base
+        \\    x = load v+8 as ptr
+        \\    r = call @release_handle(x)
+        \\    !x
+        \\    !r
+        \\    !v
+        \\    !base
+        \\    z = 0
+        \\    return z
+    , false);
+}
