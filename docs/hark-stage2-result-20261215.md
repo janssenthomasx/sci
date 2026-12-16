@@ -5,6 +5,35 @@
 - 原始证据：`/workspace/work/stage2-evidence/`（下文 `E/`）。宿主 Linux aarch64，2 核，Zig 0.17.0，LLVM 14。
 - 上游 `layola13/*` 只读；本记录所有提交只推到 `janssenthomasx/*` 的新分支，未动 main/master，未 force push。
 
+## R4. 第三轮收尾 / 第四轮起点（2026-12-16 11:xx CST）
+
+### R4.1 本节新增读数
+- sci `12aa3d0c`（P0-C `p0c_shallow_take`）门禁全绿：单元 578/19/579/579 失败集 ∅；ReleaseFast 763 s；默认语料 1935/57、逐文件差异 0、新拒 ∅；strict 0/1935。**`p0c_shallow_take` 已关。**
+- sa_plugin_sla `26f74e33`（P0-E `mem::forget` 解构 mpsc 别名）已关，门禁见 R3.3。
+- strict 重测（`E/bin/p0ctake/sa --strict-text`，1992 文件，544 s）：
+
+| 首拒因 | 文件数 |
+|---|---|
+| `MissingStrictTextPermit (declaration)` | 1500 |
+| `MissingStrictTextPermit (explicit_terminator)` | 434 |
+| `MissingStrictTextPermit (empty)` | 1 |
+| 默认即拒的错误类（UndefinedMacro 42、UnknownRegister 5、ForbiddenSyntax 3、MemoryLeak 2、其余各 1） | 57 |
+| **准入（默认接受的 1935 中）** | **0** |
+
+### R4.2 各 strict 项的确切阻塞
+- **项 2 可失败借用**（`E/entry/fbok.sa`）：`fallibleDomain`（`src/verifier/text_effects.zig:3920`）只认「单个标量参数 + (heap,drop) 对 + 一个 call/`?` 相邻对且实参是标量参数」；fbok 形状 `alloc → store → call @peek(&parcel) → !parcel → ?quoted → return` 中有 `store`、借用实参 `&parcel`、`!` 夹在 call 与 `?` 之间，三处都不在域内 → `fallible_contract` 拒。另需：被调者收据 `Receivers.readProof` 仅认非可失败返回（`pointerFormal` 排除 `return_fallible`），可失败只读叶无收据；commit 期 `gate.question` / `mergeQuestion` 要求 `adjacent` 窗口与 `ScalarPair` 逐字段相等，没有借用变体。
+- **declaration 门**（`src/verifier/text_schedule.zig:1969`）：每个声明都必须有 ExitPlan；sa_std 引入的 extern / 无体声明与 `@test` 声明没有计划 → 1500 个文件首拒于此。需要一个「无体/extern」计划变体，被 ledger、收据计数、commit 全部消费者识别，且调用它的点只能按签名保守处理。
+- **explicit_terminator**：块以隐式落空结束 → 434 个文件。需要逐类证明安全的隐式落空。
+
+### R4.3 sa_plugin_sla `test_unit_async_thread_pool` 挂起 — 已查明的部分
+- 用 `sa test` 运行且未装策略时，时间门（`Instant::now`）静默返回 0 → 以 1 ms 轮询等待「经过时间 ≥ N」永不成立 → 无限循环（`E/tpool/blockon-nopolicy.txt` 空输出即挂起）。
+- `SA_POLICY_ALLOW_ALL=1` 下仓内 3 个用例 3/3 通过（`E/tpool/allowall.txt`），block_on 最小例通过（`E/tpool/blockon-allow.txt`）。
+- 计数驱动的轮询（不依赖时钟，`E/tpool/test_zz_tp_count.sla`）无论有无策略都 `PANIC 9900`（rc=44）：future 从未变为 Ready，原因未查明。
+
+### R4.4 既有 MemoryLeak（sa_plugin_sla，前后均失败，非本轮引入）
+- `test_unit_text_mpsc_channel_destructure_drop`：`roundtrip()` 中 match 臂内 `return` 时 Result 外壳寄存器未退役（`tmp_80`）。
+- `test_unit_def_xlvi_chan_select_text`、`test_unit_go_select_tail`：chan select 路径同为 `MemoryLeak`。
+
 ## R3. 第三轮（2026-12-16 09:00 – 11:xx CST）— 逐项结果、门禁与开放清单
 
 本节为第三轮新增，置于最前；§0（第二轮）与 §1 起（第一轮）原样保留。时间均为 CST（UTC+8；`git log` 显示的是 UTC）。所有「后」读数来自本轮重建的二进制：sci 为 `E/bin/<label>/sa`（ReleaseFast），sa_plugin_sla 为 `zig-out/bin/sla`（Debug，`SCI_ROOT=sci-stage2`）。
@@ -19,7 +48,7 @@
 | P0-C 浅克隆 SLA clone 层 | sa_plugin_sla `9e8489c5` | **本面已关（仅回归守护）** | 5 种形状（字段/借用尾、分支 sink、`Vec<String>` 结构、`Vec<Vec>`）在 `f679695e` 已全过；仓内 cxlvii harness 4/4 ×10 字节一致 | 无代码改动，加测试锁定 | `tests/test_unit_p0c_clone_fresh_storage_shapes.sla` |
 | P0-E 运行时 `PANIC 60911`（第二轮阻塞项） | sci `1f200008` | **已关** | aarch64 上 `sa_task` 返回 `ERR_UNSUPPORTED`，SLA 中任何 `Chan::new` 运行即 `PANIC: code=60911`，rc=111（`E/item5/probes-before.txt`）；sa_task 任务测试 1 过 45 跳过 | 新增 `src/runtime/sa_task_ctx_aarch64.s`（AAPCS64 switch/arm/resume），`t01.zig` 帧布局、`build/llvm.zig` 汇编、发现脚本接受 aarch64；e1/e2 探针 5 次 rc=0 | sa_task 任务测试 46/46（前 1 过 45 跳）；`tools/check-task-test-discovery.sh` 通过（`E/item5/`） |
 | P0-E `mem::forget` 解构 mpsc 别名泄漏 | sa_plugin_sla `26f74e33` | **已关** | `E/p0e/m2c.sla`：TEXT 路 `MemoryLeak 1012`，寄存器 `tmp_0`（通道对象寄存器）；`mem::forget(rx)` 只遗忘别名寄存器 | `mem::forget(rx)` 同时遗忘通道对象寄存器（遗忘语义，不 `MPSC_FREE`），语句与表达式两种形式 | `tests/test_unit_p0e_mpsc_forget_alias.sla`（3 例，已接入 `tools/run_diag_checks.sh`）：前 rc=1 `MemoryLeak 1012`；后 3/3 |
-| P0-C `p0c_shallow_take`（两次 `take` 后各自 `!`） | sci（进行中） | **进行中** | 默认 `check ok` | 见文末更新 | slot_double_move 表 2 拒 + 3 对照：前 4 错（2 例 × jobs 1/2），后全过（Debug 单元） |
+| P0-C `p0c_shallow_take`（两次 `take` 后各自 `!`） | sci `12aa3d0c` | **已关** | 默认 `check ok` | `UseAfterMove`（从容器浅副本取出所有权槽）；`p0c_shallow_clone` 仍拒，ctl_ok / ctl_refill_between / ctl_two_fields 仍收（`E/logs/p0ctake-repro.txt`） | slot_double_move 表 2 拒 + 3 对照：前 4 错（2 例 × jobs 1/2），后全过（Debug 单元） |
 
 ### R3.2 sci 门禁读数
 
@@ -29,6 +58,7 @@
 | `c802cabe` | 578 / 19 / 579 / 579，失败集 ∅ | 1935 / 57 | 0 / ∅ |
 | `38308619` | 578 / 19 / 579 / 579，失败集 ∅ | 1935 / 57 | 0 / ∅ |
 | `1f200008` | 578 / 19 / 579 / 579，失败集 ∅（`E/logs/unit-item5-*`）；ReleaseFast 构建 rc=0，823 s | 1935 / 57（`E/slacorpus/check-item5.tsv`，640 s） | 0 / ∅（vs item4，`E/cmp.sh item4 item5`） |
+| `12aa3d0c` | 578 / 19 / 579 / 579，失败集 ∅（`E/logs/unit-p0ctake-*`，跑于提交前工作树＝该提交内容）；ReleaseFast 构建 rc=0，763 s（`E/logs/build-p0ctake.log`） | 1935 / 57（`E/slacorpus/check-p0ctake.tsv`）；strict 0 / 1935（`check-p0ctakestrict.tsv`，544 s） | 0 / ∅（vs item5，`E/logs/cmp-p0ctake.txt`） |
 
 ### R3.3 sa_plugin_sla 门禁读数（`26f74e33`）
 
@@ -41,25 +71,25 @@
 
 ### R3.4 验收门禁清单（第三轮）
 
-| 门禁 | `6e43dddc` | `c802cabe` | `38308619` | `1f200008` | spsla `9e8489c5` | spsla `26f74e33` |
-|---|---|---|---|---|---|---|
-| 独立提交 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 仓内测试 fail-before / pass-after | ✅ | ✅ | ✅ | ✅（1/45 跳 → 46/46） | 守护（前后均过） | ✅ |
-| 4 套单元失败集 ∅ | ✅ | ✅ | ✅ | ✅ | 不适用 | 不适用；diag 无新败 |
-| 默认语料 1935/57、新拒 ∅ | ✅ | ✅ | ✅ | ✅ | 不适用 | 不适用；50 文件 0 差异 |
-| strict：未证者仍拒 | ✅（未改 strict） | ✅ | ✅ | ✅ | — | — |
-| 推送 + `ls-remote` | ✅ | ✅ | ✅ | ✅ `1f200008` | ✅ | ✅ `26f74e33` |
+| 门禁 | `6e43dddc` | `c802cabe` | `38308619` | `1f200008` | `12aa3d0c` | spsla `9e8489c5` | spsla `26f74e33` |
+|---|---|---|---|---|---|---|---|
+| 独立提交 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 仓内测试 fail-before / pass-after | ✅ | ✅ | ✅ | ✅（1/45 跳 → 46/46） | ✅ | 守护（前后均过） | ✅ |
+| 4 套单元失败集 ∅ | ✅ | ✅ | ✅ | ✅ | ✅ | 不适用 | 不适用；diag 无新败 |
+| 默认语料 1935/57、新拒 ∅ | ✅ | ✅ | ✅ | ✅ | ✅ | 不适用 | 不适用；50 文件 0 差异 |
+| strict：未证者仍拒 | ✅（未改 strict） | ✅ | ✅ | ✅ | ✅（实测 0/1935，分布与 `324ee4b8` 逐类相同） | — | — |
+| 推送 + `ls-remote` | ✅ | ✅ | ✅ | ✅ `1f200008` | ✅ `12aa3d0c` | ✅ | ✅ `26f74e33` |
 
 ### R3.5 如实开放清单（第三轮中途）
 
-1. `p0c_shallow_take`：代码与单元已过，构建 + 语料门禁进行中。
+1. `p0c_shallow_take`：**已关**（`12aa3d0c`，门禁见 R3.2 / R3.4）。
 2. 项 2（可失败借用 strict 签发，`E/entry/fbok.sa`）：仍 `fallible_contract` 拒，未提交代码。
-3. strict 准入率：上次实测 0 / 1935（declaration 1500 / explicit_terminator 434 / empty 1，`324ee4b8`）；本轮提交未触 strict，未重测。
+3. strict 准入率：`12aa3d0c` 重测 **0 / 1935**（declaration 1500 / explicit_terminator 434 / empty 1；其余 57 为默认即拒的错误类），与 `324ee4b8` 逐类相同（`E/slacorpus/strict-dist-p0ctake.txt`）。
 4. sa_plugin_sla `test_unit_async_thread_pool` 挂起：根因未查。
 5. sa_plugin_sla match 臂内 `return` 的 Result 外壳泄漏（R3.3 末段）：既有，未查。
 6. 其余同 §0 / §4：SLA 前端提取链/闭包/`unwrap_or`、P1-C/D、P2-*、minims 不在沙箱、上游 main 在 Zig 0.17 不能构建。
 
-推送核头（`git ls-remote`）：`janssenthomasx/sci` `stage2-hark-candidate-20261215` = `1f200008`（本文档提交前）；`janssenthomasx/sa_plugin_sla` `stage2-hark-fix-20261215` = `26f74e334110c838e8217a3888a6070285253d1a`。
+推送核头（`git ls-remote`）：`janssenthomasx/sci` `stage2-hark-candidate-20261215` = `12aa3d0c`（本文档提交前）；`janssenthomasx/sa_plugin_sla` `stage2-hark-fix-20261215` = `26f74e334110c838e8217a3888a6070285253d1a`。
 
 ## 0. 第二轮（2026-12-16 00:00 – 02:4x CST）— 逐项结果与验收门禁
 

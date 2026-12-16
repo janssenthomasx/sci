@@ -254,10 +254,10 @@ p0a_take_to_sink_twice run_rc=134
 
 仍开放：
 1. **项 2 可失败借用 strict 签发**：未提交代码；`E/entry/fbok.sa` strict 仍 `fallible_contract` 拒（结果文档 §0.4）。
-2. **P0-C `p0c_shallow_take`**（两次 `take` 后各自 `!`）：代码与 slot_double_move 单元已过，ReleaseFast 构建与默认语料门禁进行中（结果文档 §R3）。
+2. **P0-C `p0c_shallow_take`**：**已关**（sci `12aa3d0c`；单元失败集 ∅、默认语料 1935/57 新拒 ∅、strict 0/1935 不变；结果文档 §R4.1）。
 3. **P0-C SLA clone 深拷贝**：5 种形状已有守护测试且通过（`9e8489c5`），其它形状未审。
-4. **strict 准入率 0 / 1935**：上次实测（`324ee4b8`）首拒因 declaration 1500 / explicit_terminator 434 / empty 1；第三轮提交未触 strict，未重测。
-5. **sa_plugin_sla `tests/test_unit_async_thread_pool.sla` 运行挂起**：既有，根因未查。
+4. **strict 准入率 0 / 1935**：`12aa3d0c` 重测，首拒因 declaration 1500 / explicit_terminator 434 / empty 1（与 `324ee4b8` 相同）；各门确切阻塞见结果文档 §R4.2。
+5. **sa_plugin_sla `tests/test_unit_async_thread_pool.sla` 运行挂起**：部分查明——`sa test` 无策略时时间门静默返回 0，`Instant::now` 恒 0 → 1 ms 轮询无限循环；`SA_POLICY_ALLOW_ALL=1` 下 3/3 通过；计数驱动轮询从不 Ready（`PANIC 9900`）原因未明（结果文档 §R4.3）。
 6. **sa_plugin_sla match 臂内 `return` 时 Result 外壳寄存器不退役**：`tests/test_unit_text_mpsc_channel_destructure_drop.sla` `roundtrip()` 前后均 `MemoryLeak`（`tmp_80`）；`test_unit_def_xlvi_chan_select_text`、`test_unit_go_select_tail` 同类，既有。
 7. 其余：SLA 前端提取链/闭包/`unwrap_or` 组合子、P1-C/P1-D/P2-*、minims 90 份不在沙箱、上游 main 在 Zig 0.17 不能构建、宿主 aarch64 不能复现 x86-64 读数。
 
