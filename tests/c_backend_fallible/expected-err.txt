@@ -1,0 +1,3 @@
+price err status=7
+price32 value=0
+plain value=0

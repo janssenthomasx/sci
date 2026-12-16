@@ -18,6 +18,8 @@ const fnIndexOf = @import("ident.zig").fnIndexOf;
 const isStdlinkExtern = @import("helpers_util.zig").isStdlinkExtern;
 const kRuntimeHelpers = @import("helpers.zig").kRuntimeHelpers;
 const sigNormName = @import("ident.zig").sigNormName;
+const cIdent = @import("ident.zig").cIdent;
+const emit_c = @import("../emit_c.zig");
 const sigReturnWidth = @import("dead_slots.zig").sigReturnWidth;
 const taskIndexByName = @import("ident.zig").taskIndexByName;
 const writeConstSym = @import("ident.zig").writeConstSym;
@@ -61,6 +63,14 @@ pub fn emitCToString(allocator: std.mem.Allocator, verified: anytype, source_pat
         const key = sigNormName(fs.name);
         if (!sigmap.contains(key)) try sigmap.put(key, fs.return_ty);
     }
+    // Fallible callees, for the `?` status shadows (see emit_c.zig).
+    var fallible_names = std.StringHashMap(void).init(allocator);
+    defer fallible_names.deinit();
+    for (verified.function_sigs) |fs| {
+        if (fs.return_fallible) try fallible_names.put(sigNormName(fs.name), {});
+    }
+    emit_c.c_fallible_names = &fallible_names;
+    defer emit_c.c_fallible_names = null;
     // Uniform arity: every emitted function takes exactly W params.
     var uniform_arity: usize = 1;
     for (tasks) |task| {
@@ -327,7 +337,9 @@ pub fn emitCToString(allocator: std.mem.Allocator, verified: anytype, source_pat
         if (!bodyCallsFunction(rest_text, efsig.name)) continue;
         var tmp: std.Io.Writer.Allocating = .init(allocator);
         defer tmp.deinit();
-        if (!try writeExternBinding(&tmp.writer, efsig.name, uniform_arity, c_opt.gas)) continue;
+        if (!try writeExternBinding(&tmp.writer, efsig.name, uniform_arity, c_opt.gas)) {
+            if (!try writeWeakFallibleExternBridge(&tmp.writer, efsig, uniform_arity)) continue;
+        }
         const rendered_norm = sigNormName(efsig.name);
         if (isStdlinkExtern(rendered_norm)) need_stdlink = true;
         if (bindingNeedsTaskEntry(rendered_norm)) need_task_entry = true;
@@ -539,6 +551,14 @@ pub fn emitCToString(allocator: std.mem.Allocator, verified: anytype, source_pat
             try emitted.put(fsig.name, {});
             continue;
         }
+        // A fallible extern with integer parameters and an integer payload
+        // links weakly to the host symbol under llvmc's wire ABI, so the
+        // error path is reachable on this route as it is on llvmc; with
+        // no definition linked it keeps the trap (hark stage2).
+        if (try writeWeakFallibleExternBridge(writer, fsig, uniform_arity)) {
+            try emitted.put(fsig.name, {});
+            continue;
+        }
         // trap stub (uniform arity)
         try writer.writeAll("static sa_u64 ");
         try cFuncName(writer, fsig.name);
@@ -671,4 +691,84 @@ pub fn emitCToFile(allocator: std.mem.Allocator, verified: anytype, source_path:
     const f = try sio.cwd().createFile(path, .{});
     defer f.close();
     try f.writeAll(text);
+}
+
+fn cIntType(ty: sig.PrimType) ?[]const u8 {
+    return switch (ty) {
+        .i8 => "int8_t",
+        .i16 => "int16_t",
+        .i32 => "int32_t",
+        .i64 => "int64_t",
+        .u8 => "uint8_t",
+        .u16 => "uint16_t",
+        .u32 => "uint32_t",
+        .u64 => "uint64_t",
+        else => null,
+    };
+}
+
+/// Weak host bridge for a fallible extern (hark stage2, C backend `?`
+/// error path). llvmc declares a fallible extern as returning
+/// `{i32 status, payload}`; a payload of at most 32 bits travels packed in
+/// one i64 (status in the low half). Guest pointers are offsets into
+/// sa_mem on this route, so only integer parameters are bridged.
+fn writeWeakFallibleExternBridge(writer: anytype, fsig: sig.FunctionSig, uniform_arity: usize) !bool {
+    if (!fsig.return_fallible or fsig.is_variadic) return false;
+    const ret = cIntType(fsig.return_ty) orelse return false;
+    if (fsig.params.len > uniform_arity) return false;
+    for (fsig.params) |p| if (cIntType(p.ty) == null) return false;
+    const packed32 = switch (fsig.return_ty) {
+        .i8, .i16, .i32, .u8, .u16, .u32 => true,
+        else => false,
+    };
+    const host = sigNormName(fsig.name);
+    try writer.writeAll("#if defined(__GNUC__) && !defined(_WIN32)\n");
+    if (packed32) {
+        try writer.writeAll("extern uint64_t ");
+    } else {
+        try writer.print("typedef struct {{ int32_t status; {s} value; }} sa_fres_", .{ret});
+        try cIdent(writer, host);
+        try writer.writeAll(";\nextern sa_fres_");
+        try cIdent(writer, host);
+        try writer.writeAll(" ");
+    }
+    try writer.print("{s}(", .{host});
+    if (fsig.params.len == 0) try writer.writeAll("void");
+    for (fsig.params, 0..) |p, pi| {
+        if (pi != 0) try writer.writeAll(", ");
+        try writer.writeAll(cIntType(p.ty).?);
+    }
+    try writer.writeAll(") __attribute__((weak));\n#endif\n");
+    try writer.writeAll("static sa_u64 ");
+    try cFuncName(writer, fsig.name);
+    try writer.writeAll("(");
+    if (uniform_arity == 0) try writer.writeAll("void");
+    for (0..uniform_arity) |pi| {
+        if (pi != 0) try writer.writeAll(", ");
+        try writer.print("sa_u64 a{d}", .{pi});
+    }
+    try writer.writeAll(") {");
+    for (0..uniform_arity) |pi| try writer.print(" (void)a{d};", .{pi});
+    try writer.writeAll("\n#if defined(__GNUC__) && !defined(_WIN32)\n");
+    try writer.print("  if ({s} != 0) {{\n", .{host});
+    if (packed32) {
+        try writer.print("    uint64_t w = {s}(", .{host});
+    } else {
+        try writer.writeAll("    sa_fres_");
+        try cIdent(writer, host);
+        try writer.print(" w = {s}(", .{host});
+    }
+    for (fsig.params, 0..) |p, pi| {
+        if (pi != 0) try writer.writeAll(", ");
+        try writer.print("({s})a{d}", .{ cIntType(p.ty).?, pi });
+    }
+    try writer.writeAll(");\n");
+    if (packed32) {
+        try writer.print("    return sa_fres_ret((int32_t)(uint32_t)(w & 0xffffffffu), (sa_u64)({s})(uint32_t)(w >> 32));\n", .{ret});
+    } else {
+        try writer.writeAll("    return sa_fres_ret(w.status, (sa_u64)w.value);\n");
+    }
+    try writer.writeAll("  }\n#endif\n");
+    try writer.print("  sa_trap(\"extern {s}\"); return 0; }}\n", .{fsig.name});
+    return true;
 }

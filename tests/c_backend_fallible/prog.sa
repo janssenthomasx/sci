@@ -1,0 +1,23 @@
+@extern sa_hark_maybe(x: u64) -> u64!
+@extern sa_hark_maybe32(x: i32) -> i32!
+
+@export price(value: u64) -> u64!:
+    parcel = alloc 8
+    store parcel+0, value as u64
+    v = load parcel+0 as u64
+    quoted = call @sa_hark_maybe(v)
+    !parcel
+    q = ?quoted
+    r = add q, 100
+    return r
+
+@export price32(value: i32) -> i32:
+    quoted = call @sa_hark_maybe32(value)
+    q = ?quoted
+    r = add q, 1000
+    return r
+
+@export plain(value: u64) -> u64:
+    res = call @price(value)
+    x = ?res
+    return x

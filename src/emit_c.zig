@@ -13,6 +13,15 @@ pub const CEmitError = error{ Failed, InvalidOperand, UnknownFunction, Unsupport
 pub threadlocal var last_c_inst: []const u8 = "";
 pub threadlocal var last_c_func: []const u8 = "";
 
+/// Fallible-status tracking for the function being emitted (hark stage2,
+/// C backend `?` error path). `c_fallible_names` holds the normalized
+/// names of every fallible callee; `c_fstatus_slots` the destination
+/// slots of fallible direct calls in the current function, each of which
+/// gets an `int32_t s<N>` status shadow. Null outside a body, and for
+/// task-frame bodies (statuses there are not tracked; see emit_fn).
+pub threadlocal var c_fallible_names: ?*const std.StringHashMap(void) = null;
+pub threadlocal var c_fstatus_slots: ?*const std.AutoHashMap(u32, void) = null;
+
 pub const CEmitOptions = @import("emit_c/types.zig").CEmitOptions;
 pub const emitCToString = @import("emit_c/emit_top.zig").emitCToString;
 pub const emitCToFile = @import("emit_c/emit_top.zig").emitCToFile;

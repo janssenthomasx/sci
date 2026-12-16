@@ -1,0 +1,3 @@
+price ok value=142
+price32 value=1006
+plain value=142

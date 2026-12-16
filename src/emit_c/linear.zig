@@ -28,6 +28,24 @@ const tagToPrim = @import("ident.zig").tagToPrim;
 const trackWidths = @import("widths.zig").trackWidths;
 const widthOfOperand = @import("widths.zig").widthOfOperand;
 const writeCStrEscaped = @import("ident.zig").writeCStrEscaped;
+const sigNormName = @import("ident.zig").sigNormName;
+
+/// Status-shadow slot of a fallible value operand, when this function
+/// tracks one for it (see emit_c.c_fstatus_slots).
+fn fstatusSlotOf(fsig: sig.FunctionSig, use_global: bool, op: inst.Operand) ?u32 {
+    const slots = emit_c.c_fstatus_slots orelse return null;
+    const slot: u32 = switch (op) {
+        .reg => |r| regSlot(fsig, use_global, r) catch return null,
+        .symbol => |id| fsig.slotOf(id) orelse return null,
+        else => return null,
+    };
+    return if (slots.get(slot) != null) slot else null;
+}
+
+pub fn calleeIsFallible(callee: []const u8) bool {
+    const names = emit_c.c_fallible_names orelse return false;
+    return names.get(sigNormName(callee)) != null;
+}
 const CEmitError = @import("../emit_c.zig").CEmitError;
 const emit_c = @import("../emit_c.zig");
 
@@ -123,9 +141,30 @@ pub fn emitLinearInstruction(writer: anytype, allocator: std.mem.Allocator, symb
         else => {},
     }
     switch (base.kind) {
-        .return_ => try emitReturnStmt(writer, symbols, fsig, use_global, const_addrs, fn_idx, base.operands[0], "  "),
+        .return_ => {
+            // Returning a fallible value itself forwards its status, as
+            // llvmc returns the {status, payload} aggregate unchanged.
+            if (fsig.return_fallible) {
+                if (fstatusSlotOf(fsig, use_global, base.operands[0])) |s| {
+                    try writer.print("  return sa_fres_ret(s{d}, r{d});\n", .{ s, s });
+                    return;
+                }
+            }
+            try emitReturnStmt(writer, symbols, fsig, use_global, const_addrs, fn_idx, base.operands[0], "  ");
+        },
         .try_, .early_return => {
             const slot = try dstSlot(fsig, use_global, base.operands[0]);
+            // The failure successor: same as llvmc's try_early block.
+            // A fallible function returns the status; any other function
+            // returns its zero value. Emitted before any dead-store
+            // elision of the payload: the branch is control flow.
+            if (fstatusSlotOf(fsig, use_global, base.operands[1])) |s| {
+                if (fsig.return_fallible) {
+                    try writer.print("  if (s{d} != 0) return sa_err_ret(s{d});\n", .{ s, s });
+                } else {
+                    try writer.print("  if (s{d} != 0) return 0;\n", .{s});
+                }
+            }
             if (dead.get(slot) != null) {
                 try writer.print("  /* dead store elided: {s} */\n", .{std.mem.trim(u8, base.raw_text, " \t\r\n")});
                 return;
@@ -258,8 +297,13 @@ pub fn emitLinearInstruction(writer: anytype, allocator: std.mem.Allocator, symb
             };
             defer parsed.deinit(allocator);
             var dest_dead = false;
+            var status_slot: ?u32 = null;
             if (parsed.dest) |_| {
                 const slot = (try callDestSlot(symbols, fsig, use_global, base, parsed)) orelse return CEmitError.InvalidOperand;
+                if (!parsed.is_indirect and emit_c.c_fstatus_slots != null and emit_c.c_fstatus_slots.?.get(slot) != null and calleeIsFallible(parsed.callee)) {
+                    status_slot = slot;
+                    try writer.writeAll("  sa_fcall_begin();\n");
+                }
                 if (dead.get(slot) != null) {
                     dest_dead = true;
                     try writer.writeAll("  (void)(");
@@ -313,6 +357,7 @@ pub fn emitLinearInstruction(writer: anytype, allocator: std.mem.Allocator, symb
                     if (dest_dead) try writer.writeAll("));\n") else try writer.writeAll(");\n");
                 }
             }
+            if (status_slot) |st| try writer.print("  s{d} = sa_fcall_status();\n", .{st});
         },
         .call_indirect => {
             var parsed = call.parseInstructionCall(allocator, base, symbols) catch {

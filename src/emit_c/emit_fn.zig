@@ -404,6 +404,43 @@ pub fn emitOneFunction(writer: anytype, allocator: std.mem.Allocator, verified: 
             try writer.writeAll(";\n");
         }
     }
+    // Fallible status shadows (hark stage2, C backend `?` error path):
+    // one `int32_t s<N>` per live destination of a direct call to a
+    // fallible callee. Task-frame bodies keep registers in the frame
+    // across suspensions; their statuses are not tracked (unchanged).
+    var fstatus_slots = std.AutoHashMap(u32, void).init(allocator);
+    defer fstatus_slots.deinit();
+    defer emit_c.c_fstatus_slots = null;
+    emit_c.c_fstatus_slots = null;
+    if (tf == null and emit_c.c_fallible_names != null) {
+        var fi: usize = task.start_idx + 1;
+        while (fi < task.end_idx) : (fi += 1) {
+            const fb = verified.annotated[fi].base;
+            if (fb.kind != .call) continue;
+            var parsed = call.parseInstructionCall(allocator, fb, verified.symbols) catch continue;
+            defer parsed.deinit(allocator);
+            if (parsed.is_indirect or parsed.dest == null) continue;
+            if (!@import("linear.zig").calleeIsFallible(parsed.callee)) continue;
+            const slot = (@import("operands.zig").callDestSlot(verified.symbols, fsig, use_global, fb, parsed) catch continue) orelse continue;
+            if (dead.get(slot) != null) continue;
+            try fstatus_slots.put(slot, {});
+        }
+        if (fstatus_slots.count() != 0) {
+            var keys = std.array_list.Managed(u32).init(allocator);
+            defer keys.deinit();
+            var kit = fstatus_slots.keyIterator();
+            while (kit.next()) |k| try keys.append(k.*);
+            std.mem.sort(u32, keys.items, {}, std.sort.asc(u32));
+            try writer.writeAll("  int32_t ");
+            for (keys.items, 0..) |k, ki| {
+                if (ki != 0) try writer.writeAll(", ");
+                try writer.print("s{d} = 0", .{k});
+            }
+            try writer.writeAll(";\n");
+            for (keys.items) |k| try writer.print("  (void)s{d};\n", .{k});
+            emit_c.c_fstatus_slots = &fstatus_slots;
+        }
+    }
     if (tf) |_| {
         // Step prologue: load the register file from the frame (the
         // frame was zero-initialized at frame_new and the spawner

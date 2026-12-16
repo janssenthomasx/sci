@@ -199,7 +199,9 @@ pub fn computeDeadSlots(allocator: std.mem.Allocator, verified: anytype, fsig: s
 /// drops traps or observable effects.
 pub fn pureElidable(base: inst.Instruction) bool {
     switch (base.kind) {
-        .assign, .borrow, .raw_cast, .assume_safe, .assume_borrow, .ptr_add, .try_, .early_return => return true,
+        // `?` is not pure: its failure successor returns (hark stage2,
+        // C backend error path), so it is never elided as a dead store.
+        .assign, .borrow, .raw_cast, .assume_safe, .assume_borrow, .ptr_add => return true,
         .op => {
             const opcode = base.op_kind orelse return false;
             return !opCanTrap(opcode);

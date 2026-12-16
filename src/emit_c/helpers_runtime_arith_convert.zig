@@ -1,6 +1,6 @@
 const HelperDef = @import("types.zig").HelperDef;
 
-pub const chunk_runtime_arith_convert: [90]HelperDef = .{
+pub const chunk_runtime_arith_convert: [95]HelperDef = .{
     .{ .name = "sa_install_sigpipe_ignore", .code =
     \\#include <signal.h>
     \\static void sa_install_sigpipe_ignore(void) { static int done = 0; if (done) return; done = 1; signal(SIGPIPE, SIG_IGN); }
@@ -272,12 +272,33 @@ pub const chunk_runtime_arith_convert: [90]HelperDef = .{
     \\  return 0;
     \\}
     , .deps = &.{} },
+    // Fallible status channel (hark stage2: C backend `?` error path).
+    // A fallible value is two words on llvmc ({i32 status, payload});
+    // the C route keeps every register one sa_u64 wide, so the status of
+    // the most recent fallible return travels in this per-thread cell
+    // and the caller copies it into a per-slot `int32_t s<N>` shadow
+    // immediately after the call. `?` then branches on that shadow.
+    .{ .name = "sa_fstatus_cell", .code =
+    \\static __thread int32_t sa_fstatus_cell = 0;
+    , .deps = &.{} },
+    .{ .name = "sa_fcall_begin", .code =
+    \\static void sa_fcall_begin(void) { sa_fstatus_cell = 0; }
+    , .deps = &.{"sa_fstatus_cell"} },
+    .{ .name = "sa_fcall_status", .code =
+    \\static int32_t sa_fcall_status(void) { int32_t s = sa_fstatus_cell; sa_fstatus_cell = 0; return s; }
+    , .deps = &.{"sa_fstatus_cell"} },
+    .{ .name = "sa_err_ret", .code =
+    \\static sa_u64 sa_err_ret(int32_t s) { sa_fstatus_cell = s; return 0; }
+    , .deps = &.{"sa_fstatus_cell"} },
+    .{ .name = "sa_fres_ret", .code =
+    \\static sa_u64 sa_fres_ret(int32_t s, sa_u64 v) { sa_fstatus_cell = s; return s != 0 ? 0 : v; }
+    , .deps = &.{"sa_fstatus_cell"} },
     .{ .name = "sa_ok_none", .code =
-    \\static sa_u64 sa_ok_none(void) { return 0; }
-    , .deps = &.{} },
+    \\static sa_u64 sa_ok_none(void) { sa_fstatus_cell = 0; return 0; }
+    , .deps = &.{"sa_fstatus_cell"} },
     .{ .name = "sa_ok_val", .code =
-    \\static sa_u64 sa_ok_val(sa_u64 v) { (void)v; return v; }
-    , .deps = &.{} },
+    \\static sa_u64 sa_ok_val(sa_u64 v) { sa_fstatus_cell = 0; return v; }
+    , .deps = &.{"sa_fstatus_cell"} },
     .{ .name = "sa_truthy", .code =
     \\static int sa_truthy(sa_u64 v) { return v != 0; }
     , .deps = &.{} },
