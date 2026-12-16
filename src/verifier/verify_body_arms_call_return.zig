@@ -333,6 +333,20 @@ pub fn armCallWithReadArgument(
                                 if (item.kind == .call and !parsed.is_indirect and builtin_spec == null and parsed.args.len == 2)
                                     frame.argument(vb, sig_match, arg_idx, arg_id, destination);
                             };
+                            // R14: the callee may release this by-value
+                            // pointer parameter, so the plain argument is
+                            // moved into the call (param_release.zig).
+                            if (calleeReleasesParam(vb, &parsed, sig_match, arg_idx)) {
+                                const md = @import("collect_metadata.zig");
+                                const l: ?@import("verify_body_ctx.zig").Laundered = if (vb.laundered.get(arg_id)) |x|
+                                    x
+                                else if (vb.state[arg_reg_idx] & maskOf(.untracked) == 0 and
+                                    vb.flags[arg_reg_idx] & (regFlagRawPointer | regFlagEphemeralScalar) == 0)
+                                    .{ .root = arg_id, .zero = true }
+                                else
+                                    null;
+                                if (l) |root| if (md.releaseThroughCall(vb, item, arg.text, root)) |tr| return tr;
+                            }
                         },
                         .raw => if (panicMsgAllowsRawArg(parsed.callee, parsed.args.len, arg_idx)) {
                             if (readCheckAllowRaw(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
@@ -340,6 +354,11 @@ pub fn armCallWithReadArgument(
                             if (readCheck(item, vb.current_function_text, vb.current_is_ffi_wrapper, arg.text, arg_id, vb.state, vb.flags)) |tr| return tr;
                         },
                         .move => {
+                            // R14: `^a` where `a` holds a laundered copy of a
+                            // tracked pointer releases that pointer's block.
+                            if (vb.laundered.get(arg_id)) |root| {
+                                if (@import("collect_metadata.zig").releaseThroughCall(vb, item, arg.text, root)) |tr| return tr;
+                            }
                             const argument = ownedArgument(vb, &item, &parsed, sig_match, arg_id, destination);
                             const evidence = effects.LocalEvidence{
                                 .argument = argument,
@@ -480,6 +499,8 @@ pub fn armCallWithReadArgument(
                     _ = vb.fallible_alias.remove(dest_id);
                     _ = vb.pass_views.remove(dest_id);
                     _ = vb.dead_views.remove(dest_id);
+                    _ = vb.laundered.remove(dest_id);
+                    _ = vb.released_roots.remove(dest_id);
                     if (!parsed.is_indirect and (ret_state & maskOf(.fallible)) != 0) fa: {
                         const si = vb.metadata.sig_index_by_name.get(parsed.callee) orelse break :fa;
                         if (si >= vb.metadata.param_alias_returns.len) break :fa;
@@ -1141,4 +1162,16 @@ test "text dispatch: the two explicit arms discharge separate duties at one chec
             try std.testing.expectEqual(1, counted_values.load(.monotonic));
         }
     }
+}
+
+/// R14: `parsed` calls a body whose by-value pointer parameter `idx` may
+/// be released there (directly or through a laundered copy).
+fn calleeReleasesParam(vb: *const VerifyBodyCtx, parsed: anytype, sig_match: ?*const sig.FunctionSig, idx: usize) bool {
+    if (parsed.is_indirect) return false;
+    const resolved = sig_match orelse return false;
+    if (idx >= resolved.params.len or idx >= 64) return false;
+    if (!@import("param_release.zig").isPlainPointer(resolved.params[idx])) return false;
+    const si = vb.metadata.sig_index_by_name.get(parsed.callee) orelse return false;
+    if (si >= vb.metadata.param_releases.len) return false;
+    return (vb.metadata.param_releases[si] >> @intCast(idx)) & 1 != 0;
 }

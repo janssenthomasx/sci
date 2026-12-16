@@ -706,6 +706,13 @@ pub fn releaseSourceValue(vb: *VerifyBodyCtx, item: inst.Instruction, name: []co
     // R13: the owner of this pass-through view was released first; the
     // view is already dead (consumed), so its own release is a no-op.
     if (vb.state[id] == maskOf(.consumed) and vb.dead_views.remove(id)) return null;
+    // R14: the block was already released through a call (a moved
+    // laundered copy, or a callee that may release its plain argument).
+    // The one `!x` that follows in the same block is a no-op: it records
+    // no state change, so the backend's per-release evidence is false and
+    // it emits no second `free` (`E/wip/r13/m2.sa`, the SLA drop idiom
+    // `a = add h, 0; call @sa_mem_free(^a); !h`).
+    if (vb.state[id] == maskOf(.consumed) and vb.released_roots.remove(id)) return null;
     const route = releaseRoute(vb.state[id], vb.flags[id]);
     switch (route) {
         .end_view => return applySourceDisposition(vb, item, name, id, .end_view),
@@ -732,6 +739,76 @@ pub fn releaseSourceValue(vb: *VerifyBodyCtx, item: inst.Instruction, name: []co
         return null;
     }
     return applySourceDisposition(vb, item, name, id, .consume);
+}
+
+fn launderSource(vb: *const VerifyBodyCtx, id: u32) bool {
+    if (id >= vb.state.len) return false;
+    const st = vb.state[id];
+    if (st & maskOf(.active) == 0) return false;
+    if (st & (maskOf(.untracked) | maskOf(.consumed)) != 0) return false;
+    return vb.flags[id] & (regFlagRawPointer | regFlagEphemeralScalar) == 0;
+}
+
+/// R14: `dst` was just written from `srcs` (a copy, a cast or integer
+/// arithmetic). When one source is a tracked pointer (or already holds
+/// one's address) the untracked `dst` now holds that root's address.
+pub fn noteLaundered(vb: *VerifyBodyCtx, dst: u32, srcs: []const ?u32, keeps_address: bool) !void {
+    _ = vb.laundered.remove(dst);
+    if (dst >= vb.state.len or vb.state[dst] & maskOf(.untracked) == 0) return;
+    var found: ?@import("verify_body_ctx.zig").Laundered = null;
+    var n: usize = 0;
+    for (srcs) |maybe| {
+        const src = maybe orelse continue;
+        if (src == dst) continue;
+        const l: ?@import("verify_body_ctx.zig").Laundered = if (vb.laundered.get(src)) |x|
+            x
+        else if (launderSource(vb, src))
+            .{ .root = src, .zero = true }
+        else
+            null;
+        if (l) |v| {
+            found = v;
+            n += 1;
+        }
+    }
+    const f = found orelse return;
+    if (f.root == dst) return;
+    try vb.laundered.put(dst, .{ .root = f.root, .zero = f.zero and keeps_address and n == 1 });
+}
+
+/// R14: the block behind `root` is released by this call: through a
+/// moved laundered copy of its address (`a = add p, 0; call @free(^a)`),
+/// or by a callee that may release its plain argument. The root must be
+/// a live heap owner of this function; it becomes consumed. One `!root`
+/// or `^root` in the same block is then a no-op (no native free); a read
+/// or any further release is rejected.
+pub fn releaseThroughCall(vb: *VerifyBodyCtx, item: inst.Instruction, name: []const u8, l: @import("verify_body_ctx.zig").Laundered) ?VerifyBodyResult {
+    const text = vb.current_function_text;
+    const wrapper = vb.current_is_ffi_wrapper;
+    const root = l.root;
+    if (root >= vb.state.len) return null;
+    if (!l.zero) {
+        return trapReport(.interior_ptr_escape, item, text, wrapper, name, maskOf(.active), vb.state[root], "an address computed from an owner by arithmetic is not the start of its allocation and cannot be released", null);
+    }
+    if (vb.state[root] & maskOf(.consumed) != 0) {
+        return trapReport(.use_after_move, item, text, wrapper, name, maskOf(.active), vb.state[root], "the allocation behind this address was already released or moved", null);
+    }
+    if (!launderSource(vb, root) or vb.state[root] & (maskOf(.borrow_view) | maskOf(.ffi_borrow) | maskOf(.interior_ptr)) != 0 or
+        hasInteriorTree(vb.state, vb.interior_first_child, root))
+    {
+        return trapReport(.borrow_conflict, item, text, wrapper, name, maskOf(.active), vb.state[root], "this function does not own the allocation behind this address; it cannot be released here", null);
+    }
+    if (isStackAllocated(vb.flags, vb.origins, vb.state, root)) {
+        return trapReport(.stack_escape, item, text, wrapper, name, maskOf(.active), vb.state[root], "stack allocation cannot be released", null);
+    }
+    if (hasActiveBorrowRefs(vb.locks, root)) {
+        return applySourceDisposition(vb, item, name, root, .borrowed_owner);
+    }
+    if (applySourceDisposition(vb, item, name, root, .consume)) |tr| return tr;
+    vb.released_roots.put(root, {}) catch {
+        return trapReport(.arena_oom, item, text, wrapper, name, null, null, "unable to record a released owner", null);
+    };
+    return null;
 }
 
 /// R13: `r = call @f(x)` (f may return x) makes `r` a view that read-locks

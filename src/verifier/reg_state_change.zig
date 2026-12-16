@@ -256,6 +256,9 @@ pub const CollectResult = struct {
     // (return_alias.zig). Empty when not computed: no call result is
     // then demoted, exactly as before.
     param_alias_returns: []const u64 = &.{},
+    // R14: per signature, the by-value pointer parameters a body may
+    // release (param_release.zig). A plain argument there is moved.
+    param_releases: []const u64 = &.{},
     // Attached only to an explicitly sampled test batch after preflight.
     observed_call: if (builtin.is_test) ?*@import("text_effects.zig").TestValueEdge else void = if (builtin.is_test) null else {},
 };

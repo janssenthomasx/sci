@@ -120,6 +120,8 @@ pub fn verifyBody(
         .fallible_alias = std.AutoHashMap(u32, FallibleAlias).init(allocator),
         .pass_views = std.AutoHashMap(u32, u32).init(allocator),
         .dead_views = std.AutoHashMap(u32, void).init(allocator),
+        .laundered = std.AutoHashMap(u32, @import("verify_body_ctx.zig").Laundered).init(allocator),
+        .released_roots = std.AutoHashMap(u32, void).init(allocator),
         .labels = std.AutoHashMap(u32, LabelSnapshot).init(allocator),
         .defined_labels = std.AutoHashMap(u32, void).init(allocator),
         .backedge_labels = std.AutoHashMap(u32, void).init(allocator),
@@ -163,6 +165,8 @@ pub fn verifyBody(
     defer vb.fallible_alias.deinit();
     defer vb.pass_views.deinit();
     defer vb.dead_views.deinit();
+    defer vb.laundered.deinit();
+    defer vb.released_roots.deinit();
     defer {
         var it = vb.labels.iterator();
         while (it.next()) |entry| entry.value_ptr.deinit(allocator);
@@ -835,6 +839,8 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
         vb.fallible_alias.clearRetainingCapacity();
         vb.pass_views.clearRetainingCapacity();
         vb.dead_views.clearRetainingCapacity();
+        vb.laundered.clearRetainingCapacity();
+        vb.released_roots.clearRetainingCapacity();
         vb.defined_labels.clearRetainingCapacity();
         // Do NOT clear backedge_labels here: 53b pre-scans it for the whole
         // module above. Label ids are module-wide interned, so entries for
@@ -878,6 +884,9 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
     if (label) {
         vb.last_seen_label = item.operands[1].label;
         vb.local_owners.restartProjection();
+        // R14: the no-op `!x` / `^x` after a release through a call is
+        // only recognised in the block of that call.
+        vb.released_roots.clearRetainingCapacity();
         if (vb.defined_labels.contains(item.operands[1].label)) {
             return trapReport(.duplicate_label, item, vb.current_function_text, vb.current_is_ffi_wrapper, null, null, null, "label is already defined", "rename the label or merge the blocks");
         }
@@ -1018,6 +1027,15 @@ fn verifyBodyStep(vb: *VerifyBodyCtx, joins: *forward.Blocks, raw_item: inst.Ins
 
     // Same container slot handed to two owning parameters (P0-A/B).
     if (@import("slot_double_move.zig").check(vb, item, inst_idx)) |r| return r;
+
+    // R14: a register rebound by anything but a copy or arithmetic no
+    // longer holds a laundered address.
+    switch (item.kind) {
+        .alloc, .stack_alloc, .load, .take, .borrow, .raw_cast, .assume_safe, .assume_borrow, .atomic_load, .ptr_add, .va_arg => {
+            if (item.operands[0] == .reg) _ = vb.laundered.remove(item.operands[0].reg);
+        },
+        else => {},
+    }
 
     switch (item.kind) {
         .alloc => {

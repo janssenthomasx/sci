@@ -34,6 +34,10 @@ pub fn armAssign(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
     const dst_id = item.operands[0].reg;
     _ = vb.pass_views.remove(dst_id);
     _ = vb.dead_views.remove(dst_id);
+    // R14: a copy of a laundered address holds the same root's address.
+    const laundered_src = if (item.operands[1] == .reg) vb.laundered.get(item.operands[1].reg) else null;
+    _ = vb.laundered.remove(dst_id);
+    defer if (laundered_src) |l| if (l.root != dst_id) vb.laundered.put(dst_id, l) catch {};
     const derived = if (item.operands[1] == .reg) vb.derivedAddress(item.operands[1].reg) else 0;
     const source_is_ephemeral = switch (item.operands[1]) {
         .imm_i64, .imm_u64, .imm_int, .imm_float => true,

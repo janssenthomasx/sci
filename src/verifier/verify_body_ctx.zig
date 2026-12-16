@@ -14,6 +14,10 @@ const VerifierBufferPool = @import("clear_borrow_ctx.zig").VerifierBufferPool;
 
 pub const FallibleAlias = struct { origin: ?u32, frame: bool };
 
+/// R14: `root` is the tracked register whose address an untracked one holds;
+/// `zero` when the address is unchanged (copy, cast, `add root, 0`).
+pub const Laundered = struct { root: u32, zero: bool };
+
 pub const VerifyBodyCtx = struct {
     // Only the currently verified region, never a whole-body approval.
     local_owners: @import("ownership_ledger.zig").Ledger,
@@ -47,6 +51,15 @@ pub const VerifyBodyCtx = struct {
     /// R13: views invalidated by their owner's release. A later read is
     /// a use after move; `!view` on one is a no-op.
     dead_views: std.AutoHashMap(u32, void),
+    /// R14: untracked registers holding a plain copy / arithmetic result
+    /// of a tracked pointer (`a = add p, 0`). Moving one into a call
+    /// releases the root's block, so it consumes the root.
+    laundered: std.AutoHashMap(u32, Laundered),
+    /// R14: roots released through a laundered copy or by a callee that
+    /// may release its plain argument. One later `^root` or `!root` in the
+    /// same block is a no-op (no state change, so the backend emits no
+    /// second free); every read, and any other release, is rejected.
+    released_roots: std.AutoHashMap(u32, void),
     labels: std.AutoHashMap(u32, LabelSnapshot),
     defined_labels: std.AutoHashMap(u32, void),
     /// MEM-EXT: labels that are the target of a backwards branch. Their

@@ -305,7 +305,46 @@ pub fn armOp(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.
     }
     if (assignValue(item, vb.current_function_text, vb.current_is_ffi_wrapper, classified.parts[0], item.operands[0].reg, vb.state, vb.flags, maskOf(.untracked), &vb.interior)) |tr| return tr;
     vb.flags[@intCast(item.operands[0].reg)] = 0;
+    try noteOpLaundered(vb, item);
     return null;
+}
+
+fn opOperandSlot(vb: *const VerifyBodyCtx, operand: inst.Operand) ?u32 {
+    return switch (operand) {
+        .reg => |id| id,
+        .text => |text| if (isIdentLike(text)) blk: {
+            const scope = if (vb.current_scope) |sc| sc else break :blk null;
+            break :blk resolveScopedRegId(&scope, &vb.metadata.symbols, text);
+        } else null,
+        else => null,
+    };
+}
+
+fn isZeroOperand(operand: inst.Operand) bool {
+    return switch (operand) {
+        .imm_i64, .imm_int => |v| v == 0,
+        .imm_u64 => |v| v == 0,
+        .text => |t| std.mem.eql(u8, std.mem.trim(u8, t, " \t"), "0"),
+        else => false,
+    };
+}
+
+/// R14: integer arithmetic on a tracked pointer leaves its address in an
+/// untracked register (see collect_metadata.releaseThroughCall).
+fn noteOpLaundered(vb: *VerifyBodyCtx, item: inst.Instruction) !void {
+    const dst = item.operands[0].reg;
+    const k = item.op_kind orelse {
+        _ = vb.laundered.remove(dst);
+        return;
+    };
+    const keeps = switch (k) {
+        .bitcast => true,
+        .add, .@"or", .xor => isZeroOperand(item.operands[2]) or isZeroOperand(item.operands[1]),
+        .sub => isZeroOperand(item.operands[2]),
+        else => false,
+    };
+    const srcs = [_]?u32{ opOperandSlot(vb, item.operands[1]), opOperandSlot(vb, item.operands[2]) };
+    try @import("collect_metadata.zig").noteLaundered(vb, dst, &srcs, keeps);
 }
 
 pub fn armPtrAdd(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
@@ -375,6 +414,10 @@ pub fn armBorrow(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
 }
 
 pub fn armMove(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classifier.ClassifiedLine) !?VerifyBodyResult {
+    // R14: the block was released through a call; a standalone `^x`
+    // giving up the binding (no native effect) is accepted once.
+    const mid = item.operands[0].reg;
+    if (mid < vb.state.len and vb.state[mid] == maskOf(.consumed) and vb.released_roots.remove(mid)) return null;
     if (consumeSourceValue(vb, item, classified.parts[0], item.operands[0].reg, .explicit)) |tr| return tr;
     return null;
 }

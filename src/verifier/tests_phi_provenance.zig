@@ -762,3 +762,269 @@ test "phi provenance: text body: a load through a view of the own stack slot is 
         \\    return z
     , false);
 }
+
+// R14: a by-value pointer parameter (`addr: ptr`) stays with the caller,
+// which may `!` it after the call. A callee that launders the address
+// (`a = add addr, 0`) and moves it into a releasing call frees the block
+// the caller still owns; the caller's `!t` then freed it a second time
+// (`E/wip/r13/m2.sa`, accepted since r7b, `free(): double free` at run
+// time). Same shape inside one function: `u = add t, 0; free(^u); !t`.
+// Now the release through the call consumes the root: the one `!t` that
+// follows in the same block records no state change (the backend's
+// per-release evidence is false, no second free); a second release, a
+// read, or a release in another block is rejected.
+const r14_drop =
+    \\@drop_block(^p: ptr) -> u8:
+    \\L_ENTRY:
+    \\    !p
+    \\    r = 0
+    \\    return r
+    \\
+    \\
+;
+
+const r14_release_callee = r14_drop ++
+    \\@sla__is4(addr: ptr) -> u8:
+    \\L_ENTRY:
+    \\    v = load addr+0 as u64
+    \\    k = 4
+    \\    r = eq v, k
+    \\    !v
+    \\    tmp = add addr, 0
+    \\    fr = call @drop_block(^tmp)
+    \\    !fr
+    \\    !addr
+    \\    return r
+    \\
+    \\@wrap(p: ptr) -> u8:
+    \\L_ENTRY:
+    \\    r = call @sla__is4(p)
+    \\    !p
+    \\    return r
+    \\
+    \\
+;
+
+/// The predicate the llvmc backend applies to a release's verifier delta
+/// (emit_llvm_llvmc/assign_operand.zig releaseFreesOwner): it frees only
+/// when the release changed a live, non-view, non-interior owner.
+fn r14ReleaseFrees(source: []const u8, func: []const u8, release_text: []const u8) !bool {
+    const a = std.testing.allocator;
+    var flat = try @import("../flattener.zig").flatten(a, source);
+    defer flat.deinit(a);
+    const verified = try @import("free_annotated_slice.zig").verifyInput(a, flat.instructions, flat.const_decls, .{}, true);
+    var ok = switch (verified) {
+        .ok => |v| v,
+        .trap => |report| {
+            std.debug.print("unexpected trap {s}: {s}\n", .{ @tagName(report.trap), report.message });
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer ok.deinit(a);
+    const fsig = for (ok.function_sigs) |f| {
+        if (std.mem.eql(u8, f.name, func)) break f;
+    } else return error.TestUnexpectedResult;
+    var idx: usize = fsig.entry_inst_idx + 1;
+    while (idx < ok.annotated.len and ok.annotated[idx].base.kind != .func_decl and ok.annotated[idx].base.kind != .test_decl) : (idx += 1) {
+        const row = ok.annotated[idx];
+        if (row.base.kind != .release) continue;
+        if (!std.mem.eql(u8, std.mem.trim(u8, row.base.raw_text, " \t"), release_text)) continue;
+        const reg = row.base.operands[0].reg;
+        for (row.delta.changes) |change| {
+            if (change.reg != reg) continue;
+            const live = change.before & (0x01 | 0x02 | 0x04) != 0;
+            return live and (change.before & (0x10 | 0x20 | 0x40 | 0x0200)) == 0;
+        }
+        return false;
+    }
+    return error.TestUnexpectedResult;
+}
+
+const r14_caller_release = r14_release_callee ++
+    \\@main() -> i32:
+    \\L_ENTRY:
+    \\    t = alloc 24
+    \\    r = call @sla__is4(t)
+    \\    !t
+    \\    !r
+    \\    z = 0
+    \\    return z
+;
+
+test "phi provenance: text body: a plain argument a callee may release is moved into the call" {
+    // Caller gives the binding up: accepted (the SLA by-value hand-off).
+    try expectText(r14_release_callee ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    r = call @sla__is4(t)
+        \\    ^t
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , true);
+    // Caller releases it too (m2): accepted, but that `!t` is no free.
+    try std.testing.expect(!try r14ReleaseFrees(r14_caller_release, "main", "!t"));
+    // A second release is a double release.
+    try expectText(r14_release_callee ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    r = call @sla__is4(t)
+        \\    !t
+        \\    !t
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , false);
+    // Through a wrapper that passes its own parameter on.
+    try std.testing.expect(!try r14ReleaseFrees(r14_release_callee ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    r = call @wrap(t)
+        \\    !t
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , "main", "!t"));
+    // Reading the argument after the call reads freed memory.
+    try expectText(r14_release_callee ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    r = call @sla__is4(t)
+        \\    x = load t+0 as u64
+        \\    !x
+        \\    ^t
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , false);
+    // A direct `^addr` of the by-value parameter is the same release.
+    try std.testing.expect(!try r14ReleaseFrees(r14_drop ++
+        \\@rel(addr: ptr) -> u8:
+        \\L_ENTRY:
+        \\    fr = call @drop_block(^addr)
+        \\    !fr
+        \\    r = 1
+        \\    return r
+        \\
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    r = call @rel(t)
+        \\    !t
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , "main", "!t"));
+    // A callee that never releases its parameter leaves the owner alone.
+    try std.testing.expect(try r14ReleaseFrees(
+        \\@peek(addr: ptr) -> u64:
+        \\L_ENTRY:
+        \\    v = load addr+0 as u64
+        \\    !addr
+        \\    return v
+        \\
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    r = call @peek(t)
+        \\    !r
+        \\    !t
+        \\    z = 0
+        \\    return z
+    , "main", "!t"));
+}
+
+test "phi provenance: text body: a laundered address releases its root once" {
+    const src = r14_drop ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    u = add t, 0
+        \\    fr = call @drop_block(^u)
+        \\    !fr
+        \\    !t
+        \\    z = 0
+        \\    return z
+    ;
+    // `free(^u)` freed t's block: the following `!t` is no second free.
+    try std.testing.expect(!try r14ReleaseFrees(src, "main", "!t"));
+    // Giving the binding up instead is accepted.
+    try expectText(r14_drop ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    u = add t, 0
+        \\    fr = call @drop_block(^u)
+        \\    !fr
+        \\    ^t
+        \\    z = 0
+        \\    return z
+    , true);
+    // A copy of the laundered address releases the same root; reading
+    // the root afterwards is a use after free.
+    try expectText(r14_drop ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    u = add t, 0
+        \\    w = u
+        \\    fr = call @drop_block(^w)
+        \\    !fr
+        \\    x = load t+0 as u64
+        \\    !x
+        \\    ^t
+        \\    z = 0
+        \\    return z
+    , false);
+    // Releasing it a second time through another copy.
+    try expectText(r14_drop ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    u = add t, 0
+        \\    w = add t, 0
+        \\    fr = call @drop_block(^u)
+        \\    !fr
+        \\    fq = call @drop_block(^w)
+        \\    !fq
+        \\    ^t
+        \\    z = 0
+        \\    return z
+    , false);
+    // A non-zero offset is not the start of the block.
+    try expectText(r14_drop ++
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    u = add t, 8
+        \\    fr = call @drop_block(^u)
+        \\    !fr
+        \\    ^t
+        \\    z = 0
+        \\    return z
+    , false);
+    // A borrowed pointer cannot be released through a laundered copy.
+    try expectText(r14_drop ++
+        \\@f(&b: ptr) -> u8:
+        \\L_ENTRY:
+        \\    u = add b, 0
+        \\    fr = call @drop_block(^u)
+        \\    !fr
+        \\    !b
+        \\    r = 1
+        \\    return r
+        \\
+        \\@main() -> i32:
+        \\L_ENTRY:
+        \\    t = alloc 24
+        \\    r = call @f(&t)
+        \\    !t
+        \\    !r
+        \\    z = 0
+        \\    return z
+    , false);
+}
