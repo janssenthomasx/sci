@@ -627,7 +627,13 @@ pub fn consumeSourceValue(
         isStackAllocated(flags, vb.origins, state, id)
     else
         isFrameBound(flags, vb.origins, state, id);
-    if (frame_bound) {
+    // R10: a local copy of a view moves the view (armAssign re-borrows
+    // its origin on the destination, which keeps the frame provenance),
+    // so it does not move a stack allocation out of its function.
+    const view_move = use == .assignment and
+        state[id] & (maskOf(.borrow_view) | maskOf(.untracked)) == maskOf(.borrow_view) and
+        flags[id] & (regFlagRawPointer | regFlagEphemeralScalar) == 0;
+    if (frame_bound and !view_move) {
         const reason: []const u8 = if (use == .argument) "stack allocation cannot be passed by move" else "stack allocation cannot be moved out of its function";
         return trapReport(.stack_escape, item, text, wrapper, name, maskOf(.active), state[id], reason, null);
     }

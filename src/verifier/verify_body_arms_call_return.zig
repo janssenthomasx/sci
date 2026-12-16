@@ -480,16 +480,27 @@ pub fn armCallWithReadArgument(
                         break :blk vb.metadata.param_alias_returns[si];
                     } else 0;
                     var alias_frame = false;
+                    var alias_origin: ?u32 = null;
+                    var alias_count: usize = 0;
                     const final_state = if (alias_bits != 0 and (ret_state & maskOf(.borrow_view)) == 0) blk: {
                         for (parsed.args, 0..) |arg, ai| {
                             if (ai >= 64 or (alias_bits >> @intCast(ai)) & 1 == 0) continue;
+                            alias_count += 1;
                             if (!isIdentLike(arg.text)) continue;
                             const aid = resolveScopedRegId(&scope, &vb.metadata.symbols, arg.text) orelse continue;
+                            alias_origin = aid;
                             if (@import("collect_metadata.zig").isFrameBound(vb.flags, vb.origins, vb.state, aid)) alias_frame = true;
                         }
                         break :blk maskOf(.active) | maskOf(.borrow_view);
                     } else ret_state;
                     vb.state[idx] = final_state;
+                    // R10: the view borrows the one argument it may alias,
+                    // so that argument cannot be released while the view
+                    // lives (`h = alloc; a = call @mk(h); !h; load a` was a
+                    // read after free). A view argument lends its own root.
+                    if (alias_count == 1) if (passThroughOrigin(vb, alias_origin, dest_id)) |o| {
+                        @import("collect_metadata.zig").setBorrowState(vb.state, vb.flags, vb.origins, vb.locks, dest_id, o, false, false);
+                    };
                     // VERIFIER-BFULL (G2): a call returning a scalar
                     // type (per the callee's SA signature, no nominal
                     // wrapper) yields a freely droppable value. Borrow
@@ -527,6 +538,25 @@ pub fn armCallWithReadArgument(
         vb.fatal_terminated = true;
     }
     return null;
+}
+
+/// R10: the register a pass-through view borrows: the aliased argument,
+/// or the root a view argument already borrows. Scalars, raw pointers
+/// and untracked values carry no lifetime to lock.
+fn passThroughOrigin(vb: *VerifyBodyCtx, start: ?u32, dest_id: u32) ?u32 {
+    var o = start orelse return null;
+    var hops: usize = 0;
+    while (hops < 64) : (hops += 1) {
+        if (o >= vb.state.len) return null;
+        if ((vb.state[o] & maskOf(.borrow_view)) == 0) break;
+        o = vb.origins[o] orelse return null;
+    }
+    if (o == dest_id or o >= vb.locks.len) return null;
+    const st = vb.state[o];
+    if ((st & (maskOf(.untracked) | maskOf(.consumed) | maskOf(.borrow_view))) != 0) return null;
+    if ((st & (maskOf(.active) | maskOf(.locked_read) | maskOf(.locked_mut))) == 0) return null;
+    if ((vb.flags[o] & (regFlagRawPointer | regFlagEphemeralScalar)) != 0) return null;
+    return o;
 }
 
 var counted_early: if (is_test) std.atomic.Value(usize) else void = if (is_test) .init(0) else {};

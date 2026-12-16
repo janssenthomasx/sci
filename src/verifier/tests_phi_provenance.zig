@@ -310,3 +310,83 @@ test "phi provenance: an owner never joins an untracked pointer" {
         \\    return 0
     );
 }
+
+// R10: a pass-through view borrows the argument it may alias, so the
+// argument cannot be released while the view is still live (dang.sa:
+// `!h` then a read through `a` was accepted, a read after free). The
+// lock must not turn a local copy of a stack view into a StackEscape.
+test "phi provenance: a pass-through view keeps its argument borrowed" {
+    try expectTrap(
+        \\@mk(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@dang() -> u64:
+        \\L_ENTRY:
+        \\    h = alloc 24
+        \\    a = call @mk(h)
+        \\    !h
+        \\    v = load a+0 as u64
+        \\    !a
+        \\    return v
+    , .borrow_conflict);
+    // Through a copy of the view the argument stays borrowed too.
+    try expectTrap(
+        \\@mk(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@dang_copy() -> u64:
+        \\L_ENTRY:
+        \\    h = alloc 24
+        \\    a = call @mk(h)
+        \\    b = a
+        \\    !h
+        \\    v = load b+0 as u64
+        \\    !b
+        \\    return v
+    , .borrow_conflict);
+    try expectOk(
+        \\@mk(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@ordered() -> u64:
+        \\L_ENTRY:
+        \\    h = alloc 24
+        \\    a = call @mk(h)
+        \\    v = load a+0 as u64
+        \\    !a
+        \\    !h
+        \\    return v
+    );
+}
+
+test "phi provenance: a local copy of a stack view is a view move, not an escape" {
+    try expectOk(
+        \\@mk(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@cp() -> u64:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    a = call @mk(s)
+        \\    b = a
+        \\    !b
+        \\    return 0
+    );
+    // Returning the copy is still an escape of the stack slot.
+    try expectTrap(
+        \\@mk(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@leak() -> ptr:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    a = call @mk(s)
+        \\    b = a
+        \\    return b
+    , .stack_escape);
+}
