@@ -58,7 +58,29 @@ pub fn armAssign(vb: *VerifyBodyCtx, item: inst.Instruction, classified: classif
     }
     vb.flags[dst_id] |= derived;
     if (item.operands[1] == .reg and item.operands[1].reg != dst_id) {
-        if (consumeSourceValue(vb, item, classified.parts[1], item.operands[1].reg, .assignment)) |tr| return tr;
+        // R9: copying a view moves the view; it never mints an owner.
+        // Before, `b = a` ended view `a` and left `b` plain Active, so a
+        // later `!b` was a free (native: of a stack slot or of memory
+        // another register still owns) and `b` joined an owner on
+        // another path without a PhiStateConflict.
+        const src = item.operands[1].reg;
+        const src_state = vb.state[@intCast(src)];
+        const src_origin = vb.origins[@intCast(src)];
+        const origin_state: u16 = if (src_origin) |o| (if (o < vb.state.len) vb.state[@intCast(o)] else 0) else 0;
+        if (consumeSourceValue(vb, item, classified.parts[1], src, .assignment)) |tr| return tr;
+        if ((src_state & maskOf(.borrow_view)) != 0 and !source_is_ephemeral) {
+            const kept_flags = vb.flags[dst_id];
+            if (src_origin) |o| if (o < vb.locks.len and o != dst_id) {
+                const is_ffi = (src_state & maskOf(.ffi_borrow)) != 0;
+                const is_mut = (src_state & maskOf(.locked_mut)) != 0 or (origin_state & maskOf(.locked_mut)) != 0;
+                @import("collect_metadata.zig").setBorrowState(vb.state, vb.flags, vb.origins, vb.locks, dst_id, o, is_mut, is_ffi);
+                vb.state[dst_id] |= src_state & ~maskOf(.consumed);
+                vb.flags[dst_id] |= kept_flags;
+                return null;
+            };
+            vb.state[dst_id] = src_state & ~maskOf(.consumed);
+            vb.origins[dst_id] = null;
+        }
     }
     return null;
 }

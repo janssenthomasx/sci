@@ -191,3 +191,48 @@ test "phi provenance: summaries follow copies and nested pass-through calls" {
         \\    return 0
     );
 }
+
+// R9: `b = a` used to end view `a` and leave `b` a plain owner, which
+// laundered the view again (the shape SLA emitted for the reassigned
+// sret binding: `broadcast = tmp; ... !broadcast; broadcast = alloc`).
+test "phi provenance: copying a view moves the view, it never mints an owner" {
+    try expectTrap(
+        \\@mk(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@phi_copy(take: u8) -> u64:
+        \\L_ENTRY:
+        \\    s = stack_alloc 24
+        \\    a = call @mk(s)
+        \\    b = a
+        \\    br take -> L_ONE, L_TWO
+        \\
+        \\L_ONE:
+        \\    !b
+        \\    b = alloc 24
+        \\    jmp L_JOIN
+        \\
+        \\L_TWO:
+        \\    jmp L_JOIN
+        \\
+        \\L_JOIN:
+        \\    !b
+        \\    !take
+        \\    return 0
+    , .phi_state_conflict);
+    try expectOk(
+        \\@mk(out: ptr) -> ptr:
+        \\L_ENTRY:
+        \\    return out
+        \\
+        \\@copy_once() -> u64:
+        \\L_ENTRY:
+        \\    h = alloc 24
+        \\    a = call @mk(h)
+        \\    b = a
+        \\    !b
+        \\    !h
+        \\    return 0
+    );
+}
