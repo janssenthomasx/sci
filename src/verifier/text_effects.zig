@@ -1505,6 +1505,10 @@ pub const ExitPlan = struct {
         return ops[1].label;
     }
     scope: Scope,
+    // A header-only extern declaration. It has no body, no events, no
+    // receipt and no local terminal; it is never a receiver or a link
+    // target, so a call to it still needs its own caller-side plan.
+    bodiless: bool = false,
     local_declaration: ?*LocalDeclaration = null,
     // Only a routing expectation. A fresh typed delta, an exact producer
     // event and its immediately adjacent return must all confirm it.
@@ -4058,6 +4062,13 @@ pub const ExitPlan = struct {
 
     pub fn choose(metadata: *const regs.CollectResult, decl: *const sig.FunctionSig, input: []const isa.Instruction, default_immutable: bool) !Choice {
         const outside = Choice.outside;
+        if (decl.kind == .external) {
+            // Only the signature exists. Select a claim-free plan; it
+            // proves nothing about any caller of this declaration.
+            if (input.len != 1 or input[0].kind != .extern_decl or decl.is_variadic or decl.is_ffi_wrapper or
+                decl.ignored or decl.should_panic or decl.return_fallible) return outside(.declaration, 0);
+            return .{ .selected = .{ .scope = .{ .issuer = metadata, .input = input, .decl = decl }, .bodiless = true } };
+        }
         if (input.len < 2 or (decl.kind != .normal and decl.kind != .exported) or decl.is_variadic or
             decl.is_ffi_wrapper or decl.ignored or decl.should_panic) return outside(.declaration, 0);
         const scope = Scope{ .issuer = metadata, .input = input, .decl = decl };
@@ -4161,6 +4172,7 @@ pub const ExitPlan = struct {
     /// blocks. A shared exit is reachable only after BOTH exact jumps,
     /// followed by a real restoration of their common incoming ledger.
     fn obligation(self: *const ExitPlan, cursor: usize) ?Event {
+        if (self.bodiless) return null;
         if (self.calculation != null) {
             const body = self.scope.input;
             return switch (cursor) {

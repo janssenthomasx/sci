@@ -1938,9 +1938,12 @@ pub const Selection = union(enum) {
         const origin = Origin{ .issuer = metadata, .input = input, .constants = constants };
         if (input.len == 0) return origin.outside(.empty);
         if (constants.len != 0 and !InertConstants.classify(constants, metadata.sigs.items)) return origin.outside(.constants);
-        if (effects.rule(input[0].kind) != .function) return origin.outside(.{ .declaration = 0 });
+        // A header-only extern may lead; a module of nothing else is never strict.
+        const leading_extern = input[0].kind == .extern_decl and input.len > 1;
+        if (effects.rule(input[0].kind) != .function and !leading_extern) return origin.outside(.{ .declaration = 0 });
         const decls = metadata.sigs.items;
         const starts = metadata.function_starts.items;
+        if (leading_extern and (starts.len != decls.len or starts.len == 0 or starts[0] != 0)) return origin.outside(.{ .declaration = 0 });
         if (starts.len != decls.len or starts.len == 0 or starts[0] != 0) return error.WrongTextDeclaration;
         const allocator = metadata.sigs.allocator;
         var plans: []effects.ExitPlan = &.{};
@@ -1952,13 +1955,19 @@ pub const Selection = union(enum) {
         var changes: usize = 0;
         var value_count: usize = 0;
         var joins: usize = 0;
+        var bodies: usize = 0;
         defer if (!moved) allocator.free(plans);
         for (decls, starts, 0..) |*decl, start, i| {
             const end = if (i + 1 < starts.len) starts[i + 1] else input.len;
             if (start >= end or end > input.len) return error.WrongTextDeclaration;
-            if (effects.rule(input[start].kind) != .function) return origin.outside(.{ .declaration = start });
+            if (effects.rule(input[start].kind) != .function and input[start].kind != .extern_decl)
+                return origin.outside(.{ .declaration = start });
             const kind = @import("sax_trap_report.zig").parseDeclKind(input[start].kind) orelse
                 return error.WrongTextDeclaration;
+            // A repeated extern header (the same .sai imported twice) shares
+            // one name: refuse it as a declaration, as before item 2a.
+            if (input[start].kind == .extern_decl and (decl.id != i or decl.kind != kind or
+                metadata.sig_index_by_name.get(decl.name) != i)) return origin.outside(.{ .declaration = start });
             if (decl.id != i or decl.kind != kind or metadata.sig_index_by_name.get(decl.name) != i)
                 return error.WrongTextDeclaration;
             // A body that names a constant never reaches a plan: no plan
@@ -1968,7 +1977,11 @@ pub const Selection = union(enum) {
             };
             const goal = switch (try effects.ExitPlan.choose(metadata, decl, input[start..end], default_immutable)) {
                 .selected => |plan| plan,
-                .missing => |requirement| return origin.outside(.{ .exit_plan = .{
+                // An extern header outside the bodiless plan is a refused
+                // declaration, anchored on the header itself.
+                .missing => |requirement| if (input[start].kind == .extern_decl)
+                    return origin.outside(.{ .declaration = start })
+                else return origin.outside(.{ .exit_plan = .{
                     .site = .{ .ordinal = i, .start = start },
                     .end = end,
                     .requirement = requirement,
@@ -1980,6 +1993,11 @@ pub const Selection = union(enum) {
                 loop_count += 1;
                 pairs += shape.temporary_pairs;
             }
+            if (goal.bodiless) {
+                if (goal.receiptCount() != 0 or goal.direct != null) return error.WrongTextDeclaration;
+                continue;
+            }
+            bodies += 1;
             receipts += goal.receiptCount();
             if (goal.receiptCount() == 0) locals += 1;
             if (goal.direct) |direct| {
@@ -1988,6 +2006,8 @@ pub const Selection = union(enum) {
             }
             if (goal.joinedExit()) joins += 1;
         }
+        // Declarations alone are not a module whose bodies were proved.
+        if (bodies == 0) return origin.outside(.{ .declaration = 0 });
         if (receipts != 0) if (effects.ExitPlan.linkCallsOrGap(plans)) |i| {
             return origin.outside(.{ .call_link = .{ .ordinal = i, .start = starts[i] } });
         };
@@ -1999,7 +2019,7 @@ pub const Selection = union(enum) {
         @memset(local_declarations, .{});
         var next_local: usize = 0;
         for (plans) |*plan| {
-            if (plan.receiptCount() != 0) continue;
+            if (plan.receiptCount() != 0 or plan.bodiless) continue;
             plan.local_declaration = &local_declarations[next_local];
             next_local += 1;
         }
@@ -2170,6 +2190,16 @@ pub const Selection = union(enum) {
                     // Never follow the old header pointer after toOwnedSlice.
                     // The live signature must match the worker's final one.
                     const goal = &plan.plans[i];
+                    if (goal.bodiless) {
+                        // Exactly the typed header, with no change and no
+                        // local terminal, receipt or disposition.
+                        if (end != start + 1 or goal.local_declaration != null or goal.direct != null or
+                            goal.receiptCount() != 0 or decl.kind != .external or
+                            plan.input[start].kind != .extern_decl or result.annotated[start].delta.changes.len != 0)
+                            return error.WrongTextDeclaration;
+                        try requireTypedSite(decl, &plan.input[start], &result.annotated[start], true);
+                        continue;
+                    }
                     if (goal.receiptCount() == 0) {
                         if (remaining_locals.len == 0 or goal.local_declaration != &remaining_locals[0])
                             return error.MissingTextDeclaration;
@@ -2287,6 +2317,11 @@ pub const Walk = struct {
         if (event == .enter) self.entry = self.rest;
         self.rest = self.rest[1..];
         const reason = effects.rule(item.kind);
+        // A header-only extern has nothing to walk: no body follows it
+        // before the next declaration. It contributes no terminal credit
+        // and leaves the walk idle; its strict plan is checked separately.
+        if (event == .boundary and item.kind == .extern_decl and self.state == .idle and
+            (self.rest.len == 0 or effects.site(self.rest[0].kind) == .declaration)) return;
         const ok = switch (event) {
             .enter => reason == .function and self.state == .idle,
             .label => reason == .join and (self.state == .edge or self.state == .settled),
@@ -2343,7 +2378,9 @@ pub const Walk = struct {
                 self.span.read_exits.merge(child.read_exits);
                 self.span.read_unknown.merge(child.read_unknown);
                 self.span.gap = self.span.gap or child.gap;
-                self.span.terminal(child.locals == .discharged);
+                // A portion that walked no body (only header-only externs)
+                // has no terminal to credit or to refuse.
+                if (child.locals != .absent) self.span.terminal(child.locals == .discharged);
                 return;
             }
         }
@@ -3694,4 +3731,56 @@ test "strict constants: unused inert constants are admitted, every named use sta
     try std.testing.expect(InertConstants.token("call @f(&HELLO, 5)", "HELLO"));
     try std.testing.expect(!InertConstants.token("call @f(&HELLO_2, 5)", "HELLO"));
     try std.testing.expect(!InertConstants.token("xHELLO", "HELLO"));
+}
+
+test "text dispatch: strict bodiless extern declaration makes no claim and is never a proved callee" {
+    const a = std.testing.allocator;
+    const verify = @import("free_annotated_slice.zig").verifyForEmission;
+    const ext = "@extern ext_fee(cents: u64) -> u64\n\n";
+    const ext_ptr = "@extern ext_print(&msg: ptr, len: u64) -> void\n\n";
+    const calls_ext =
+        \\@export relay_fee(cents: u64) -> u64:
+        \\    fee = call @ext_fee(cents)
+        \\    return fee
+        \\
+        \\
+    ;
+    const lends_ext =
+        \\@export show(value: u64) -> u64:
+        \\    parcel = alloc 8
+        \\    store parcel+0, value as u64
+        \\    call @ext_print(&parcel, 8)
+        \\    !parcel
+        \\    return value
+        \\
+        \\
+    ;
+    for ([_][]const u8{
+        ext ++ plainSibling,
+        plainSibling ++ ext,
+        ext ++ ext_ptr ++ sumSibling,
+        ext ++ plainSibling ++ calls_ext,
+        calls_ext ++ ext,
+        ext_ptr ++ lends_ext,
+        ext,
+        "@extern ext_try(cents: u64) -> u64!\n\n" ++ plainSibling,
+        ext ++ ext ++ plainSibling,
+        plainSibling ++ ext ++ ext,
+    }, [_]bool{ true, true, true, false, false, false, false, false, false, false }) |source, strict| {
+        var flat = try @import("../flattener.zig").flatten(a, source);
+        defer flat.deinit(a);
+        for ([_]usize{ 1, 2 }) |jobs| {
+            var out = switch (try verify(a, flat.instructions, flat.const_decls, .{ .jobs = jobs })) {
+                .ok => |ok| ok,
+                .trap => return error.TestUnexpectedResult,
+            };
+            defer out.checked.deinit(a);
+            std.testing.expectEqual(strict, out.admission == .strict) catch |e| {
+                std.debug.print("bodiless case strict={} jobs={} source=\n{s}\n", .{ strict, jobs, source });
+                if (out.admission == .compatibility) std.debug.print("reason={any}\n", .{out.admission.compatibility.reason});
+                return e;
+            };
+            if (strict) try out.admission.strict.require(flat.instructions, &out.checked);
+        }
+    }
 }
