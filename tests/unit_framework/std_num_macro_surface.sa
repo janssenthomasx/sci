@@ -2036,6 +2036,10 @@ L_ENTRY:
 
     EXPAND NONZERO_I8_NEW i8_new_ok, nz_i8, -7
     EXPAND NONZERO_I8_GET i8_value, nz_i8
+    // The sign is read while nz_i8 still holds the valid -7: a NEW whose
+    // out_ok is 0 leaves the slot meaningless (the two rejected NEWs below
+    // store 0 and 128 into it).
+    EXPAND NONZERO_I8_IS_NEGATIVE i8_negative, nz_i8
     EXPAND NONZERO_I8_NEW i8_zero_ok, nz_i8, 0
     EXPAND NONZERO_I8_NEW i8_range_ok, nz_i8, 128
     EXPAND NONZERO_I8_IS_VALID i8_valid_min, NUM_I8_MIN
@@ -2050,7 +2054,6 @@ L_ENTRY:
     EXPAND NONZERO_I8_CHECKED_ABS i8_abs_min_ok, nz_i8_abs_min, NUM_I8_MIN
     EXPAND NONZERO_I8_SATURATING_ABS nz_i8_sat_abs, NUM_I8_MIN
     EXPAND NONZERO_I8_GET i8_sat_abs_value, nz_i8_sat_abs
-    EXPAND NONZERO_I8_IS_NEGATIVE i8_negative, nz_i8
     EXPAND NONZERO_I8_IS_POSITIVE i8_positive, nz_i8_abs
 
     EXPAND NONZERO_I16_NEW i16_new_ok, nz_i16, -1024
